@@ -67,7 +67,21 @@ fn conflicts_and_invalid_types() -> io::Result<()> {
 #[ignore = "requires tsc and node"]
 fn typescript_frames() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
-    generate(&template(), dir.path(), 1)?;
+    let input = dir.path().join("routes.rs");
+    let mut source = fs::read_to_string(template())?;
+    source.push_str(
+        r#"
+struct Change;
+impl Route for Change {
+    const ID: u16 = 3;
+    const NAME: &'static str = "optional.change";
+    type Request = Option<Option<u32>>;
+    type Response = Option<Option<u32>>;
+}
+"#,
+    );
+    fs::write(&input, source)?;
+    generate(&input, dir.path(), 1)?;
     assert!(
         Command::new("tsc")
             .args([
@@ -88,6 +102,11 @@ const sdk = require('./sdk.js');
 const assert = require('assert').strict;
 assert.deepEqual([...sdk.request(2,9n,[])],[9,0,0,0,0,0,0,0,2,0]);
 assert.deepEqual(sdk.reply(Uint8Array.from({reply:?}),2,9n).value,{{tick:401n,health:672}});
+for (const [value, bytes] of [[null,[0]],[{{some:null}},[1,0]],[{{some:9}},[1,1,9]]]) {{
+    assert.deepEqual([...sdk.request(3,9n,value).slice(10)],bytes);
+    const frame = Uint8Array.of(0x82,9,0,0,0,0,0,0,0,3,0,0,...bytes);
+    assert.deepEqual(sdk.reply(frame,3,9n).value,value);
+}}
 assert.throws(() => sdk.reply(Uint8Array.from({reply:?}),1,9n));
 assert.throws(() => sdk.request(2,0n,[]));
 assert.equal(sdk.control(Uint8Array.of(0x87)).kind,"renewDenied");

@@ -18,7 +18,14 @@ function put(t: Shape, v: unknown, out: number[]) {
             for (const [k, shape] of t.fields) put(shape, (v as Record<string, unknown>)[k], out);
         } else if ("option" in t) {
             out.push(v === null ? 0 : 1);
-            if (v !== null) put(t.option, v, out);
+            if (v === null) return;
+            // Distinguish Some(None) from None without changing the wire.
+            if (typeof t.option !== "string" && "option" in t.option) {
+                check(typeof v === "object" && "some" in v);
+                put(t.option, v.some, out);
+            } else {
+                put(t.option, v, out);
+            }
         } else if ("list" in t) {
             check(Array.isArray(v) && v.length <= 32768);
             put("usize", v.length, out);
@@ -59,7 +66,11 @@ class Reader {
         if (typeof t !== "string") {
             if ("fields" in t) return Object.fromEntries(t.fields.map(([k,v]) => [k,this.read(v)]));
             if ("tuple" in t) return t.tuple.map(e => this.read(e));
-            if ("option" in t) return this.read("bool") ? this.read(t.option) : null;
+            if ("option" in t) {
+                if (!this.read("bool")) return null;
+                const value = this.read(t.option);
+                return typeof t.option !== "string" && "option" in t.option ? {some: value} : value;
+            }
             const len = Number(this.read("usize"));
             check(len <= 32768);
             return Array.from({length:len}, () => this.read(t.list));
