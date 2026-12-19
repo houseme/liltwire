@@ -47,9 +47,12 @@ impl Engine {
                     Ok(done) if done.terminal() => {
                         after = window;
                         active = None;
+                        // Memory-backed reads and an immediately ready job may
+                        // never suspend. Share the runtime during catch-up.
+                        tokio::task::consume_budget().await;
                         continue;
                     }
-                    Ok(done) => done.until.saturating_sub(now),
+                    Ok(done) => done.until.saturating_sub((self.clock)()),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => 1,
                     Err(e) if e.kind() == ErrorKind::Interrupted && stop.is_cancelled() => {
                         return Ok(());

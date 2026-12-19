@@ -14,7 +14,7 @@ default = []
 
 [dependencies]
 jiff = { workspace = true, features = ["tzdb-zoneinfo"] }
-tokio = { workspace = true, features = ["macros","time","sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "time", "sync"] }
 tokio-util.workspace = true
 async-trait.workspace = true
 liltwire-profile.workspace = true

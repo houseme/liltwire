@@ -270,3 +270,20 @@ async fn renew_and_release_on_cancellation() -> io::Result<()> {
     assert_eq!((resumed.attempt, resumed.epoch), (1, 2));
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn catch_up_allows_shutdown_before_draining_a_large_backlog() -> io::Result<()> {
+    let engine = Engine::with_clock(Store::memory(), Policy::default(), || 60_000)?;
+    engine.register_task(task()).await?;
+    let stop = CancellationToken::new();
+    tokio::try_join!(
+        biased;
+        engine.run_until("a", 0, &Ready, stop.clone()),
+        async {
+            stop.cancel();
+            Ok(())
+        }
+    )?;
+    assert!(engine.list_runs("a", &[60_000]).await?.is_empty());
+    Ok(())
+}
