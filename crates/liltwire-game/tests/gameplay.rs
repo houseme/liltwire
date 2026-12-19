@@ -6,7 +6,9 @@ use liltwire_game::{
 use std::{
     collections::BTreeSet,
     io::{self, ErrorKind},
+    time::Duration,
 };
+use tokio::time::advance;
 
 #[test]
 fn limits_reject_invalid_configs_and_player_ids() -> io::Result<()> {
@@ -90,6 +92,88 @@ fn stale_departures_and_joins_do_not_change_new_ownership() -> io::Result<()> {
     assert!(lobby.cancel(4));
     assert!(lobby.join(a, 4).is_err());
     assert_ne!(lobby.create(4)?, a);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadlines_expire_across_modes_without_disturbing_fifo() -> io::Result<()> {
+    let mut lobby = Lobby::new(1, 5, 2)?;
+    lobby.enqueue_with_timeout(9, 0, Duration::from_secs(5))?;
+    lobby.enqueue_with_timeout(3, 0, Duration::from_secs(2))?;
+    lobby.enqueue_with_timeout(7, 1, Duration::from_secs(2))?;
+    lobby.enqueue(1, 0)?;
+    lobby.enqueue(2, 1)?;
+
+    advance(Duration::from_millis(1999)).await;
+    assert_eq!(lobby.purge_expired(), 0);
+    assert_eq!(lobby.waiting_count(), 5);
+    advance(Duration::from_millis(1)).await;
+    assert_eq!(lobby.waiting_count(), 3);
+    assert_eq!(lobby.purge_expired(), 2);
+    assert_eq!(lobby.purge_expired(), 0);
+    assert_eq!(lobby.match_room(1)?, None);
+    let room = lobby.match_room(0)?.unwrap();
+    assert_eq!(lobby.members(room).unwrap(), [9, 1]);
+    advance(Duration::from_secs(5)).await;
+    assert_eq!(lobby.purge_expired(), 0);
+    assert_eq!(lobby.room_of(9), Some(room));
+    assert_eq!(lobby.waiting_count(), 1);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_tickets_cannot_match_or_block_admission() -> io::Result<()> {
+    let mut lobby = Lobby::new(1, 2, 2)?;
+    let timeout = Duration::from_secs(1);
+    let occupied = lobby.create(8)?;
+    lobby.enqueue(1, 0)?;
+    lobby.enqueue_with_timeout(2, 0, timeout)?;
+    assert_eq!(
+        lobby.match_room(0).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    advance(timeout).await;
+    lobby.close(occupied)?;
+    assert_eq!(lobby.match_room(0)?, None);
+
+    lobby.enqueue_with_timeout(2, 1, timeout)?;
+    advance(timeout).await;
+    lobby.enqueue_with_timeout(3, 1, timeout)?;
+    advance(timeout).await;
+    let room = lobby.create(3)?;
+    lobby.enqueue_with_timeout(2, 0, timeout)?;
+    advance(timeout).await;
+    lobby.join(room, 2)?;
+    assert_eq!(lobby.members(room).unwrap(), [3, 2]);
+    assert_eq!(lobby.waiting_count(), 1);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_and_requeue_keep_deadlines_independent() -> io::Result<()> {
+    let mut lobby = Lobby::new(1, 2, 2)?;
+    for invalid in [Duration::ZERO, Duration::MAX] {
+        assert_eq!(
+            lobby
+                .enqueue_with_timeout(7, 0, invalid)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    let timeout = Duration::from_secs(1);
+    lobby.enqueue_with_timeout(7, 0, timeout)?;
+    assert!(lobby.cancel(7));
+    lobby.enqueue_with_timeout(7, 1, timeout * 2)?;
+    advance(timeout).await;
+    assert_eq!(lobby.purge_expired(), 0);
+    assert_eq!(lobby.waiting_count(), 1);
+    advance(timeout).await;
+    assert!(!lobby.cancel(7));
+    lobby.enqueue(7, 0)?;
+    lobby.enqueue(8, 0)?;
+    let room = lobby.match_room(0)?.unwrap();
+    assert_eq!(lobby.members(room).unwrap(), [7, 8]);
     Ok(())
 }
 

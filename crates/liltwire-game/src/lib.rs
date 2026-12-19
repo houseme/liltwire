@@ -7,6 +7,19 @@
 //! Only the room task mutates game state. Callbacks must be short and synchronous.
 //! Authenticate clients, bound payload sizes and decode commands before admission.
 //!
+//! # Composing a game
+//!
+//! Match players in [`lobby::Lobby`] and bind their commands to seats in
+//! [`scene::Scenes`]. Decode inputs with [`router::Router`] before calling
+//! [`Room::try_send`]. Recheck each seat when the command runs because a
+//! reconnect can replace it while the command waits in the queue.
+//!
+//! Use [`aoi::Grid`] to select visible entities and [`netcode::History`] to
+//! replicate a filtered view. Keep full state for [`storage::record`] and
+//! [`Recorded`]. Run [`transaction::Ledger`] operations outside the room task.
+//!
+//! # Example
+//!
 //! ```
 //! use liltwire_game::{Game, Room, RoomConfig};
 //!
@@ -37,8 +50,12 @@
 
 pub mod aoi;
 pub mod lobby;
+pub mod net_sim;
+pub mod netcode;
 pub mod router;
+pub mod scene;
 pub mod storage;
+pub mod transaction;
 
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
@@ -48,11 +65,13 @@ use tokio::{
 };
 
 mod simulation;
-pub use simulation::{Recorded, ReplayLog, TickRecord};
+pub use simulation::{FixedStepClock, Recorded, ReplayLog, TickRecord};
 
 /// Application code owns game rules and the meaning of commands and snapshots.
 pub trait Game: Send + 'static {
+    /// Input accepted by the room queue and applied before a simulation step.
     type Command: Send + 'static;
+    /// Self-contained immutable state shared by all subscribers for a completed step.
     type Snapshot: Send + Sync + 'static;
 
     /// Apply one input before simulation. Check player and generation here if needed.
@@ -65,6 +84,7 @@ pub trait Game: Send + 'static {
 }
 
 #[derive(Clone, Copy, Debug)]
+/// Scheduling and queue limits for one room owner. Bound command sizes separately.
 pub struct RoomConfig {
     /// First simulation step after this interval. Missed deadlines are skipped,
     /// so stalls slow simulation instead of triggering a burst of catch-up steps.
@@ -118,7 +138,9 @@ impl RoomConfig {
 /// Tick 0 is the initial game state before any commands are applied.
 #[derive(Debug)]
 pub struct Snapshot<S> {
+    /// Logical step represented by this view, including the initial or restored step.
     pub tick: u64,
+    /// Complete application view after all commands and simulation work for this tick.
     pub state: S,
 }
 
@@ -167,10 +189,12 @@ pub struct FrozenRoom<G: Game> {
 }
 
 impl<G: Game> FrozenRoom<G> {
+    /// Last published step after draining every admitted command.
     pub fn tick(&self) -> u64 {
         self.tick
     }
 
+    /// Borrow the stopped game to encode authoritative state while retaining rollback capability.
     pub fn game(&self) -> &G {
         &self.game
     }
@@ -234,6 +258,8 @@ impl<G: Game> Room<G> {
                     config.max_commands_per_tick
                 } else {
                     tokio::select! {
+                        // Prefer closure over a simultaneous clock tick so an
+                        // empty room cannot advance again during shutdown.
                         biased;
                         _ = shutdown.changed() => {
                             queue.close();

@@ -1,4 +1,4 @@
-//! Synchronous room checkpoints for a trusted, local filesystem supporting file
+//! Room checkpoints and a local store for a trusted filesystem supporting file
 //! locks, hard links, atomic replacement and directory sync. Run blocking I/O
 //! off the simulation thread. Use a dedicated directory with a durable parent.
 //!
@@ -20,9 +20,13 @@ const OVERHEAD: usize = HEADER + blake3::OUT_LEN;
 /// The host chooses and versions the payload codec.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct RoomSnapshot {
+    /// Stable nonzero room identity validated on every restore.
     pub room_id: u64,
+    /// Ownership generation under which this checkpoint was written.
     pub epoch: u64,
+    /// Last completed simulation step contained in the payload.
     pub tick: u64,
+    /// Versioned game-defined bytes sufficient to reconstruct the authoritative room.
     pub payload: Vec<u8>,
 }
 
@@ -30,11 +34,14 @@ pub struct RoomSnapshot {
 /// any missing inputs before re-enabling writes.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Recovery {
+    /// Newest valid state available to the reader.
     pub snapshot: RoomSnapshot,
+    /// True when the head was unavailable or damaged and progress needs reconciliation.
     pub used_previous: bool,
 }
 
 #[derive(Clone, Debug)]
+/// File-backed checkpoint store with per-room locking and a retained predecessor.
 pub struct SnapshotStore {
     dir: PathBuf,
     max_payload: usize,
@@ -59,44 +66,11 @@ impl SnapshotStore {
         self,
         room_id: u64,
         epoch: u64,
-        mut snapshots: crate::Subscriber<S>,
+        snapshots: crate::Subscriber<S>,
         every_ticks: u64,
         encode: impl Fn(&S) -> io::Result<Vec<u8>> + Send + Sync + 'static,
     ) -> io::Result<u64> {
-        if room_id == 0 || epoch == 0 || every_ticks == 0 {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        let encode = std::sync::Arc::new(encode);
-        let mut view = snapshots.latest();
-        loop {
-            let tick = view.tick;
-            let store = self.clone();
-            let codec = encode.clone();
-            tokio::task::spawn_blocking(move || {
-                store.save(&RoomSnapshot {
-                    room_id,
-                    epoch,
-                    tick,
-                    payload: codec(&view.state)?,
-                })
-            })
-            .await
-            .map_err(io::Error::other)??;
-            loop {
-                if let Some(next) = snapshots.changed().await {
-                    if next.tick - tick >= every_ticks {
-                        view = next;
-                        break;
-                    }
-                } else {
-                    view = snapshots.latest();
-                    if view.tick == tick {
-                        return Ok(tick);
-                    }
-                    break;
-                }
-            }
-        }
+        record(self, room_id, epoch, snapshots, every_ticks, encode).await
     }
 
     /// The limit applies to each encoded payload, including reads after restart.
@@ -141,17 +115,8 @@ impl SnapshotStore {
         let dir = File::open(&self.dir)?;
         let current = self.read(&head, id)?;
         if let Some(old) = &current {
-            if snapshot == old {
+            if !snapshot.should_replace(old)? {
                 return dir.sync_all();
-            }
-            if snapshot.epoch < old.epoch
-                || snapshot.tick < old.tick
-                || (snapshot.epoch == old.epoch && snapshot.tick == old.tick)
-            {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "stale or conflicting checkpoint",
-                ));
             }
         } else if previous.try_exists()? {
             return Err(io::Error::new(
@@ -164,16 +129,7 @@ impl SnapshotStore {
         // a leftover link, even when it names the current checkpoint.
         remove_if_present(&stage)?;
         let mut file = File::create_new(&stage)?;
-        let mut header = [0u8; HEADER];
-        header[..4].copy_from_slice(MAGIC);
-        header[4..8].copy_from_slice(&VERSION.to_le_bytes());
-        header[8..16].copy_from_slice(&id.to_le_bytes());
-        header[16..24].copy_from_slice(&snapshot.epoch.to_le_bytes());
-        header[24..32].copy_from_slice(&snapshot.tick.to_le_bytes());
-        header[32..].copy_from_slice(&(snapshot.payload.len() as u64).to_le_bytes());
-        file.write_all(&header)?;
-        file.write_all(&snapshot.payload)?;
-        file.write_all(checksum(&header, &snapshot.payload).as_bytes())?;
+        snapshot.write_to(&mut file)?;
         file.sync_all()?;
         drop(file);
 
@@ -230,10 +186,157 @@ impl SnapshotStore {
     }
 
     fn read(&self, path: &Path, room_id: u64) -> io::Result<Option<RoomSnapshot>> {
-        let mut file = match File::open(path) {
+        let file = match File::open(path) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             result => result?,
         };
+        let size = file.metadata()?.len();
+        RoomSnapshot::read_from(file, size, room_id, self.max_payload).map(Some)
+    }
+}
+
+/// Asynchronous checkpoint operations shared by recording and whole-room transfer.
+/// Each node must use a distinct store or namespace, including during staging.
+pub trait CheckpointStore: Send + Sync {
+    /// Upper bound on a serialized game payload, excluding the checkpoint envelope.
+    fn max_payload(&self) -> usize;
+    /// Atomically publish or reject a stale/conflicting snapshot. Return ownership
+    /// of its bytes so a transferring node can stream them without another copy.
+    fn save_checkpoint(
+        &self,
+        snapshot: RoomSnapshot,
+    ) -> impl Future<Output = io::Result<RoomSnapshot>> + Send;
+    /// Read the latest valid checkpoint and identify any fallback explicitly.
+    fn load_checkpoint(
+        &self,
+        room_id: u64,
+    ) -> impl Future<Output = io::Result<Option<Recovery>>> + Send;
+}
+
+impl CheckpointStore for SnapshotStore {
+    fn max_payload(&self) -> usize {
+        self.max_payload
+    }
+    async fn save_checkpoint(&self, snapshot: RoomSnapshot) -> io::Result<RoomSnapshot> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.save(&snapshot)?;
+            Ok(snapshot)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+    async fn load_checkpoint(&self, room_id: u64) -> io::Result<Option<Recovery>> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.restore(room_id))
+            .await
+            .map_err(io::Error::other)?
+    }
+}
+
+/// Record the first, periodic and final snapshots using any [CheckpointStore].
+/// See [SnapshotStore::record] for the scheduling and shutdown contract.
+pub async fn record<S: Send + Sync + 'static>(
+    store: impl CheckpointStore,
+    room_id: u64,
+    epoch: u64,
+    mut snapshots: crate::Subscriber<S>,
+    every_ticks: u64,
+    encode: impl Fn(&S) -> io::Result<Vec<u8>> + Send + Sync + 'static,
+) -> io::Result<u64> {
+    if room_id == 0 || epoch == 0 || every_ticks == 0 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let encode = std::sync::Arc::new(encode);
+    let mut view = snapshots.latest();
+    loop {
+        let tick = view.tick;
+        let codec = encode.clone();
+        let payload = tokio::task::spawn_blocking(move || codec(&view.state))
+            .await
+            .map_err(io::Error::other)??;
+        store
+            .save_checkpoint(RoomSnapshot {
+                room_id,
+                epoch,
+                tick,
+                payload,
+            })
+            .await?;
+        loop {
+            if let Some(next) = snapshots.changed().await {
+                if next.tick - tick >= every_ticks {
+                    view = next;
+                    break;
+                }
+            } else {
+                // The last update may already have been observed and skipped
+                // because it was less than one recording interval ahead.
+                view = snapshots.latest();
+                if view.tick == tick {
+                    return Ok(tick);
+                }
+                break;
+            }
+        }
+    }
+}
+
+impl RoomSnapshot {
+    /// Both epoch and tick must be monotonic. An identical retry needs no write.
+    /// Reject another room or different bytes at an already committed position.
+    pub fn should_replace(&self, current: &Self) -> io::Result<bool> {
+        if self == current {
+            return Ok(false);
+        }
+        if self.room_id != current.room_id
+            || self.epoch < current.epoch
+            || self.tick < current.tick
+            || (self.epoch == current.epoch && self.tick == current.tick)
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "stale or conflicting checkpoint",
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Encode a checkpoint in the same format as the file store.
+    pub fn encode(&self) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(OVERHEAD + self.payload.len());
+        self.write_to(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Write the same versioned, checksummed format used on disk.
+    fn write_to(&self, mut file: impl Write) -> io::Result<()> {
+        if self.room_id == 0 || self.epoch == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let mut header = [0u8; HEADER];
+        header[..4].copy_from_slice(MAGIC);
+        header[4..8].copy_from_slice(&VERSION.to_le_bytes());
+        header[8..16].copy_from_slice(&self.room_id.to_le_bytes());
+        header[16..24].copy_from_slice(&self.epoch.to_le_bytes());
+        header[24..32].copy_from_slice(&self.tick.to_le_bytes());
+        header[32..].copy_from_slice(&(self.payload.len() as u64).to_le_bytes());
+        file.write_all(&header)?;
+        file.write_all(&self.payload)?;
+        file.write_all(checksum(&header, &self.payload).as_bytes())
+    }
+
+    /// Decode exactly one checkpoint and verify its identity and payload bound.
+    pub fn decode(data: &[u8], room_id: u64, max_payload: usize) -> io::Result<Self> {
+        Self::read_from(data, data.len() as u64, room_id, max_payload)
+    }
+
+    fn read_from(
+        mut file: impl Read,
+        size: u64,
+        room_id: u64,
+        max_payload: usize,
+    ) -> io::Result<Self> {
         let mut header = [0u8; HEADER];
         file.read_exact(&mut header)?;
         if &header[..4] != MAGIC {
@@ -245,13 +348,16 @@ impl SnapshotStore {
         let field = |start| u64::from_le_bytes(header[start..start + 8].try_into().unwrap());
         let epoch = field(16);
         let len = field(32);
-        if field(8) != room_id
+        // Reject truncation and trailing records before allocating from a
+        // length supplied by the checkpoint itself.
+        if room_id == 0
+            || field(8) != room_id
             || epoch == 0
-            || file.metadata()?.len().checked_sub(OVERHEAD as u64) != Some(len)
+            || size.checked_sub(OVERHEAD as u64) != Some(len)
         {
             return Err(ErrorKind::InvalidData.into());
         }
-        if len > self.max_payload as u64 {
+        if len > max_payload as u64 {
             return Err(ErrorKind::FileTooLarge.into());
         }
         let mut payload = Vec::new();
@@ -268,12 +374,12 @@ impl SnapshotStore {
                 "room checkpoint checksum mismatch",
             ));
         }
-        Ok(Some(RoomSnapshot {
+        Ok(RoomSnapshot {
             room_id,
             epoch,
             tick: field(24),
             payload,
-        }))
+        })
     }
 }
 

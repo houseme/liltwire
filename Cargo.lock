@@ -785,6 +785,9 @@ name = "liltwire-game"
 version = "0.1.0-beta.1"
 dependencies = [
  "blake3",
+ "postcard",
+ "serde",
+ "tempfile",
  "tokio",
 ]
 

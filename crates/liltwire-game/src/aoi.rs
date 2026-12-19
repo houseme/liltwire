@@ -8,13 +8,17 @@ use std::{
 };
 
 #[derive(Debug, Default, Eq, PartialEq)]
+/// Changes in visibility relative to one observer's previous query.
 pub struct Delta {
+    /// Newly visible entity IDs in ascending order.
     pub entered: Vec<u64>,
+    /// IDs that disappeared from the observer's visible set, in ascending order.
     pub left: Vec<u64>,
 }
 
 type Column = BTreeMap<i32, BTreeSet<u64>>;
 
+/// Bounded spatial index for a single room using integer coordinates and sparse cells.
 pub struct Grid {
     cell_size: i32,
     max_entities: usize,
@@ -23,6 +27,7 @@ pub struct Grid {
 }
 
 impl Grid {
+    /// Require a positive cell side length and a nonzero limit on distinct entities.
     pub fn new(cell_size: i32, max_entities: usize) -> io::Result<Self> {
         if cell_size <= 0 || max_entities == 0 {
             return Err(io::Error::new(
@@ -39,6 +44,7 @@ impl Grid {
     }
 
     fn cell(&self, x: i32, y: i32) -> (i32, i32) {
+        // Floor negative coordinates so positions -1 and 0 straddle the origin.
         (x.div_euclid(self.cell_size), y.div_euclid(self.cell_size))
     }
 
@@ -71,6 +77,7 @@ impl Grid {
         Ok(())
     }
 
+    /// Unlink an entity from its cell and position index. Return false for an unknown ID.
     pub fn remove(&mut self, id: u64) -> bool {
         let Some((x, y)) = self.positions.remove(&id) else {
             return false;
@@ -125,6 +132,8 @@ impl Grid {
 
     /// Keep one caller-owned set per observer. The first call with an empty
     /// set returns all visible IDs as entered. On failure the set is unchanged.
+    /// This advances the local cursor even if a later network send fails.
+    /// Use acknowledged views for clients that can miss updates.
     pub fn changes(
         &self,
         observer: u64,

@@ -9,6 +9,7 @@ use std::{
 
 type Decode<C> = fn(u64, &[u8]) -> io::Result<C>;
 
+/// Bounded registry of nonzero opcodes and their typed input decoders.
 pub struct Router<C> {
     routes: BTreeMap<u16, Decode<C>>,
     max_routes: usize,
@@ -47,6 +48,13 @@ impl<C> Router<C> {
         Ok(())
     }
 
+    /// Read a little-endian opcode and dispatch the remaining payload with the host-supplied player ID.
+    ///
+    /// # Errors
+    /// A zero player ID yields [`ErrorKind::InvalidInput`]. A truncated or zero
+    /// opcode or excessive payload yields [`ErrorKind::InvalidData`]. Unknown
+    /// opcodes yield [`ErrorKind::NotFound`]. The selected decoder may also
+    /// reject the payload according to the game's own schema.
     pub fn dispatch(&self, player: u64, frame: &[u8]) -> io::Result<C> {
         if player == 0 {
             return Err(ErrorKind::InvalidInput.into());

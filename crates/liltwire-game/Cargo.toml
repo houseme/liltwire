@@ -7,10 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-blake3 = "1.8"
+blake3.workspace = true
+serde.workspace = true
+postcard.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

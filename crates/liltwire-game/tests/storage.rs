@@ -42,6 +42,35 @@ fn snapshot(epoch: u64, tick: u64) -> RoomSnapshot {
 }
 
 #[test]
+fn checkpoint_bytes_match_disk_and_require_exactly_one_bounded_room() {
+    let dir = Fixture::new();
+    let state = snapshot(4, 19);
+    let bytes = state.encode().unwrap();
+    dir.open().save(&state).unwrap();
+    assert_eq!(fs::read(dir.0.join("7.room")).unwrap(), bytes);
+    let limit = state.payload.len();
+    assert_eq!(RoomSnapshot::decode(&bytes, 7, limit).unwrap(), state);
+    assert_eq!(
+        RoomSnapshot::decode(&bytes, 7, limit - 1)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::FileTooLarge
+    );
+    assert_eq!(
+        RoomSnapshot::decode(&bytes, 8, limit).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    // A checkpoint store must not silently accept a concatenated second record.
+    let joined = bytes.repeat(2);
+    assert_eq!(
+        RoomSnapshot::decode(&joined, 7, joined.len())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+}
+
+#[test]
 fn restart_and_monotonic_ownership() {
     let d = Fixture::new();
     let s = d.open();
