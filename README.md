@@ -4,6 +4,8 @@
 
 Liltwire is a Rust framework for multiplayer game servers. Define typed commands in a World, let one room task update the simulation and send each player the state they may see. Start with one process, then run the same game behind a separate Gateway. The networking library, room runtime and cluster directory also work independently.
 
+[Framework user guide](docs/en/user-guide.md) · [Contributor guide](docs/en/contributing.md)
+
 ## Play a local match
 
 Use [stable Rust](rust-toolchain.toml) with Cargo. The [workspace](Cargo.toml) specifies Rust 1.100.1 and edition 2024. The TLS stack needs a native build toolchain. The Protobuf build uses `protox` and needs no system `protoc`. The examples require no account service, database or remote telemetry receiver.

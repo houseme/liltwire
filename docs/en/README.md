@@ -2,6 +2,8 @@
 
 [中文](../zh/README.md) · [Repository home](../../README.md)
 
+[Build a game](user-guide.md) · [Contribute to the framework](contributing.md)
+
 Two players join the same match. How can each see different targets and only their own inventory? This guide follows the players from matchmaking through the gateway to a shared room and explains how ownership moves between servers. Run the commands from the repository root using [stable Rust](../../rust-toolchain.toml).
 
 | Goal | Entry point | Observable result |
