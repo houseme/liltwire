@@ -7,6 +7,7 @@ members = [
     "crates/liltwire-logging",
     "crates/liltwire-observability",
     "crates/liltwire-storage",
+    "crates/liltwire-tables",
 ]
 resolver = "3"
 

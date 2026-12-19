@@ -1,0 +1,32 @@
+[package]
+name = "liltwire-tables"
+description = "Indexed game data, bounded binary assets and spreadsheet tooling"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+formats = ["dep:calamine", "dep:csv", "dep:rust_xlsxwriter"]
+
+[dependencies]
+liltwire = { workspace = true, features = ["codec"] }
+blake3 = { workspace = true, features = ["rayon"] }
+bytes.workspace = true
+calamine = { workspace = true, optional = true }
+crossbeam-queue.workspace = true
+csv = { workspace = true, optional = true }
+hashbrown.workspace = true
+hex.workspace = true
+jiff.workspace = true
+rayon.workspace = true
+rust_xlsxwriter = { workspace = true, optional = true }
+tempfile.workspace = true
+
+[dev-dependencies]
+cfb.workspace = true
+
+[lints]
+workspace = true
