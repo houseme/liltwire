@@ -276,8 +276,11 @@ pub fn start(settings: Settings) -> io::Result<(LogWriter, LogGuard)> {
     let worker = thread::Builder::new()
         .name(format!("log-{}", settings.prefix))
         .spawn(move || {
-            let _lock = lock;
-            run(settings, rx, &counters)
+            let result = run(settings, rx, &counters);
+            // A concurrent process spawn may temporarily hold a duplicate
+            // descriptor. Release the prefix after flushing, before joining,
+            // even when the final write failed.
+            result.and(lock.unlock())
         })?;
     Ok((
         LogWriter(queue.clone()),

@@ -69,6 +69,8 @@ Rotation prunes the oldest matching regular files until both the age and count l
 - Keep `LogGuard` alive for the producer lifetime. Stop service tasks and exporters first, then call `guard.shutdown()` on a blocking thread. In Tokio use `tokio::task::spawn_blocking(move || guard.shutdown()).await??`. The guard seals admission for every clone, drains the queue, flushes buffers and joins the worker. A flush alone provides no power-loss guarantee.
 - One process can own a directory/prefix pair at a time. Keep the lock file in place, including across restarts. After shutdown an old writer cannot send to the new owner.
 
+When restarting a writer, wait for `shutdown()` to finish. The worker attempts to release the prefix lock after flushing, even if the last write failed. Handle any returned error before assuming the old log is complete.
+
 ## Verify the contract
 
 ```sh
