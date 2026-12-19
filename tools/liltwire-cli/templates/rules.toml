@@ -1,0 +1,5 @@
+# Increase revision when changing damage. The World keeps the last valid version.
+revision = 1
+
+[values]
+damage = 1

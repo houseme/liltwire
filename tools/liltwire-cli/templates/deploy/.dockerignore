@@ -1,0 +1,11 @@
+**
+!Cargo.toml
+!Cargo.lock
+!game.toml
+!rules.toml
+!src/**/*.rs
+**/.git
+**/docs
+**/target
+**/*.key
+**/*.pem

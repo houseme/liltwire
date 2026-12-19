@@ -1985,6 +1985,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "liltwire-cli"
+version = "0.1.0-beta.1"
+dependencies = [
+ "getrandom 0.4.4",
+ "liltwire-tables",
+ "syn 2.0.119",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "liltwire-cluster"
 version = "0.1.0-beta.1"
 dependencies = [

@@ -1,0 +1,21 @@
+[package]
+name = "coop-game"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+otlp = ["liltwire-app/otlp"]
+profiling = ["liltwire-app/profiling"]
+
+[dependencies]
+liltwire-app = { path = __FRAMEWORK__ }
+serde.workspace = true
+subtle.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync"] }
+
+[workspace.dependencies]

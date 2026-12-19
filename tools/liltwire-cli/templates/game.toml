@@ -1,0 +1,6 @@
+# Trusted local development only. Monolith and Gateway use the same front door.
+listen = "127.0.0.1:17000"
+gateway_admin = "127.0.0.1:17001"
+world = "127.0.0.1:18000"
+world_admin = "127.0.0.1:18001"
+capacity = 64

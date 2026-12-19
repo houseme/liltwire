@@ -11,6 +11,7 @@ members = [
     "crates/liltwire-providers",
     "crates/liltwire-storage",
     "crates/liltwire-tables",
+    "tools/liltwire-cli",
 ]
 resolver = "3"
 

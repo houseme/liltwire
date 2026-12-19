@@ -1,0 +1,40 @@
+services:
+  game:
+    image: liltwire-coop:local
+    pull_policy: never
+    command: ["world"]
+    network_mode: none
+    user: "${LOCAL_UID:?set LOCAL_UID}:${LOCAL_GID:?set LOCAL_GID}"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 15s
+    volumes:
+      - type: bind
+        source: ./config/players.key
+        target: /game/config/players.key
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "2", "http://127.0.0.1:18001/readyz"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+  gateway:
+    image: liltwire-coop:local
+    pull_policy: never
+    command: ["gateway"]
+    depends_on:
+      game:
+        condition: service_healthy
+    network_mode: "service:game"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "2", "http://127.0.0.1:17001/readyz"]
+      interval: 3s
+      timeout: 3s
+      retries: 5

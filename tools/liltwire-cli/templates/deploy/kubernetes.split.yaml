@@ -1,0 +1,82 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: liltwire-coop
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: liltwire-coop
+  template:
+    metadata:
+      labels:
+        app: liltwire-coop
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: game
+          image: liltwire-coop:local
+          imagePullPolicy: Never
+          command: ["world"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: "1", memory: 256Mi}
+          readinessProbe:
+            exec:
+              command: ["curl", "-fsS", "--max-time", "2", "http://127.0.0.1:18001/readyz"]
+            timeoutSeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["curl", "-fsS", "--max-time", "2", "http://127.0.0.1:18001/healthz"]
+            timeoutSeconds: 3
+            periodSeconds: 10
+          volumeMounts:
+            - name: players
+              mountPath: /game/config
+              readOnly: true
+        - name: gateway
+          image: liltwire-coop:local
+          imagePullPolicy: Never
+          command: ["gateway"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: "1", memory: 256Mi}
+          readinessProbe:
+            exec:
+              command: ["curl", "-fsS", "--max-time", "2", "http://127.0.0.1:17001/readyz"]
+            timeoutSeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["curl", "-fsS", "--max-time", "2", "http://127.0.0.1:17001/healthz"]
+            timeoutSeconds: 3
+            periodSeconds: 10
+      volumes:
+        - name: players
+          secret:
+            secretName: liltwire-players
+            defaultMode: 288 # 0440
+            items:
+              - key: players.key
+                path: players.key
