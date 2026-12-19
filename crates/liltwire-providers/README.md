@@ -125,6 +125,10 @@ Keep provider credentials in the trusted host. Never log tickets, SMS URLs, call
 
 When using `verify_order_notification`, select the channel from trusted configuration and pass the original request. Look up the expected order from authoritative state, check the returned status and reconcile any duplicate against the order ledger. A replay reservation can succeed before the host commits fulfillment. Persist the business result and any outgoing event together, and make subsequent delivery idempotent.
 
+### Handle slow OTP delivery
+
+[Issuance](src/otp.rs) starts its clock before the store reservation. The default lifetime is 300 seconds and the cooldown is 60 seconds. A delayed sender has only the remaining lifetime. Once delivery takes at least the cooldown, the service confirms that the same challenge is still current before returning its ID. An expired or superseded challenge cannot be returned as a successful send. Use `expires_in` from the response for the client countdown. See [delayed delivery tests](tests/otp.rs).
+
 ### Authentication and delivery
 
 The identity contracts and platform integrations use [Elura Providers](https://elura.rustyspottedcat.dev/providers/) 0.3.2. Register guest, password, phone, OAuth 2.0, JSON code exchange, WeChat, WeChat Mini Program, Douyin and QuickSDK identities in `IdentityRegistry`. Implement `IdentityBindingStore` to look up an existing account by provider and subject. Call `IdentityService::register` and `link` explicitly. Custom `IdentityProvider` and `PaymentProvider` implementations use `async_trait`, unique lowercase names, strict credential schemas and explicit capabilities.

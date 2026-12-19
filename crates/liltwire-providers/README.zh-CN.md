@@ -125,6 +125,10 @@ async fn bootstrap(source: &Source) -> io::Result<Gateway> {
 
 使用 `verify_order_notification` 时，通过可信配置选择渠道，传入原始请求。从权威存储读取预期订单，核对返回状态。遇到重复通知时先查订单账本。回调去重记录可能在发放事务提交前就已保存。应将业务结果和待投递事件一起提交，后续投递按幂等方式处理。
 
+### 处理验证码发送延迟
+
+[签发流程](src/otp.rs) 从存储预留之前开始计时，默认有效期 300 秒，冷却期 60 秒。发送服务只能使用剩余有效期。耗时达到冷却期时，服务会在返回挑战 ID 前重新确认该挑战仍然有效，过期或被替换的挑战不会作为成功结果返回。客户端倒计时应使用响应中的 `expires_in`。参见[延迟投递测试](tests/otp.rs)。
+
 ### 身份与投递
 
 身份契约和平台集成复用 [Elura Providers](https://elura.rustyspottedcat.dev/zh/providers/) 0.3.2。`IdentityRegistry` 支持游客、密码、手机号、OAuth 2.0、JSON 授权码交换、微信、微信小程序、抖音和 QuickSDK。实现 `IdentityBindingStore` 后，按提供方和外部主体查询已有账号。`IdentityService::register` 和 `link` 需显式调用。自定义提供方实现 `IdentityProvider` 或 `PaymentProvider`，使用 `async_trait`、唯一小写名称、拒绝未知字段的凭据及准确的能力声明。
