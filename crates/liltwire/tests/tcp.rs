@@ -11,6 +11,79 @@ use tokio::time::{Instant, timeout};
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 #[tokio::test(start_paused = true)]
+async fn session_writes_header_and_body_together_and_handles_short_writes() -> io::Result<()> {
+    use std::{
+        pin::Pin,
+        sync::{Arc, Mutex},
+        task::{Context, Poll},
+    };
+    use tokio::io::AsyncWrite;
+
+    struct Recorder {
+        vectored: bool,
+        limit: usize,
+        writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl AsyncWrite for Recorder {
+        fn is_write_vectored(&self) -> bool {
+            self.vectored
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            assert!(self.vectored);
+            let data: Vec<_> = bufs
+                .iter()
+                .flat_map(|b| b.iter().copied())
+                .take(self.limit)
+                .collect();
+            let n = data.len();
+            self.writes.lock().unwrap().push(data);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let n = self.limit.min(buf.len());
+            self.writes.lock().unwrap().push(buf[..n].to_vec());
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    for (vectored, limit, expected) in [(true, 8, 1), (true, 3, 3), (false, 8, 2)] {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let writer = Recorder {
+            vectored,
+            limit,
+            writes: writes.clone(),
+        };
+        let stream = tokio::io::join(tokio::io::empty(), writer);
+        let mut session = TcpSession::from_io(stream, TcpConfig::plain(), Role::Client)?;
+        session.try_send(Bytes::from_static(b"test"), Policy::Required)?;
+        session.drain_until(Instant::now() + TIMEOUT).await?;
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes.concat(), b"\x08\0\0\0test");
+        assert_eq!(writes.len(), expected);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn invalid_required_payloads_leave_the_only_slot_available() -> io::Result<()> {
     let config = TcpConfig::plain().with_limits(TcpLimits {
         max_frame: 8,

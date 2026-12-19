@@ -792,6 +792,8 @@ impl ConnectionState {
 struct Connection {
     state: Mutex<ConnectionState>,
     cancel: CancellationToken,
+    // The stream never changes. Avoid locking twice per write to query this.
+    write_vectored: bool,
 }
 
 // Both I/O halves share stream ownership so a fatal error in either half can
@@ -806,6 +808,7 @@ impl SharedIo {
         deadlines: ReadDeadlines,
     ) -> Self {
         Self(Arc::new(Connection {
+            write_vectored: stream.is_write_vectored(),
             state: Mutex::new(ConnectionState::Open {
                 stream: Box::new(stream),
                 _permit: permit,
@@ -896,6 +899,18 @@ impl AsyncRead for SharedIo {
 }
 
 impl AsyncWrite for SharedIo {
+    fn is_write_vectored(&self) -> bool {
+        self.0.write_vectored
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_stream(|stream| stream.poll_write_vectored(cx, bufs))
+    }
+
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
