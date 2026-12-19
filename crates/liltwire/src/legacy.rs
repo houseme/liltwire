@@ -104,7 +104,9 @@ fn crypt(key: &[u8; 8], body: &mut [u8]) -> io::Result<()> {
     // Preserve the RustCrypto state machine. Vectorize only the independent
     // byte XOR, with fixed-size, zeroized scratch and no heap allocation.
     #[cfg(any(feature = "simd", feature = "simd-wide"))]
-    if body.len() >= 256 {
+    // Small frames are faster on the single-pass transform: they avoid
+    // dispatch and the extra write, read and zeroization of the scratch.
+    if body.len() >= 8 * 1024 {
         let mut block = Zeroizing::new([0u8; 1024]);
         for chunk in body.chunks_mut(block.len()) {
             let mask = &mut block[..chunk.len()];
@@ -163,7 +165,10 @@ mod tests {
 
     #[test]
     fn legacy_transform_matches_rustcrypto_at_vector_and_scratch_boundaries() {
-        for size in [0, 1, 255, 256, 257, 287, 512, 1023, 1024, 1025, 4097, 65531] {
+        for size in [
+            0, 1, 255, 256, 257, 287, 512, 1023, 1024, 1025, 4097, 8191, 8192, 8193, 9215, 9216,
+            9217, 65531,
+        ] {
             let mut actual: Vec<u8> = (0..size).map(|n| n as u8).collect();
             let mut expected = actual.clone();
             Rc4::new_from_slice(&INITIAL_KEY)
