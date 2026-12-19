@@ -39,6 +39,31 @@ async fn bounded_deterministic_verdicts() -> std::io::Result<()> {
     assert!(store.record(&event).await?);
     assert!(!store.record(&event).await?);
     assert_eq!(store.lookup(&event.id()?).await?, Some(event));
+    let mut misplaced = event;
+    misplaced.evidence.sample.tick += 1;
+    let mut bytes = postcard::to_allocvec(&event).unwrap();
+    assert!(
+        store
+            .0
+            .compare_exchange(&misplaced.id()?, None, &bytes)
+            .await?
+    );
+    assert_eq!(
+        store.lookup(&misplaced.id()?).await.unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    let original = bytes.clone();
+    bytes.push(0);
+    assert!(
+        store
+            .0
+            .compare_exchange(&event.id()?, Some(&original), &bytes)
+            .await?
+    );
+    assert_eq!(
+        store.lookup(&event.id()?).await.unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
     sample.displacement = [0, 0];
     sample.inputs_in_window = 1;
     sample.interacted = true;

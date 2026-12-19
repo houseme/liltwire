@@ -34,10 +34,14 @@ impl RiskStore {
         if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        self.0
-            .get(id)
-            .await?
-            .map(|bytes| postcard::from_bytes(&bytes).map_err(io::Error::other))
-            .transpose()
+        let Some(bytes) = self.0.get(id).await? else {
+            return Ok(None);
+        };
+        let (event, tail) = postcard::take_from_bytes::<RiskEvent>(&bytes)
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        if !tail.is_empty() || event.id()? != id {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Some(event))
     }
 }
