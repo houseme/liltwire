@@ -94,6 +94,14 @@ Use the [outbox](src/outbox.rs) for work that needs retries. Preserve the event 
 
 The in-memory outbox holds 1,024 events by default, including dead letters. A replay resets the attempt count. **Deduplicate at the recipient** because an expired worker can still complete an external effect. Keep receipts beyond the retry window. For [SQL](src/outbox/sql.rs), run `ensure_schema` during migration, use the writable primary, and append with `append_postgres_tx` or `append_mysql_tx` inside the same transaction as the business write. Roll back on failure. Use MySQL 8+ with InnoDB and `SKIP LOCKED`. Schedule `prune_receipts` for expired receipts.
 
+## Measure local performance
+
+[adapter_perf](examples/adapter_perf.rs) For 1,000 and 4,000 users, compare total login time, per-user session lookups and an outbox cycle (append, claim and acknowledge). Each event carries 64 bytes. Timings include allocation and UUID generation.
+
+```sh
+cargo +stable run --locked --release -p liltwire-adapters --example adapter_perf
+```
+
 ## Verify
 
 Run from the workspace root. [Lease boundary tests](tests/lease_boundaries.rs) use Tokio's virtual clock. [Kubernetes tests](tests/kubernetes.rs) bind a local mock HTTP server. Live store tests are ignored unless explicitly requested.

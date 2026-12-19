@@ -94,6 +94,14 @@ async fn main() -> io::Result<()> {
 
 内存发件箱默认容纳 1,024 个事件，含死信。重放会重置尝试次数。**接收方需要去重**，因为租约失效后旧工作线程仍可能完成外部操作。回执保留时间应超过重试窗口。使用 [SQL](src/outbox/sql.rs) 时，在迁移阶段执行 `ensure_schema`，连接可写主库，并在业务写入的同一事务中调用 `append_postgres_tx` 或 `append_mysql_tx`。失败时回滚。MySQL 需要支持 `SKIP LOCKED` 的 8 及以上版本与 InnoDB 引擎。定期执行 `prune_receipts` 清理过期回执。
 
+## 测量本机性能
+
+[adapter_perf](examples/adapter_perf.rs) 分别创建 1,000 和 4,000 个用户，观察登录、逐用户查询会话、发件箱写入与领取确认三个阶段的总耗时。每个事件携带 64 字节，计时包含内存分配和 UUID 生成。
+
+```sh
+cargo +stable run --locked --release -p liltwire-adapters --example adapter_perf
+```
+
 ## 验证
 
 在工作区根目录运行。[租约边界测试](tests/lease_boundaries.rs) 使用 Tokio 虚拟时钟。[Kubernetes 测试](tests/kubernetes.rs) 启动本机模拟 HTTP 服务。真实外部存储测试默认跳过，需要显式执行。
