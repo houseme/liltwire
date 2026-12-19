@@ -22,6 +22,56 @@ const PLAYER: u64 = 91;
 const OPCODE: u16 = 42;
 const DEADLINE: Duration = Duration::from_secs(5);
 
+#[test]
+fn handshake_bounds_credentials_before_invoking_the_host() -> io::Result<()> {
+    let registry = SessionRegistry::new(1, DEADLINE)?;
+    for len in [0, 4097] {
+        let login = Bytes::from(vec![1; len + 1]);
+        let result = authenticated::handshake(login, 7, &registry, |_| {
+            panic!("invalid credential length reached the verifier")
+        });
+        assert!(matches!(result, Err(e) if e.kind() == ErrorKind::PermissionDenied));
+    }
+    for len in [1, 4096] {
+        let login = Bytes::from(vec![1; len + 1]);
+        let (session, mut reply) = authenticated::handshake(login, 7, &registry, |credential| {
+            assert_eq!(credential.len(), len);
+            Ok(liltwire_gateway::identity::VerifiedPlayer {
+                player: PLAYER,
+                last_sequence: 123,
+            })
+        })?;
+        assert_eq!(reply.len(), 65);
+        assert_eq!(reply.get_u8(), 0x81);
+        assert_eq!(reply.get_u64_le(), PLAYER);
+        assert_eq!(reply.get_u64_le(), 7);
+        assert_eq!(reply.get_u64_le(), session.generation());
+        assert_eq!(reply.get_u64_le(), 123);
+        assert!(reply.as_ref() == session.ticket());
+        session.logout();
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_resume_frames_do_not_replace_the_live_session() -> io::Result<()> {
+    let registry = SessionRegistry::new(1, DEADLINE)?;
+    let original = registry.login(b"member", |_| Ok(PLAYER), 7)?;
+    let valid = resume(original.ticket());
+    let mut extra = valid.to_vec();
+    extra.push(0);
+    for frame in [valid.slice(..40), Bytes::from(extra)] {
+        let result = authenticated::handshake(frame, 7, &registry, |_| {
+            panic!("resume must never run the login verifier")
+        });
+        assert!(matches!(result, Err(e) if e.kind() == ErrorKind::PermissionDenied));
+        assert!(original.is_current());
+    }
+    let (next, _) = authenticated::handshake(valid, 7, &registry, |_| unreachable!())?;
+    assert!(next.is_current() && !original.is_current());
+    Ok(())
+}
+
 struct Score {
     points: u64,
     sequence: u64,

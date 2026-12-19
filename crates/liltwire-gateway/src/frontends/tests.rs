@@ -1,3 +1,4 @@
+//! Drive the runner's real listeners against counters and a shared room on loopback.
 use super::*;
 use liltwire::{Policy, RawUdp, Tcp, UdpConfig};
 use liltwire_gateway::{Backend, Config};

@@ -58,6 +58,7 @@ async fn main() -> io::Result<()> {
     run(listener).await
 }
 
+/// Serve independent counters until the watcher authorizes this backend to stop.
 pub async fn run(listener: TcpListener) -> io::Result<()> {
     eprintln!("counter backend listening on {}", listener.local_addr()?);
     let backend = Arc::new(Backend {

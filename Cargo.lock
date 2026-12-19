@@ -1627,21 +1627,26 @@ dependencies = [
 name = "liltwire-gateway"
 version = "0.1.0-beta.1"
 dependencies = [
+ "blake3",
  "bytes",
  "getrandom 0.4.4",
+ "hashbrown 0.17.2",
  "http-body-util",
  "hyper",
  "hyper-util",
  "liltwire",
  "liltwire-cluster",
  "liltwire-game",
+ "liltwire-observability",
  "rcgen",
  "rustls",
  "serde",
  "subtle",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml",
+ "tracing",
  "zeroize",
 ]
 

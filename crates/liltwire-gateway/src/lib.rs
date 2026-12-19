@@ -1,13 +1,21 @@
 //! In-process gateway for one service pool. Each session uses one ordered
 //! backend stream. Only endpoints speaking [wire] can participate in a move.
 //!
-//! This first implementation assumes trusted backends and a single gateway
-//! owner. No player data or ownership is recovered across process restarts.
+//! Start with [Gateway::new] for a static target or [Gateway::with_discovery]
+//! for interchangeable instances. Use [Placement] for a particular room.
+//! See [routing] for per-region, realm and application route groups.
+//! A [Binding] identifies a connection. The optional [authenticated] adapter
+//! establishes the player identity separately on a trusted room backend.
+//!
+//! The registry assumes trusted backends and one gateway owner. Restarting
+//! the process discards all session bindings and in-flight handoff decisions.
 
+pub mod admin;
 pub mod authenticated;
 pub mod discovery;
 pub mod identity;
 pub mod room;
+pub mod routing;
 mod session;
 pub mod wire;
 
@@ -35,7 +43,9 @@ use wire::{MAX_TOTAL, Message};
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Backend {
+    /// Dedicated upstream endpoint. Two instance names cannot alias one address.
     pub addr: SocketAddr,
+    /// Maximum occupied slots, including in-progress attachments and transfer reservations.
     pub capacity: usize,
 }
 
@@ -43,12 +53,19 @@ pub struct Backend {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Logical pool identity. A live reload cannot change this name.
     pub service: String,
+    /// Monotonic revision used to reject stale reloads and explicit placements.
     pub revision: u64,
+    /// Default destination for new sessions when discovery is disabled.
     pub target: String,
+    /// Immutable definitions of all known instances, keyed by backend name.
     pub backends: BTreeMap<String, Backend>,
+    /// Total retirement or migration deadline in milliseconds.
     pub window_ms: u64,
+    /// Per-session budget from freezing the source through activating the target, in milliseconds.
     pub max_pause_ms: u64,
+    /// Maximum number of simultaneous moves in one drain operation.
     pub parallelism: usize,
 }
 
@@ -61,6 +78,7 @@ pub struct GatewayLimits {
     /// Includes pending backend attachments. Migration reservations use only
     /// backend capacity, so a full gateway can still evacuate an instance.
     pub max_sessions: usize,
+    /// Optional message rate per connection, with up to one second of burst credit.
     pub messages_per_second: Option<u32>,
     /// Counts client payload bytes, excluding framing and gateway control data.
     pub bytes_per_second: Option<u64>,
@@ -77,6 +95,7 @@ impl Default for GatewayLimits {
 }
 
 impl GatewayLimits {
+    /// Reject zero session capacity or zero rates. Omit a rate to disable its limit.
     pub fn validate(&self) -> io::Result<()> {
         if self.max_sessions == 0
             || self.messages_per_second == Some(0)
@@ -93,9 +112,13 @@ impl GatewayLimits {
 /// accepted into the next queue, without implying network delivery.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GatewayStats {
+    /// True once the process has permanently sealed all new admissions.
     pub admissions_closed: bool,
+    /// Live registrations including sessions awaiting upstream attachment.
     pub active_sessions: usize,
+    /// Current registrations with an outstanding handoff plan.
     pub moving_sessions: usize,
+    /// Instances isolated pending reconciliation of ownership or release.
     pub uncertain_backends: usize,
     /// Successful registrations, including any later backend attach failures.
     pub admitted_sessions: u64,
@@ -103,9 +126,13 @@ pub struct GatewayStats {
     pub rejected_sessions: u64,
     /// Registered sessions terminated for client traffic exceeding a budget.
     pub rate_limited_sessions: u64,
+    /// Application messages admitted to upstream queues from clients.
     pub client_messages: u64,
+    /// Payload bytes corresponding to admitted client messages.
     pub client_bytes: u64,
+    /// Application replies admitted to frontend queues.
     pub server_messages: u64,
+    /// Payload bytes corresponding to admitted replies.
     pub server_bytes: u64,
 }
 
@@ -118,6 +145,7 @@ fn busy(reason: &'static str) -> io::Error {
 }
 
 impl Config {
+    /// Parse and validate a route table as standalone TOML without the runner's outer settings.
     pub fn parse(input: &str) -> io::Result<Self> {
         let config: Self =
             toml::from_str(input).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
@@ -125,6 +153,7 @@ impl Config {
         Ok(config)
     }
 
+    /// Check instance identity, address uniqueness, usable slot counts and migration budgets.
     pub fn validate(&self) -> io::Result<()> {
         if self.service.trim().is_empty()
             || self.revision == 0
@@ -161,8 +190,11 @@ impl Config {
 /// Process-local connection identity and the current owner generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
+    /// Local connection identifier that survives a successful handoff.
     pub id: u64,
+    /// Current upstream instance name.
     pub backend: String,
+    /// Session generation to supply as a precondition for a move.
     pub epoch: u64,
 }
 
@@ -171,18 +203,24 @@ pub struct Binding {
 /// backend name. The game host must still check its lease and membership.
 #[derive(Clone, Copy, Debug)]
 pub struct Placement<'a> {
+    /// Gateway configuration revision against which the host resolved this placement.
     pub revision: u64,
+    /// Exact destination required by the application. Pinned sessions cannot
+    /// fall back or participate in individual session handoff.
     pub backend: &'a str,
 }
 
 struct Entry {
     binding: Binding,
+    route: Option<routing::RouteKey>,
+    pinned: bool,
     commands: mpsc::Sender<Transfer>,
 }
 
 struct Registry {
     config: Config,
     pool: Option<discovery::Pool>,
+    routes: Option<routing::WorldRoutes>,
     next_id: u64,
     admissions_closed: bool,
     rejected_sessions: u64,
@@ -269,6 +307,8 @@ struct Plan {
     quarantine: Quarantine,
 }
 
+// If a transfer future is cancelled, Plan::drop isolates exactly those
+// participants whose last state transition is still unconfirmed.
 enum Quarantine {
     None,
     Source,
@@ -313,13 +353,18 @@ impl Plan {
             return Err(busy("target retired during preparation"));
         }
         state.check_destination(&self.target)?;
-        let entry = state
-            .sessions
+        let Registry {
+            sessions, routes, ..
+        } = &mut *state;
+        let entry = sessions
             .get_mut(&self.old.id)
             .ok_or_else(|| invalid("session closed"))?;
         if entry.binding != self.old {
             return Err(invalid("stale ownership"));
         }
+        entry.check_move(routes.as_ref(), &self.target)?;
+        // The plan now holds the old owner's slot until cleanup finishes.
+        // The new owner keeps its reserved slot without a release/reacquire gap.
         std::mem::swap(&mut registration.slot, &mut self.slot);
         self.quarantine = Quarantine::Both;
         entry.binding.backend.clone_from(&self.target);
@@ -360,10 +405,12 @@ impl Plan {
 }
 
 impl Gateway {
+    /// Create a static routing pool with the default shared admission policy.
     pub fn new(config: Config) -> io::Result<Self> {
         Self::with_limits(config, GatewayLimits::default())
     }
 
+    /// Validate both policies and allocate the shared registration and backend slot budgets.
     pub fn with_limits(config: Config, limits: GatewayLimits) -> io::Result<Self> {
         config.validate()?;
         limits.validate()?;
@@ -384,6 +431,7 @@ impl Gateway {
             state: Mutex::new(Registry {
                 config,
                 pool: None,
+                routes: None,
                 slots,
                 next_id: 0,
                 admissions_closed: false,
@@ -408,6 +456,7 @@ impl Gateway {
         self.0.state.lock().expect("gateway registry poisoned")
     }
 
+    /// Copy the current bindings for inspection. They can change before a subsequent move.
     pub fn sessions(&self) -> Vec<Binding> {
         self.lock()
             .sessions
@@ -434,6 +483,7 @@ impl Gateway {
         }
     }
 
+    /// Return a snapshot of the current routes without retaining the registry lock.
     pub fn config(&self) -> Config {
         self.lock().config.clone()
     }
@@ -447,13 +497,19 @@ impl Gateway {
     /// Publish a newer revision atomically. Add new instances under distinct
     /// names. Existing identities, their capacities and addresses remain fixed.
     pub fn reload(&self, config: Config) -> io::Result<()> {
-        self.install(config, None)
+        self.install(config, None, None)
     }
 
-    fn install(&self, config: Config, discovery: Option<discovery::Discovery>) -> io::Result<()> {
+    fn install(
+        &self,
+        config: Config,
+        discovery: Option<discovery::Discovery>,
+        routes: Option<routing::WorldRoutes>,
+    ) -> io::Result<()> {
         config.validate()?;
         let mut state = self.lock();
-        if discovery.is_some() != state.pool.is_some() {
+        if discovery.is_some() != state.pool.is_some() || routes.is_some() != state.routes.is_some()
+        {
             return Err(invalid("cannot change discovery mode on reload"));
         }
         if config.revision <= state.config.revision
@@ -480,13 +536,14 @@ impl Gateway {
             pool.policy = discovery;
         }
         state.config = config;
+        state.routes = routes;
         Ok(())
     }
 
     /// Relay a host-admitted frontend (plain trusted stream, legacy after KEY,
     /// or TLS). The gateway owns the stream until this future exits.
     pub async fn serve_session(&self, front: TcpSession) -> io::Result<()> {
-        self.serve_front(session::Front::Stream(Box::new(front)), None)
+        self.serve_front(session::Front::Stream(Box::new(front)), None, None)
             .await
     }
 
@@ -497,8 +554,12 @@ impl Gateway {
         front: TcpSession,
         placement: Placement<'_>,
     ) -> io::Result<()> {
-        self.serve_front(session::Front::Stream(Box::new(front)), Some(placement))
-            .await
+        self.serve_front(
+            session::Front::Stream(Box::new(front)),
+            None,
+            Some(placement),
+        )
+        .await
     }
 
     /// Relay message-oriented transports. Each channel item is one application payload.
@@ -507,7 +568,7 @@ impl Gateway {
         incoming: mpsc::Receiver<bytes::Bytes>,
         outgoing: mpsc::Sender<bytes::Bytes>,
     ) -> io::Result<()> {
-        self.serve_front(session::Front::Messages { incoming, outgoing }, None)
+        self.serve_front(session::Front::Messages { incoming, outgoing }, None, None)
             .await
     }
 
@@ -520,6 +581,7 @@ impl Gateway {
     ) -> io::Result<()> {
         self.serve_front(
             session::Front::Messages { incoming, outgoing },
+            None,
             Some(placement),
         )
         .await
@@ -528,6 +590,7 @@ impl Gateway {
     async fn serve_front(
         &self,
         front: session::Front,
+        route: Option<routing::RouteKey>,
         placement: Option<Placement<'_>>,
     ) -> io::Result<()> {
         let (tx, rx) = mpsc::channel(1);
@@ -542,7 +605,7 @@ impl Gateway {
             } else if state.sessions.len() >= self.0.limits.max_sessions {
                 Err(busy("gateway is full"))
             } else {
-                state.admit(id, placement)
+                state.admit(id, route, placement)
             }
             .inspect_err(|_| state.rejected_sessions = state.rejected_sessions.saturating_add(1))?;
             let addr = state.address(&backend)?;
@@ -556,6 +619,8 @@ impl Gateway {
                 id,
                 Entry {
                     binding,
+                    route,
+                    pinned: placement.is_some(),
                     commands: tx,
                 },
             );
@@ -568,7 +633,13 @@ impl Gateway {
                 addr,
             )
         };
-        session::run(registration, front, addr, rx).await
+        // A session measurement spans upstream Attach through relay shutdown.
+        // Admission failures have no registered lifetime and are counted separately.
+        liltwire_observability::observe(
+            liltwire_observability::Operation::Session,
+            session::run(registration, front, addr, rx),
+        )
+        .await
     }
 
     fn plan(
@@ -587,6 +658,7 @@ impl Gateway {
         if entry.binding.epoch != epoch || epoch == u64::MAX || entry.binding.backend == target {
             return Err(invalid("stale epoch or same backend"));
         }
+        entry.check_move(state.routes.as_ref(), target)?;
         if state.moving.contains_key(&id) {
             return Err(busy("session already moving"));
         }
@@ -609,6 +681,13 @@ impl Gateway {
 
     /// Move one specific connection generation. No reconnect or client KEY
     /// renegotiation is required.
+    ///
+    /// # Errors
+    ///
+    /// Rejects pinned or stale bindings and unavailable or out-of-scope
+    /// destinations before freezing.
+    /// A later error may follow a committed switch. Check [Self::sessions]
+    /// and [Self::backend_stats] before deciding on further action.
     pub async fn move_session(&self, id: u64, expected_epoch: u64, target: &str) -> io::Result<()> {
         let plan = {
             let mut state = self.lock();
@@ -621,6 +700,13 @@ impl Gateway {
 
     /// Permanently close source admissions, then transfer all current owners
     /// with fixed parallelism. A repeated request cannot extend the deadline.
+    ///
+    /// # Errors
+    ///
+    /// Pinned owners or out-of-scope moves fail before sealing.
+    /// Reservation, transfer or deadline failures after sealing leave the
+    /// source sealed. Completed moves remain committed. This operation alone
+    /// never grants shutdown permission to the backend.
     pub async fn drain(&self, source: &str, target: &str) -> io::Result<usize> {
         let deadline = self.seal(source, target)?;
         self.retire(source, target, deadline).await
@@ -636,6 +722,14 @@ impl Gateway {
             return Err(invalid("unavailable or identical evacuation target"));
         }
         state.check_destination(target)?;
+        // A rejected route or pinned owner must not seal its source.
+        for entry in state
+            .sessions
+            .values()
+            .filter(|e| e.binding.backend == source)
+        {
+            entry.check_move(state.routes.as_ref(), target)?;
+        }
         let deadline = start + state.config.window();
         let deadline = *state.sealed.entry(source.to_owned()).or_insert(deadline);
         if state.config.target == source {

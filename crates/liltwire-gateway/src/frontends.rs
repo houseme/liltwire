@@ -9,7 +9,7 @@ use liltwire::{
 use liltwire_gateway::Gateway;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde::Deserialize;
-use std::{collections::HashMap, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{hash::RandomState, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     sync::mpsc,
@@ -21,19 +21,28 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 const UDP_MAX: usize = 1200;
 const MAX_PEERS: usize = 1024;
 
+/// Optional listeners and their shared browser and certificate settings.
 #[derive(Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Ports {
+    /// Plain WebSocket listener for binary application messages.
     pub websocket: Option<SocketAddr>,
+    /// Datagram listener with temporary peer-address sessions.
     pub udp: Option<SocketAddr>,
+    /// QUIC endpoint using its reliable framed stream.
     pub quic: Option<SocketAddr>,
+    /// HTTP/3 endpoint accepting a client-initiated bidirectional stream.
     pub webtransport: Option<SocketAddr>,
+    /// PEM certificate chain for QUIC and WebTransport.
     pub cert: Option<PathBuf>,
+    /// PEM private key corresponding to the leaf certificate.
     pub key: Option<PathBuf>,
+    /// Exact origin to allow for browser requests that declare one.
     pub origin: Option<String>,
 }
 
 impl Ports {
+    /// Check socket conflicts and the TLS identity before binding any endpoints.
     pub fn validate(&self, tcp: SocketAddr) -> io::Result<()> {
         for group in [
             [Some(tcp), self.websocket, None],
@@ -82,16 +91,18 @@ impl Ports {
     }
 }
 
+/// Optional frontend sockets, pending QUIC accepts and live UDP peer queues.
 pub struct Listeners {
     ws: Option<TcpListener>,
     wt: Option<wt::Endpoint<wt::endpoint::endpoint_side::Server>>,
     quic: Option<Arc<QuicEndpoint>>,
     udp: Option<Arc<UdpSocket>>,
-    peers: HashMap<SocketAddr, mpsc::Sender<Bytes>>,
+    peers: hashbrown::HashMap<SocketAddr, mpsc::Sender<Bytes>, RandomState>,
     accepting: JoinSet<io::Result<QuicConnection>>,
 }
 
 impl Listeners {
+    /// Open the enabled listeners together. A bind failure drops prior sockets.
     pub async fn bind(p: &Ports) -> io::Result<Self> {
         let tls = p.tls()?;
         let ws = match p.websocket {
@@ -124,11 +135,12 @@ impl Listeners {
             wt,
             udp,
             quic,
-            peers: HashMap::new(),
+            peers: Default::default(),
             accepting: JoinSet::new(),
         })
     }
 
+    /// Stop admitting peers on shutdown and keep forwarding for existing sessions.
     pub async fn run(
         mut self,
         gateway: Gateway,
@@ -137,6 +149,7 @@ impl Listeners {
     ) -> io::Result<()> {
         let mut sessions = JoinSet::new();
         let config = TcpConfig::plain();
+        // The extra byte distinguishes a maximum-size datagram from a truncated one.
         let mut buf = [0; UDP_MAX + 1];
         let mut draining = false;
         loop {
@@ -192,15 +205,20 @@ impl Listeners {
                 packet=async{self.udp.as_ref().unwrap().recv_from(&mut buf).await},if self.udp.is_some()=>{
                     let (n,peer)=packet?;
                     if !(1..=UDP_MAX).contains(&n){continue}
-                    if self.peers.get(&peer).is_none_or(mpsc::Sender::is_closed){
-                        if !active{continue}
-                        if self.peers.len()>=MAX_PEERS{self.peers.retain(|_,tx|!tx.is_closed());}
-                        let (tx,rx)=mpsc::channel(16);
-                        self.peers.insert(peer,tx);
-                        sessions.spawn(serve_udp(gateway.clone(),self.udp.as_ref().unwrap().clone(),peer,rx));
+                    // One lookup for established peers. Reserve before copying so
+                    // overloaded players don't allocate buffers for dropped packets.
+                    if let Some(tx) = self.peers.get(&peer).filter(|tx| !tx.is_closed()) {
+                        if let Ok(slot) = tx.try_reserve() {
+                            slot.send(Bytes::copy_from_slice(&buf[..n]));
+                        }
+                        continue;
                     }
-                    // UDP may drop packets on overload. Never stall unrelated peers.
-                    let _=self.peers[&peer].try_send(Bytes::copy_from_slice(&buf[..n]));
+                    if !active { continue }
+                    if self.peers.len() >= MAX_PEERS { self.peers.retain(|_,tx| !tx.is_closed()); }
+                    let (tx,rx) = mpsc::channel(16);
+                    let _ = tx.try_send(Bytes::copy_from_slice(&buf[..n]));
+                    self.peers.insert(peer,tx);
+                    sessions.spawn(serve_udp(gateway.clone(),self.udp.as_ref().unwrap().clone(),peer,rx));
                 }
             }
         }
@@ -217,6 +235,7 @@ async fn serve_ws(gateway: Gateway, stream: TcpStream, origin: Option<String>) -
             tokio::select! {
                 Some(body) = replies.recv() => ws.send(body).await?,
                 msg = async {
+                    // A full relay queue must exert backpressure before consuming the next message.
                     let permit = tx.reserve().await.map_err(io::Error::other)?;
                     io::Result::Ok((permit, ws.recv().await?))
                 } => match msg? {

@@ -1,3 +1,4 @@
+//! Script both ends of a live session to check handoff barriers and failure recovery.
 use std::{io, time::Duration};
 
 use bytes::Bytes;
@@ -516,6 +517,10 @@ async fn lost_active_ack_closes_session_within_pause_budget() {
     let (mut watch, task) = request_drain(&gateway, &a).await;
     let mut target = Counter::reserve(&b).await;
     client.backend.peer.expect(Message::Freeze).await;
+    // The target has a reservation even though the source still owns the session.
+    let stats = gateway.backend_stats(None);
+    assert_eq!((stats[0].occupied, stats[1].occupied), (1, 1));
+    assert!(stats[0].sealed && !stats[0].eligible && stats[1].eligible);
     client
         .backend
         .peer
@@ -545,6 +550,12 @@ async fn lost_active_ack_closes_session_within_pause_budget() {
     assert!(drain.unwrap().is_err());
     assert!(gateway.sessions().is_empty());
     assert_eq!(gateway.stats().uncertain_backends, 2);
+    assert!(
+        gateway
+            .backend_stats(None)
+            .iter()
+            .all(|b| b.uncertain && !b.eligible && b.occupied == 0)
+    );
     assert!(
         !matches!(
             timeout(CLOSE_TIMEOUT, client.front.recv()).await.unwrap(),

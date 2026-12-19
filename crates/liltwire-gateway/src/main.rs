@@ -4,9 +4,13 @@
 mod frontends;
 mod metrics;
 use liltwire::{Tcp, TcpConfig};
-use liltwire_gateway::{Config, Gateway, GatewayLimits, discovery::Discovery};
+use liltwire_gateway::{
+    Config, Gateway, GatewayLimits,
+    discovery::{CircuitState, Discovery},
+};
 use serde::Deserialize;
 use std::{
+    fmt::Write,
     io::{self, BufRead},
     net::SocketAddr,
     path::PathBuf,
@@ -80,6 +84,41 @@ fn load(path: &std::path::Path) -> io::Result<Settings> {
     Ok(file)
 }
 
+fn backend_report(gateway: &Gateway, args: &[&str]) -> io::Result<String> {
+    let name = match args {
+        [] => None,
+        [name] => Some(*name),
+        _ => return Err(invalid("usage: backends [NAME]")),
+    };
+    let rows = gateway.backend_stats(name);
+    if rows.is_empty() {
+        return Err(invalid("unknown backend"));
+    }
+    let mut report = String::new();
+    for b in rows {
+        let route = match b.healthy {
+            Some(true) => "healthy",
+            Some(false) => "unhealthy",
+            None if b.target => "target",
+            None => "standby",
+        };
+        let circuit = match b.circuit {
+            CircuitState::Disabled => "disabled",
+            CircuitState::Closed => "closed",
+            CircuitState::Open => "open",
+            CircuitState::HalfOpen => "half_open",
+            CircuitState::Probing => "probing",
+        };
+        writeln!(report,
+            "backend={:?} revision={} route={route} capacity={} occupied={} free={} eligible={} \
+             sealed={} uncertain={} circuit={circuit} attach_failures_total={} circuit_trips_total={}",
+            b.name, b.revision, b.capacity, b.occupied, b.capacity - b.occupied, b.eligible,
+            b.sealed, b.uncertain, b.attach_failures, b.circuit_trips
+        ).expect("writing to a String cannot fail");
+    }
+    Ok(report)
+}
+
 async fn admin(gateway: Gateway, line: String) -> io::Result<()> {
     match line.split_whitespace().collect::<Vec<_>>().as_slice() {
         ["move", id, epoch, target] => {
@@ -90,15 +129,15 @@ async fn admin(gateway: Gateway, line: String) -> io::Result<()> {
                     target,
                 )
                 .await?;
-            eprintln!("moved session {id} to {target}");
+            tracing::info!("moved session {id} to {target}");
         }
         ["drain", source, target] => {
             let count = gateway.drain(source, target).await?;
-            eprintln!("drained {count} sessions from {source} to {target}");
+            tracing::info!("drained {count} sessions from {source} to {target}");
         }
         _ => {
             return Err(invalid(
-                "commands: status | stats | reload | move ID EPOCH TARGET | drain SOURCE TARGET",
+                "commands: status | stats | backends [NAME] | reload | move ID EPOCH TARGET | drain SOURCE TARGET",
             ));
         }
     }
@@ -126,6 +165,10 @@ async fn main() -> io::Result<()> {
         );
         return Ok(());
     }
+    liltwire_observability::run("liltwire-gateway", serve(settings, path)).await
+}
+
+async fn serve(settings: Settings, path: PathBuf) -> io::Result<()> {
     let gateway = match settings.discovery.clone() {
         Some(discovery) => Gateway::with_discovery(settings.routes, settings.limits, discovery)?,
         None => Gateway::with_limits(settings.routes, settings.limits)?,
@@ -133,7 +176,7 @@ async fn main() -> io::Result<()> {
     let mut tasks = JoinSet::new();
     if let Some(addr) = settings.metrics {
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        eprintln!("metrics listening on {}", listener.local_addr()?);
+        tracing::info!("metrics listening on {}", listener.local_addr()?);
         tasks.spawn(metrics::serve(listener, gateway.clone()));
     }
     let listener = Tcp::bind(settings.listen, TcpConfig::plain()).await?;
@@ -144,16 +187,17 @@ async fn main() -> io::Result<()> {
         settings.transports.origin.clone(),
         shutdown,
     ));
-    eprintln!("listening on {}", listener.local_addr()?);
+    tracing::info!("listening on {}", listener.local_addr()?);
     let mut sessions = JoinSet::new();
     for (source, target) in settings.watch.clone() {
         let gateway = gateway.clone();
         tasks.spawn(async move {
             let count = gateway.watch_backend(&source, &target).await?;
-            eprintln!("stop confirmed for {source} after moving {count} sessions to {target}");
+            tracing::info!("stop confirmed for {source} after moving {count} sessions to {target}");
             io::Result::Ok(())
         });
     }
+    // Keep blocking terminal reads outside Tokio and bound the backlog of operator commands.
     let (input, mut commands) = mpsc::channel(16);
     std::thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
@@ -173,12 +217,18 @@ async fn main() -> io::Result<()> {
                     let gateway=gateway.clone();
                     sessions.spawn(async move{gateway.serve_session(front).await});
                 }
-                Err(e)=>{eprintln!("accept: {e}");tokio::time::sleep(Duration::from_millis(20)).await;}
+                Err(e)=>{tracing::warn!("accept: {e}");tokio::time::sleep(Duration::from_millis(20)).await;}
             },
-            Some(command)=commands.recv()=>match command.trim(){
-                "stats"=>eprintln!("{:?}",gateway.stats()),
-                "status"=>eprintln!("revision={} target={} sessions={:?}",gateway.config().revision,gateway.config().target,gateway.sessions()),
-                "reload"=>{
+            Some(command)=commands.recv()=>match command.split_whitespace().collect::<Vec<_>>().as_slice(){
+                ["stats"]=>eprintln!("{:?}",gateway.stats()),
+                ["status"]=>eprintln!("revision={} target={} sessions={:?}",gateway.config().revision,gateway.config().target,gateway.sessions()),
+                ["backends", args @ ..]=>match backend_report(&gateway,args) {
+                    Ok(report)=>eprint!("{report}"),
+                    Err(e)=>eprintln!("control: {e}"),
+                },
+                ["reload"]=>{
+                    // Validate the whole file before publishing routes. Listener and watch
+                    // tasks keep their startup settings for the lifetime of this process.
                     let path=path.clone();
                     let candidate=tokio::task::spawn_blocking(move||load(&path)).await.map_err(io::Error::other)?;
                     let result=candidate.and_then(|next|{
@@ -193,11 +243,11 @@ async fn main() -> io::Result<()> {
                         }
                     });
                     match result{
-                        Ok(())=>eprintln!("applied revision {}",gateway.config().revision),
-                        Err(e)=>eprintln!("reload rejected: {e}"),
+                        Ok(())=>tracing::info!("applied revision {}",gateway.config().revision),
+                        Err(e)=>tracing::warn!(kind=?e.kind(),"reload rejected"),
                     }
                 }
-                _ if tasks.len() >= settings.watch.len() + 16 => eprintln!("control queue full"),
+                _ if tasks.len() >= settings.watch.len() + 16 => tracing::warn!("control queue full"),
                 _=>{tasks.spawn(admin(gateway.clone(),command));}
             },
             Some(result)=tasks.join_next()=>report("control",result),
@@ -208,11 +258,13 @@ async fn main() -> io::Result<()> {
     drop(listener);
     let _ = stop.send(());
     // Stopping the frontend process is distinct from draining one backend.
-    eprintln!(
+    tracing::info!(
         "admissions closed. Waiting for {} sessions",
         gateway.stats().active_sessions
     );
-    finish_sessions(sessions, frontends, settings.shutdown_timeout_secs).await
+    let result = finish_sessions(sessions, frontends, settings.shutdown_timeout_secs).await;
+    tasks.shutdown().await;
+    result
 }
 
 async fn finish_sessions(
@@ -247,13 +299,78 @@ async fn finish_sessions(
 
 fn report(label: &str, result: Result<io::Result<()>, tokio::task::JoinError>) {
     if let Err(e) = result.map_err(io::Error::other).and_then(|r| r) {
-        eprintln!("{label}: {e}");
+        tracing::warn!("{label}: {e}");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metrics_listener_must_be_local_and_separate_from_every_tcp_role() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("gateway.toml");
+        let config = include_str!("../../../room.toml");
+        for addr in [
+            "0.0.0.0:7090",
+            "127.0.0.1:7100",
+            "127.0.0.1:7101",
+            "127.0.0.1:7102",
+        ] {
+            std::fs::write(&file, format!("metrics = \"{addr}\"\n{config}"))?;
+            assert!(
+                matches!(load(&file), Err(e) if e.kind() == io::ErrorKind::InvalidInput),
+                "{addr}"
+            );
+        }
+        std::fs::write(&file, format!("metrics = \"127.0.0.1:7090\"\n{config}"))?;
+        assert_eq!(load(&file)?.metrics, Some(([127, 0, 0, 1], 7090).into()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn backends_reports_static_routes_and_rejects_invalid_queries() -> io::Result<()> {
+        let settings: Settings = toml::from_str(include_str!("../../../gateway.toml")).unwrap();
+        let g = Gateway::new(settings.routes)?;
+        let before = g.prometheus();
+        let all = backend_report(&g, &[])?;
+        let mut lines = all.lines();
+        let blue = lines.next().unwrap();
+        assert!(blue.starts_with("backend=\"blue\" revision=1 route=target "));
+        assert!(blue.contains("capacity=100 occupied=0 free=100 eligible=true"));
+        assert!(blue.contains("circuit=disabled"));
+        let green = lines.next().unwrap();
+        assert!(green.starts_with("backend=\"green\" revision=1 route=standby "));
+        assert!(green.contains("eligible=false"));
+        assert!(lines.next().is_none());
+        assert_eq!(backend_report(&g, &["green"])?.trim(), green);
+        for args in [&["missing"][..], &["blue", "green"]] {
+            let error = backend_report(&g, args).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(before, g.prometheus());
+        g.drain("blue", "green").await?;
+        assert!(backend_report(&g, &["blue"])?.contains("eligible=false sealed=true"));
+        assert!(backend_report(&g, &["green"])?.contains("route=target"));
+        Ok(())
+    }
+
+    #[test]
+    fn backends_distinguishes_health_from_admission() -> io::Result<()> {
+        let settings: Settings = toml::from_str(include_str!("../../../gateway.toml")).unwrap();
+        let discovery = toml::from_str("healthy = ['green']").unwrap();
+        let g = Gateway::with_discovery(settings.routes, GatewayLimits::default(), discovery)?;
+        let blue = backend_report(&g, &["blue"])?;
+        assert!(blue.contains("route=unhealthy") && blue.contains("eligible=false"));
+        let green = backend_report(&g, &["green"])?;
+        assert!(green.contains("route=healthy") && green.contains("eligible=true"));
+        assert!(green.contains("circuit=closed"));
+        g.close_admissions();
+        let green = backend_report(&g, &["green"])?;
+        assert!(green.contains("route=healthy") && green.contains("eligible=false"));
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_uses_one_deadline_for_all_transports() {

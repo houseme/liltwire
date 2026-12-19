@@ -1,8 +1,9 @@
+//! Exercise discovery revisions, pinned placement and circuit transitions on loopback.
 use bytes::Bytes;
 use liltwire::{FrameReader, FrameWriter};
 use liltwire_gateway::{
     Backend, Config, Gateway, GatewayLimits,
-    discovery::Discovery,
+    discovery::{CircuitState, Discovery},
     wire::{MAX_TOTAL, Message},
 };
 use std::{
@@ -86,6 +87,9 @@ async fn discovery_weights_load_and_replaces_health_without_moving_owners() {
             live.push((connect(&g), request(listener).await));
         }
         let old = g.sessions();
+        let stats = g.backend_stats(None);
+        assert_eq!((stats[0].occupied, stats[1].occupied), (2, 2));
+        assert!(!stats[0].eligible && stats[1].eligible);
         let mut config = g.config();
         config.revision = 2;
         assert!(g.reload(config.clone()).is_err());
@@ -95,6 +99,9 @@ async fn discovery_weights_load_and_replaces_health_without_moving_owners() {
         );
         assert_eq!(g.config().revision, 1);
         g.reload_discovery(config.clone(), policy(&[])).unwrap();
+        assert!(g.backend_stats(None).iter().all(|b| {
+            b.revision == 2 && b.healthy == Some(false) && !b.eligible && b.occupied == 2
+        }));
         assert!(g.reload_discovery(config.clone(), policy(&["b"])).is_err());
         assert_eq!(finish(connect(&g).1).await, ErrorKind::WouldBlock);
         assert_eq!(g.sessions(), old);
@@ -150,6 +157,10 @@ async fn transport_failure_opens_the_circuit_and_only_one_half_open_attach_may_r
         let failed = connect(&g);
         drop(request(&listener).await);
         assert_ne!(finish(failed.1).await, ErrorKind::WouldBlock);
+        let stats = &g.backend_stats(Some("a"))[0];
+        assert_eq!(stats.circuit, CircuitState::Open);
+        assert!(!stats.eligible);
+        assert_eq!((stats.attach_failures, stats.circuit_trips), (1, 1));
         assert!(
             g.prometheus()
                 .contains("backend_circuit_open{backend=\"a\"} 1\n")
@@ -163,12 +174,22 @@ async fn transport_failure_opens_the_circuit_and_only_one_half_open_attach_may_r
         pause();
         advance(Duration::from_secs(11)).await;
         resume();
+        let stats = &g.backend_stats(Some("a"))[0];
+        assert_eq!(stats.circuit, CircuitState::HalfOpen);
+        assert!(stats.eligible);
         assert!(
             g.prometheus()
                 .contains("backend_circuit_half_open{backend=\"a\"} 1\n")
         );
         let probe = connect(&g);
         let _peer = request(&listener).await;
+        let stats = &g.backend_stats(Some("a"))[0];
+        assert_eq!(stats.circuit, CircuitState::Probing);
+        assert!(!stats.eligible);
+        assert!(
+            g.prometheus()
+                .contains("backend_circuit_half_open{backend=\"a\"} 1\n")
+        );
         assert_eq!(finish(connect(&g).1).await, ErrorKind::WouldBlock);
         probe.1.abort();
         assert!(probe.1.await.unwrap_err().is_cancelled());

@@ -15,27 +15,58 @@ const MAGIC: &[u8; 4] = b"LWG\x01";
 const HEADER_LEN: usize = MAGIC.len() + 1;
 const BINDING_LEN: usize = 2 * size_of::<u64>();
 
+/// Version-one application and control messages on a trusted upstream stream.
 #[derive(Debug, Eq, PartialEq, Clone)]
 pub enum Message {
-    Attach { id: u64, epoch: u64 },
+    /// Establish a new upstream session before forwarding application traffic.
+    Attach {
+        /// Connection assigned by this gateway.
+        id: u64,
+        /// Initial generation of this binding.
+        epoch: u64,
+    },
+    /// Accept normal forwarding on the attached stream.
     Attached,
+    /// Nonempty application payload in either direction.
     Data(Bytes),
-    Reserve { id: u64, epoch: u64 },
+    /// Prepare a destination without pausing the active session.
+    Reserve {
+        /// Existing connection that will keep its frontend.
+        id: u64,
+        /// Proposed next generation, pending a successful handoff.
+        epoch: u64,
+    },
+    /// Destination has reserved resources and can receive a snapshot.
     Ready,
+    /// Stop source mutations and emit earlier replies before the snapshot.
     Freeze,
+    /// Serialized session state that marks the end of source output.
     Snapshot(Bytes),
+    /// Install the source state on the destination without activating it.
     Restore(Bytes),
+    /// Destination finished staging and awaits the ownership decision.
     Restored,
+    /// Authorize destination traffic after committing the new binding.
     Activate,
+    /// Confirm that the destination has begun serving.
     Active,
+    /// Request source recovery after a failure before commit.
     Resume,
+    /// The source has returned to normal forwarding.
     Resumed,
+    /// Discard frozen source state after destination activation.
     Release,
+    /// Confirm that no session state remains on the old backend.
     Released,
+    /// Open a dedicated control stream for retirement notifications.
     Watch,
+    /// Request evacuation of the watched backend.
     Drain,
+    /// Grant shutdown permission after the gateway reconciles all moves.
     SafeToStop,
+    /// Acknowledge receipt of shutdown permission.
     StopAccepted,
+    /// Explicitly decline the pending operation on this stream.
     Rejected,
 }
 

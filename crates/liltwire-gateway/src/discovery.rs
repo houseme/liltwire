@@ -12,6 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
     io::{self, ErrorKind},
+    ops::Bound::{Included, Unbounded},
     time::Duration,
 };
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
@@ -20,6 +21,7 @@ use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Discovery {
+    /// Complete set of interchangeable instances eligible for health-based selection.
     pub healthy: BTreeSet<String>,
     /// Consecutive transient failures while attaching new owners. Defaults to 3.
     #[serde(default = "default_threshold")]
@@ -38,6 +40,7 @@ fn default_cooldown() -> u64 {
 }
 
 impl Discovery {
+    /// Check all healthy names against this route revision and validate circuit timing.
     pub fn validate(&self, routes: &Config) -> io::Result<()> {
         if self.failure_threshold == 0
             || self.cooldown_ms == 0
@@ -55,6 +58,52 @@ impl Discovery {
     fn cooldown(&self) -> Duration {
         Duration::from_millis(self.cooldown_ms)
     }
+}
+
+/// Per-backend capacity and admission state at one route revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendStats {
+    /// Configured backend name.
+    pub name: String,
+    /// Revision used to evaluate this backend.
+    pub revision: u64,
+    /// Whether this is the static admission target.
+    pub target: bool,
+    /// Membership in the discovery health list, or None for static routing.
+    pub healthy: Option<bool>,
+    /// Maximum number of backend slots.
+    pub capacity: usize,
+    /// Taken slots, including pending attachments and migration reservations.
+    pub occupied: usize,
+    /// Whether an unpinned new session can currently select this backend.
+    /// On scoped gateways this covers any group in the route table. It does
+    /// not guarantee admission for a particular [crate::routing::RouteKey].
+    pub eligible: bool,
+    /// Retirement has closed admissions to this instance.
+    pub sealed: bool,
+    /// A handoff left ownership or cleanup unresolved.
+    pub uncertain: bool,
+    /// Current discovery circuit state.
+    pub circuit: CircuitState,
+    /// Transient Attach failures observed in discovery mode.
+    pub attach_failures: u64,
+    /// Transitions into cooldown, including failed probes.
+    pub circuit_trips: u64,
+}
+
+/// Discovery circuit state for new attachments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CircuitState {
+    /// Static routing has no circuit breaker.
+    Disabled,
+    /// Ordinary attachment is allowed by the circuit.
+    Closed,
+    /// Waiting for cooldown to end.
+    Open,
+    /// One trial attachment is allowed.
+    HalfOpen,
+    /// The trial attachment is in flight.
+    Probing,
 }
 
 #[derive(Default)]
@@ -165,10 +214,17 @@ impl Registry {
     pub(super) fn admit(
         &mut self,
         id: u64,
+        route: Option<crate::routing::RouteKey>,
         placement: Option<crate::Placement<'_>>,
     ) -> io::Result<(String, OwnedSemaphorePermit)> {
         if placement.is_some_and(|p| p.revision != self.config.revision) {
             return Err(invalid("stale placement revision"));
+        }
+        let targets = crate::routing::targets(self.routes.as_ref(), route)?;
+        if let (Some(names), Some(owner)) = (targets, placement)
+            && !names.contains(owner.backend)
+        {
+            return Err(invalid("owner outside route"));
         }
         let Some(pool) = &self.pool else {
             let name = placement.map_or(self.config.target.as_str(), |p| p.backend);
@@ -177,12 +233,12 @@ impl Registry {
         let now = Instant::now();
         // Compare occupied / capacity exactly. Include outstanding migration
         // reservations. Rotate ties, including when all instances are idle.
-        let name = pool
-            .policy
-            .healthy
+        let name = targets
+            .unwrap_or(&pool.policy.healthy)
             .iter()
             .filter(|name| {
                 placement.is_none_or(|p| p.backend == name.as_str())
+                    && (targets.is_none() || pool.policy.healthy.contains(*name))
                     && !self.sealed.contains_key(*name)
                     && !self.uncertain.contains(*name)
                     && pool.available(name, now)
@@ -213,6 +269,7 @@ impl Registry {
 }
 
 impl Gateway {
+    /// Build a pool using trusted health snapshots, proportional occupancy and circuit breakers.
     pub fn with_discovery(
         config: Config,
         limits: GatewayLimits,
@@ -230,9 +287,67 @@ impl Gateway {
 
     /// Apply routes and availability atomically. In-flight probes, cooldowns,
     /// and existing session bindings survive a newer discovery revision.
+    /// Scoped gateways require [Gateway::reload_routes] instead.
     pub fn reload_discovery(&self, config: Config, discovery: Discovery) -> io::Result<()> {
         discovery.validate(&config)?;
-        self.install(config, Some(discovery))
+        self.install(config, Some(discovery), None)
+    }
+
+    /// Sample all configured backends in name order, or just one exact name.
+    /// An unknown name returns an empty list. Sampling never starts a probe.
+    pub fn backend_stats(&self, only: Option<&str>) -> Vec<BackendStats> {
+        let state = self.lock();
+        let now = Instant::now();
+        let accepting =
+            !state.admissions_closed && state.sessions.len() < self.0.limits.max_sessions;
+        let routed = state
+            .routes
+            .as_ref()
+            .map(|routes| routes.values().flatten().collect::<BTreeSet<_>>());
+        let bounds = match only {
+            Some(name) => (Included(name), Included(name)),
+            None => (Unbounded, Unbounded),
+        };
+        state
+            .config
+            .backends
+            .range::<str, _>(bounds)
+            .map(|(name, b)| {
+                let free = state.slots[name].available_permits();
+                let target = name == &state.config.target;
+                let healthy = state.pool.as_ref().map(|p| p.policy.healthy.contains(name));
+                let sealed = state.sealed.contains_key(name);
+                let uncertain = state.uncertain.contains(name);
+                let breaker = state.pool.as_ref().and_then(|p| p.circuits.get(name));
+                let circuit = match breaker {
+                    None if healthy.is_none() => CircuitState::Disabled,
+                    Some(c) if c.probing => CircuitState::Probing,
+                    Some(c) if c.retry_at.is_some_and(|at| at > now) => CircuitState::Open,
+                    Some(c) if c.retry_at.is_some() => CircuitState::HalfOpen,
+                    _ => CircuitState::Closed,
+                };
+                BackendStats {
+                    name: name.clone(),
+                    revision: state.config.revision,
+                    target,
+                    healthy,
+                    capacity: b.capacity,
+                    occupied: b.capacity - free,
+                    eligible: accepting
+                        && routed.as_ref().is_none_or(|names| names.contains(name))
+                        && !sealed
+                        && !uncertain
+                        && free > 0
+                        && healthy.unwrap_or(target)
+                        && breaker.is_none_or(|c| c.available(now)),
+                    sealed,
+                    uncertain,
+                    circuit,
+                    attach_failures: breaker.map_or(0, |c| c.failures),
+                    circuit_trips: breaker.map_or(0, |c| c.trips),
+                }
+            })
+            .collect()
     }
 
     /// Prometheus text format 0.0.4. Labels contain only configured backend
@@ -275,49 +390,29 @@ impl Gateway {
         metric("client_bytes_total", "counter", stats.client_bytes);
         metric("server_bytes_total", "counter", stats.server_bytes);
 
-        let state = self.lock();
-        let now = Instant::now();
-        let mut backends: Vec<_> = state
-            .config
-            .backends
-            .iter()
-            .map(|(name, b)| {
-                let free = state.slots[name].available_permits();
-                let eligible = !state.admissions_closed
-                    && state.sessions.len() < self.0.limits.max_sessions
-                    && !state.sealed.contains_key(name)
-                    && !state.uncertain.contains(name)
-                    && free > 0
-                    && state
-                        .pool
-                        .as_ref()
-                        .map_or(name == &state.config.target, |p| {
-                            p.policy.healthy.contains(name) && p.available(name, now)
-                        });
-                let breaker = state.pool.as_ref().and_then(|p| p.circuits.get(name));
-                let open = breaker.is_some_and(|c| c.retry_at.is_some_and(|at| at > now));
-                let half_open = !open && breaker.is_some_and(|c| c.retry_at.is_some());
+        let backends: Vec<_> = self
+            .backend_stats(None)
+            .into_iter()
+            .map(|b| {
+                let label = b
+                    .name
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('\n', "\\n");
                 (
-                    name.clone(),
+                    label,
                     [
                         b.capacity as u64,
-                        (b.capacity - free) as u64,
-                        eligible.into(),
-                        open.into(),
-                        half_open.into(),
-                        breaker.map_or(0, |c| c.failures),
-                        breaker.map_or(0, |c| c.trips),
+                        b.occupied as u64,
+                        b.eligible.into(),
+                        (b.circuit == CircuitState::Open).into(),
+                        matches!(b.circuit, CircuitState::HalfOpen | CircuitState::Probing).into(),
+                        b.attach_failures,
+                        b.circuit_trips,
                     ],
                 )
             })
             .collect();
-        drop(state);
-        for (label, _) in &mut backends {
-            *label = label
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n");
-        }
         let fields = [
             "capacity",
             "occupied",

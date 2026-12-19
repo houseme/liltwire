@@ -45,6 +45,7 @@ async fn main() -> io::Result<()> {
     run(TcpListener::bind(addr).await?, tokio::signal::ctrl_c()).await
 }
 
+/// Share one boss across all accepted players until the host signals shutdown.
 pub async fn run(
     listener: TcpListener,
     stop: impl Future<Output = io::Result<()>>,

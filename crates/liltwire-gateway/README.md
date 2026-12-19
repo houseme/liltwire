@@ -1,0 +1,135 @@
+# liltwire-gateway
+
+[简体中文](README.zh-CN.md) · [Workspace](../../README.md) · [工作区中文说明](../../README.zh-CN.md)
+
+This crate routes long-lived game connections to trusted backends. A gateway owns one service pool. Each registered frontend has one active upstream stream and a process-local binding. Independent sessions can move to a new backend while keeping the frontend connected. Players sharing one simulation must move together and reconnect.
+
+The library exposes [routing and handoff](src/lib.rs), [room adapters](src/room.rs) and [local diagnostics](src/admin.rs). The [binary](src/main.rs) runs loopback examples. It uses plain TCP upstreams and keeps the registry in memory. Use protected links and supply authentication, persistence and recovery in the host.
+
+## Run a local demonstration
+
+Run every command from the **workspace root** using the stable Rust toolchain specified in [Cargo.toml](../../Cargo.toml). Check both files without opening listeners or contacting backends.
+
+```sh
+cargo +stable run --locked -p liltwire-gateway -- check gateway.toml
+cargo +stable run --locked -p liltwire-gateway -- check room.toml
+```
+
+### Move an independent counter
+
+Start each line in a separate terminal, in order. Wait for both backends before starting the gateway because it opens the watch stream at startup.
+
+```sh
+cargo +stable run --locked -p liltwire-gateway --example counter_backend -- 127.0.0.1:7001
+cargo +stable run --locked -p liltwire-gateway --example counter_backend -- 127.0.0.1:7002
+cargo +stable run --locked -p liltwire-gateway -- serve gateway.toml
+cargo +stable run --locked -p liltwire-gateway --example counter_client -- 127.0.0.1:7000 200
+```
+
+While the [client](examples/counter_client.rs) counts, press Ctrl+C in the **first backend** terminal. The [source](examples/counter_backend.rs) requests evacuation through its watcher. Check for `stop confirmed` at the gateway and consecutive replies through 200 at the client. Stop the gateway after the client exits. Only blue has a watcher in [gateway.toml](../../gateway.toml). Terminate the remaining green demo process separately after the test. Its Ctrl+C handler waits for a watcher.
+
+### Share one room
+
+Start the three lines in separate terminals. Run the last line again for a second player.
+
+```sh
+cargo +stable run --locked -p liltwire-gateway --example room_backend
+cargo +stable run --locked -p liltwire-gateway -- serve room.toml
+cargo +stable run --locked -p liltwire-gateway --example room_client
+```
+
+[room.toml](../../room.toml) connects TCP 7100 and WebSocket 7102 to one [boss](examples/room_backend.rs) on 7101. Each [client](examples/room_client.rs) sends an increasing little-endian u64 every ten ticks and receives two little-endian u64 values, tick and health. Duplicate inputs are ignored per connection. The boss starts at 100 health and takes at most one hit per connection per tick. Restart the backend for another round. This example is anonymous.
+
+## Configure admission and routing
+
+| Setting | Behavior |
+| --- | --- |
+| `listen`, `[transports]` | Plain framed TCP is required. Optional UDP, binary WebSocket, QUIC and WebTransport listeners use distinct loopback addresses within each socket namespace. QUIC and WebTransport require PEM `cert` and `key`. Configure the exact browser `origin` for WebSocket and WebTransport. |
+| `[limits]` | `max_sessions` defaults to 5,000 across frontends, including pending attachments. Optional positive `messages_per_second` and `bytes_per_second` allow one second of burst credit per session. The first excess input closes that session before forwarding. Budgets survive handoff. |
+| `[routes]` | `service` identifies the pool. `revision` must increase on reload. Static routing uses `target`. Each `[routes.backends.NAME]` defines a unique `addr` and positive `capacity`. |
+| `window_ms`, `max_pause_ms`, `parallelism` under `[routes]` | Total move or batch deadline, freeze-to-activation budget and concurrent moves per drain. The pause must fit the window. Measure actual latency separately. |
+| `[discovery]` | For interchangeable instances, supply the complete `healthy` name list. An empty list pauses admissions. Selection minimizes occupied slots divided by capacity and rotates ties. By default three consecutive transient Attach failures open a circuit for 5,000 ms. Set `failure_threshold` and `cooldown_ms` to tune this. An application rejection does not count as a transport failure. |
+| `[watch]` | Each source-to-target mapping opens a dedicated control stream at startup. A failed watcher requires operator action. |
+| `shutdown_timeout_secs` | Ctrl+C on the gateway closes admissions and waits for all frontends. A positive deadline cancels remaining sessions on expiry and returns an error. Omit it to wait indefinitely. |
+
+The [UDP adapter](src/frontends.rs) keys temporary sessions by peer address, accepts 1–1,200 byte packets, drops on overload and expires idle peers after 30 seconds. UDP does not establish player identity. Never send credentials or tickets over an unprotected connection.
+
+### Operator commands
+
+Enter these commands on the gateway's standard input. Read-only queries print to standard error. Moves and drains run asynchronously.
+
+| Command | Effect |
+| --- | --- |
+| `status` | Show the route revision, configured target and live bindings. Read the session ID and epoch here before a move. |
+| `stats` | Show process counters and current admission state. Forwarding counters measure admission to the next queue, without confirming client delivery. |
+| `backends`, `backends blue` | Inspect all instances in name order or one exact name. Unknown names return an error. No probe is sent. |
+| `reload` | Re-read the same file. Update routes and an already enabled discovery policy. Keep the service and existing backend definitions unchanged. Use new names for new addresses or capacities. Other settings require restart. Invalid updates leave the old revision active. |
+| `move 1 1 green` | Move session 1 at epoch 1. Substitute the actual binding. A stale epoch is rejected. |
+| `drain blue green` | Seal blue, redirect its static target if necessary and move its current sessions. The command alone never grants shutdown permission. |
+
+[Backend statistics](src/discovery.rs) distinguish `route=target|standby` in static mode from `route=healthy|unhealthy` in discovery mode. `occupied` includes pending Attach operations and migration reservations. `free` is capacity minus occupied. Check `eligible` for ordinary unpinned admission. Global limits, `sealed` retirement, `uncertain` ownership and an open circuit can block admission despite free slots. After cooldown, `half_open` allows one trial Attach and `probing` marks it in flight. Static mode reports `disabled`. The failure and trip totals are process-local.
+
+## Embed the gateway
+
+1. Parse a standalone route table with `Config::parse` or deserialize the runner's nested `routes` section. Use `Gateway::new`, `with_limits` or `with_discovery`. Clones share one registry.
+2. Pass an admitted `TcpSession` to `serve_session` or bounded message channels to `serve_messages`. To join a particular room, resolve its owner in trusted host code and pass `Placement { backend, revision }` to `serve_session_on` or `serve_messages_on`. Invalid placements fail without fallback. The room owner still checks its lease.
+3. On a trusted backend, use `room::serve` for public snapshots, [`authenticated::serve`](src/authenticated.rs) for authenticated public snapshots or `serve_with_view` for per-player output. The view callback gets the verified player and immutable snapshot. Return `Ok(Some(bytes))` for a complete nonempty view or `Ok(None)` to skip. Projection errors close that connection. Slow subscribers can miss ticks. Use a separate reliable channel for individual transaction confirmations.
+4. For a custom command service, `authenticated::handshake` returns a [player session](src/identity.rs) and the reply bytes. Keep the handle alive. The host verifies credentials and room membership and supplies the last **applied** sequence. Keep callbacks short and nonblocking.
+
+All integers in the authenticated application protocol are little-endian. These payloads travel inside upstream `Data` messages.
+
+| Message | Layout |
+| --- | --- |
+| First login | `0x01` followed by 1–4,096 credential bytes |
+| First resume | `0x02`, player u64, 32-byte ticket |
+| Success | `0x81`, player, room, generation and last admitted sequence as four u64 values, then a new 32-byte ticket |
+| Subsequent input | Positive sequence u64, nonzero opcode u16, application payload |
+
+A successful resume rotates the ticket and revokes the previous writer. Disconnected players occupy registry capacity during the grace period. Keep tickets confidential and reconnect to the same registry and room. Sequences may skip values. Duplicate or older inputs are ignored. Successful enqueue advances the **admitted** sequence. Persist applied progress with game state and reauthenticate after a restart or whole-room move.
+
+### Issue process-local login grants
+
+The [ticketed registry](src/identity/tickets.rs) is an alternative to callback-based login. Create it with `SessionRegistry::ticketed(max_players, grace, policy)` for one nonzero region and realm. Its credential callbacks are disabled. The issuer and the admission service must share this registry. The player limit applies separately to pending grants and to active or disconnected seats.
+
+1. Verify account ownership, character, scope and membership. Call `issue_login(identity, room, last_applied)`, then pass the 32 bytes from `LoginTicket::as_bytes` over a protected channel. `Identity.user_id` identifies the character in this realm.
+2. Call `login_ticket(bytes, room)` to redeem the grant once. A rejected admission leaves a still-valid grant available until its original deadline. `DuplicateLogin::RejectNew` is the default. `KickExisting` can replace the same character in the same account and room with a non-older account generation. It preserves the higher input watermark.
+3. The default grant lifetime is 60 seconds. The separate reconnect credential lasts 1,800 seconds by default. Both policy lifetimes must be whole seconds from 1 to 3,600. Disconnect grace ends no later than credential expiry. A live session can use `renew_ticket` before expiry and return the rotated `ticket()` to the client. Expiry alone does not close a live session.
+4. Use `revoke_before(account_id, generation)` to remove older grants and seats. Monitor `PlayerSession::revoked()` for replacement or revocation. Persist account generation floors in the host and restore them before serving after restart. This generation is independent of the connection generation and gateway binding epoch. See [ticket tests](tests/tickets.rs).
+
+### Restrict admission by region, realm and route
+
+The [scoped routing API](src/routing.rs) is available to library hosts. The loopback runner uses unscoped routing. After authenticating a player, the host authorizes `RouteKey { region_id, realm_id, route }`. Both IDs must be nonzero. `WorldRoutes` maps each key to a set of configured backend names. Create a scoped pool with `Gateway::with_routes`, then call `serve_session_for` or `serve_messages_for`. Unscoped entry points reject connections on this pool.
+
+| Lookup | Result |
+| --- | --- |
+| An exact group exists | Intersect it with discovery health, circuit state and available slots. An empty group explicitly pauses this route. Exhaustion returns `WouldBlock` without trying the default. |
+| The key is absent | Try route 0 only in the same region and realm. Missing both groups returns `NotFound`. |
+| The host supplies `Some(Placement)` | Require a current revision and the exact owner within the selected group. A stale or out-of-group placement returns `InvalidInput`. |
+
+The host calls `reload_routes` with a newer configuration, health list and complete route table. Existing connections retain their bindings. An unpinned move rechecks its route at commit. A drain rejects pinned owners and out-of-group moves before sealing. A backend marked `eligible` may belong to a different group. The gateway selects one stream at admission and never sends the route key with application commands. The game server must still verify membership, allowed commands and ownership. See the [routing tests](tests/routing.rs).
+
+## Handoff and failure handling
+
+The [upstream protocol](src/wire.rs) uses a four-byte little-endian total length, `LWG\x01`, one tag and a message-specific payload. The complete frame is limited to 262,144 bytes. Clients send application data only.
+
+1. `Attach → Attached` establishes forwarding. `Reserve → Ready` prepares a destination while the source stays active.
+2. `Freeze → Snapshot` establishes the output boundary. Earlier replies enter the original frontend queue. The target stages state with `Restore → Restored`.
+3. The gateway commits the next binding epoch before `Activate → Active`. It then forwards to the new owner while awaiting `Release → Released` from the source.
+4. A watcher uses `Watch → Drain → SafeToStop → StopAccepted`. Repeated drains retain the first deadline. Completed transfers stay committed even if another transfer fails.
+
+[Before commit](src/session.rs), a failed restore attempts `Resume → Resumed`. After commit, an unknown activation result closes the affected session and isolates both instances. A missing release acknowledgement leaves the active target serving and blocks source shutdown. Inspect bindings and reconcile ownership before retrying. Shared rooms reject a single-player freeze. Use [whole-room transfer](../liltwire-cluster/src/transfer.rs) with a complete checkpoint, fresh placement and player reauthentication.
+
+## Diagnostics and verification
+
+Set top-level `metrics = "127.0.0.1:7090"` before any TOML table and restart. The [HTTP listener](src/metrics.rs) serves GET requests only. `/healthz` returns 204. `/readyz` returns 204 while admissions are open and 503 after closure, independent of backend health. `/metrics` combines gateway and runtime counters. `/observability.pb` requires an initialized runtime. Other methods and paths return 404.
+
+`serve` initializes [process diagnostics](../liltwire-observability/src/lib.rs) with INFO logging to stdout by default. Configure `LILTWIRE_LOG_LEVEL` or `LILTWIRE_LOG_DIR` as needed. Remote export requires both the `otlp` feature and `LILTWIRE_OTLP_ENDPOINT`. Profiling requires `profiling` and `LILTWIRE_PYROSCOPE_URL` on supported Linux or macOS targets. Neither exporter is required for local tests.
+
+```sh
+cargo +stable test --locked -p liltwire-gateway
+cargo +stable test --locked -p liltwire-gateway --test authenticated --test player_views --test handoff
+cargo +stable run --locked -p liltwire-gateway --example gateway_load -- 32 300 3000
+cargo +stable rustdoc --locked -p liltwire-gateway --lib -- -D missing_docs -D warnings
+```
+
+Tests need loopback sockets. The [load check](examples/gateway_load.rs) runs 32 local clients with 300 requests per phase and a 3,000 ms reply timeout. It checks counter continuity before, during and after migration. Verify cross-host behavior, failure recovery and sustained capacity separately.

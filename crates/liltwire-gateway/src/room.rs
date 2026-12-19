@@ -1,21 +1,25 @@
-//! Backend adapter for one shared, non-migratable room.
+//! Backend adapter for a shared room that rejects single-session migration.
 //!
 //! Only accept connections from a trusted gateway. One invocation handles one
 //! player. A connection ID is not an authenticated account ID. The host chooses
-//! the room and bounds concurrent calls. Each published Bytes is a complete
-//! application snapshot, shared across all subscribers.
+//! the room and bounds concurrent calls. [serve] shares a complete public
+//! snapshot with all subscribers. Use [crate::authenticated::serve_with_view]
+//! for per-player data.
 use crate::wire::{MAX_TOTAL, Message};
 use bytes::Bytes;
 use liltwire::{FrameReader, FrameWriter};
-use liltwire_game::{Game, Room};
+use liltwire_game::{Game, Room, Snapshot};
 use std::{io, time::Duration};
 use tokio::{net::TcpStream, time::timeout};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Gateway binding for one anonymous connection. It does not establish player identity.
 pub struct Session {
+    /// Gateway-local connection number supplied during attachment.
     pub id: u64,
+    /// Current ownership generation of this upstream binding.
     pub epoch: u64,
 }
 
@@ -40,6 +44,7 @@ pub async fn serve<G: Game<Snapshot = Bytes>>(
             }
             Ok(())
         },
+        |snapshot| Ok(Some(snapshot.state.clone())),
     )
     .await
 }
@@ -98,11 +103,12 @@ impl Link {
         self.writer.send(&Message::Data(data).encode()?).await
     }
 
-    pub(crate) async fn relay<G: Game<Snapshot = Bytes>>(
+    pub(crate) async fn relay<G: Game>(
         mut self,
         room: &Room<G>,
         current: impl Fn() -> bool,
         mut submit: impl FnMut(Bytes) -> io::Result<()>,
+        mut view: impl FnMut(&Snapshot<G::Snapshot>) -> io::Result<Option<Bytes>>,
     ) -> io::Result<()> {
         let mut snapshots = room.subscribe();
         loop {
@@ -125,7 +131,14 @@ impl Link {
                 snapshot = snapshots.changed() => {
                     let Some(snapshot) = snapshot else { return self.writer.shutdown().await };
                     if !current() { return self.writer.shutdown().await; }
-                    self.send(snapshot.state.clone()).await?;
+                    let body = view(&snapshot)?;
+                    // A slow writer should retain only its encoded view.
+                    drop(snapshot);
+                    if let Some(body) = body {
+                        // A reconnect can replace the session during projection.
+                        if !current() { return self.writer.shutdown().await; }
+                        self.send(body).await?;
+                    }
                 }
             }
         }

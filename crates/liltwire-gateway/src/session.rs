@@ -181,6 +181,8 @@ impl Relay {
         Ok(())
     }
 
+    // Until the snapshot arrives, earlier inputs can still produce replies.
+    // Deliver them before the destination is allowed to emit any output.
     async fn freeze(&mut self) -> io::Result<Message> {
         self.current.send(Message::Freeze)?;
         loop {
@@ -192,8 +194,8 @@ impl Relay {
         }
     }
 
-    // Until Activate, the candidate is read-only. Source output through the
-    // snapshot barrier still enters the original frontend writer in FIFO order.
+    // A timeout can leave a late snapshot ahead of Resumed on the source stream.
+    // Discard that snapshot because the uncommitted candidate has already been dropped.
     async fn resume(&mut self) -> io::Result<()> {
         self.current.send(Message::Resume)?;
         loop {

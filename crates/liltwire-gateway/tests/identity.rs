@@ -1,3 +1,4 @@
+//! Verify registry capacity, ticket rotation and the ordering of concurrent submissions.
 use liltwire_gateway::identity::{PlayerSession, SessionRegistry};
 use std::{
     io::{self, ErrorKind},

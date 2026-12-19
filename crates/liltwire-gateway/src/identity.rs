@@ -6,16 +6,23 @@
 //! resumable for a bounded grace period. A successful resume immediately rotates
 //! the ticket and fences the previous writer, even before TCP detects a disconnect.
 //! Registry state and input high-water marks do not survive process restarts.
+//! [SessionRegistry::ticketed] accepts only short-lived grants from a trusted
+//! issuer in the same process. Login grants and reconnect tokens have separate
+//! stores, lifetimes and redemption paths.
 
+mod tickets;
 use crate::{busy, invalid};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
+    hash::RandomState,
     io::{self, ErrorKind},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 use subtle::ConstantTimeEq;
+pub use tickets::{DuplicateLogin, Identity, LoginTicket, TicketPolicy};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 type Ticket = Zeroizing<[u8; 32]>;
@@ -24,7 +31,9 @@ type Ticket = Zeroizing<[u8; 32]>;
 /// room state, never from the login message. Use zero for a new player.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifiedPlayer {
+    /// Stable nonzero account ID verified by the host for this room.
     pub player: u64,
+    /// Highest input already applied in authoritative game state, or zero for a new player.
     pub last_sequence: u64,
 }
 
@@ -42,7 +51,8 @@ struct Lease {
     player: u64,
     room: u64,
     generation: u64,
-    ticket: Ticket,
+    identity: Option<Identity>,
+    revoked: CancellationToken,
     // A revoked lease has no right to submit commands. The lock serializes
     // replacement with admission to this player's queue only.
     sequence: Mutex<Option<u64>>,
@@ -50,20 +60,31 @@ struct Lease {
 
 struct Record {
     lease: Arc<Lease>,
+    ticket_hash: blake3::Hash,
+    ticket_expires: Option<Instant>,
     expires: Option<Instant>,
+}
+
+impl Record {
+    fn accepts(&self, ticket: &blake3::Hash) -> bool {
+        self.ticket_expires.is_none_or(|at| Instant::now() < at)
+            && bool::from(self.ticket_hash.as_bytes().ct_eq(ticket.as_bytes()))
+    }
 }
 
 #[derive(Default)]
 struct State {
     next_generation: u64,
-    players: HashMap<u64, Record>,
+    players: hashbrown::HashMap<u64, Record, RandomState>,
     // Exactly one entry per disconnected player, none for active players.
     expiry: BTreeSet<(Instant, u64)>,
+    tickets: tickets::TicketBook,
 }
 
 impl State {
     fn expire(&mut self) {
         let now = Instant::now();
+        self.tickets.expire(now);
         while let Some(&(deadline, player)) = self.expiry.first() {
             if deadline > now {
                 break;
@@ -75,11 +96,13 @@ impl State {
 
     fn install(
         &mut self,
+        registry: &SessionRegistry,
         player: u64,
         room: u64,
-        ticket: Ticket,
+        identity: Option<Identity>,
         last: u64,
-    ) -> io::Result<Arc<Lease>> {
+        ticket: Ticket,
+    ) -> io::Result<PlayerSession> {
         self.next_generation = self
             .next_generation
             .checked_add(1)
@@ -88,20 +111,27 @@ impl State {
             player,
             room,
             generation: self.next_generation,
-            ticket,
+            identity,
+            revoked: CancellationToken::new(),
             sequence: Mutex::new(Some(last)),
         });
         let previous = self.players.insert(
             player,
             Record {
                 lease: lease.clone(),
+                ticket_hash: blake3::hash(ticket.as_slice()),
+                ticket_expires: registry.policy.map(|p| Instant::now() + p.reconnect_ttl),
                 expires: None,
             },
         );
         if let Some(deadline) = previous.and_then(|r| r.expires) {
             self.expiry.remove(&(deadline, player));
         }
-        Ok(lease)
+        Ok(PlayerSession {
+            registry: registry.clone(),
+            lease,
+            ticket,
+        })
     }
 }
 
@@ -110,10 +140,12 @@ impl State {
 pub struct SessionRegistry {
     max_players: usize,
     reconnect_ttl: Duration,
+    policy: Option<TicketPolicy>,
     state: Arc<Mutex<State>>,
 }
 
 impl SessionRegistry {
+    /// Bound active and disconnected players together and require a positive reconnect window.
     pub fn new(max_players: usize, reconnect_ttl: Duration) -> io::Result<Self> {
         if max_players == 0
             || reconnect_ttl.is_zero()
@@ -124,12 +156,26 @@ impl SessionRegistry {
         Ok(Self {
             max_players,
             reconnect_ttl,
+            policy: None,
             state: Arc::new(Mutex::new(State::default())),
         })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("player registry poisoned")
+    }
+
+    /// Currently attached writer, excluding reserved disconnected seats and
+    /// generations already fenced by a concurrent account revocation.
+    pub fn online_generation(&self, player: u64) -> Option<u64> {
+        let state = self.lock();
+        let record = state.players.get(&player)?;
+        (record.expires.is_none()
+            && record
+                .lease
+                .identity
+                .is_none_or(|id| state.tickets.permits(id)))
+        .then_some(record.lease.generation)
     }
 
     /// Verify credentials outside the registry lock. The callback must return a
@@ -155,6 +201,8 @@ impl SessionRegistry {
 
     /// Authenticate after a room transfer or restart without resetting the
     /// input watermark. Credentials and membership are checked again.
+    /// Registries created with [Self::ticketed] reject this credential path
+    /// before invoking the verifier.
     pub fn login_at(
         &self,
         credential: &[u8],
@@ -164,7 +212,7 @@ impl SessionRegistry {
         if room == 0 {
             return Err(invalid("room id must be nonzero"));
         }
-        if credential.is_empty() {
+        if credential.is_empty() || self.policy.is_some() {
             return Err(denied());
         }
         let VerifiedPlayer {
@@ -183,11 +231,7 @@ impl SessionRegistry {
         if state.players.len() >= self.max_players {
             return Err(busy("player capacity exhausted"));
         }
-        let lease = state.install(player, room, ticket, last_sequence)?;
-        Ok(PlayerSession {
-            registry: self.clone(),
-            lease,
-        })
+        state.install(self, player, room, None, last_sequence, ticket)
     }
 
     /// Redeem a ticket once. Returns the original room and last accepted
@@ -209,35 +253,42 @@ impl SessionRegistry {
     }
 
     fn redeem(&self, player: u64, ticket: &[u8], room: Option<u64>) -> io::Result<PlayerSession> {
+        if ticket.len() != 32 {
+            return Err(denied());
+        }
+        let digest = blake3::hash(ticket);
         let previous = {
             let mut state = self.lock();
             state.expire();
-            state.players.get(&player).ok_or_else(denied)?.lease.clone()
+            let record = state.players.get(&player).ok_or_else(denied)?;
+            if !record.accepts(&digest) || room.is_some_and(|id| id != record.lease.room) {
+                return Err(denied());
+            }
+            record.lease.clone()
         };
-        if !bool::from(previous.ticket.as_slice().ct_eq(ticket))
-            || room.is_some_and(|required| required != previous.room)
-        {
-            return Err(denied());
-        }
         let next = issue_ticket()?;
         // Do not hold the registry lock while waiting for a submit to finish.
         let mut old = previous.sequence.lock().map_err(|_| denied())?;
         let last = old.ok_or_else(denied)?;
         let mut state = self.lock();
         state.expire();
-        if !state
-            .players
-            .get(&player)
-            .is_some_and(|record| Arc::ptr_eq(&record.lease, &previous))
+        // Another redemption or expiry can win while ticket issuance runs.
+        // Only replace the exact lease whose ticket and watermark we checked.
+        if previous
+            .identity
+            .is_some_and(|id| !state.tickets.permits(id))
+            || !state.players.get(&player).is_some_and(|record| {
+                Arc::ptr_eq(&record.lease, &previous) && record.accepts(&digest)
+            })
         {
             return Err(denied());
         }
-        let lease = state.install(player, previous.room, next, last)?;
+        let session = state.install(self, player, previous.room, previous.identity, last, next)?;
         *old = None;
-        Ok(PlayerSession {
-            registry: self.clone(),
-            lease,
-        })
+        drop(state);
+        drop(old);
+        previous.revoked.cancel();
+        Ok(session)
     }
 }
 
@@ -246,21 +297,35 @@ impl SessionRegistry {
 pub struct PlayerSession {
     registry: SessionRegistry,
     lease: Arc<Lease>,
+    ticket: Ticket,
 }
 
 impl PlayerSession {
+    /// Account that owns this session and its admission watermark.
     pub fn player(&self) -> u64 {
         self.lease.player
     }
+    /// Room binding validated during login or reconnect.
     pub fn room(&self) -> u64 {
         self.lease.room
     }
+    /// Incarnation issued on login or ticket rotation. Replaced handles cannot submit inputs.
     pub fn generation(&self) -> u64 {
         self.lease.generation
     }
     /// Deliver once over a protected connection; the caller owns any copies.
     pub fn ticket(&self) -> &[u8; 32] {
-        &self.lease.ticket
+        &self.ticket
+    }
+    /// Full host-authorized account and character for a ticketed registry.
+    pub fn identity(&self) -> Option<Identity> {
+        self.lease.identity
+    }
+    /// Wake an idle transport when its writer is replaced or revoked.
+    /// The returned future owns its notification handle. Use [Self::submit]
+    /// to check the writer again when admitting input.
+    pub fn revoked(&self) -> impl Future<Output = ()> + Send + use<> {
+        self.lease.revoked.clone().cancelled_owned()
     }
     /// Current admission watermark. Returns zero for a revoked handle.
     pub fn last_sequence(&self) -> u64 {
@@ -314,7 +379,15 @@ impl Drop for PlayerSession {
         if !Arc::ptr_eq(&record.lease, &self.lease) {
             return;
         }
-        if let Some(deadline) = Instant::now().checked_add(self.registry.reconnect_ttl) {
+        let now = Instant::now();
+        if let Some(mut deadline) = now.checked_add(self.registry.reconnect_ttl) {
+            if let Some(expiry) = record.ticket_expires {
+                deadline = deadline.min(expiry);
+                if deadline <= now {
+                    state.players.remove(&player);
+                    return;
+                }
+            }
             record.expires = Some(deadline);
             state.expiry.insert((deadline, player));
         } else {

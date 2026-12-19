@@ -1,0 +1,135 @@
+# liltwire-gateway
+
+[English](README.md) · [工作区中文说明](../../README.zh-CN.md) · [Workspace](../../README.md)
+
+网关将游戏长连接转发给可信后端。每个网关管理一个服务池，为每个已注册的前端维护一条活动上游流和进程内绑定。独立会话可以保留前端连接并切换后端。共享同一模拟状态的玩家需要整房迁移并重新接入。
+
+库提供[路由与交接](src/lib.rs)、[房间适配器](src/room.rs)和[本地诊断](src/admin.rs)。[可执行程序](src/main.rs)面向回环演示，上游使用明文 TCP，注册表保存在内存中。宿主负责保护链路、身份认证、持久化和故障恢复。
+
+## 运行本机示例
+
+所有命令都从**工作区根目录**执行，使用[工作区清单](../../Cargo.toml)要求的 stable Rust 工具链。以下命令只校验配置，不监听端口，也不连接后端。
+
+```sh
+cargo +stable run --locked -p liltwire-gateway -- check gateway.toml
+cargo +stable run --locked -p liltwire-gateway -- check room.toml
+```
+
+### 迁移独立计数器
+
+按顺序在四个终端分别执行一行。网关启动时就建立观察连接，请先等待两个后端开始监听。
+
+```sh
+cargo +stable run --locked -p liltwire-gateway --example counter_backend -- 127.0.0.1:7001
+cargo +stable run --locked -p liltwire-gateway --example counter_backend -- 127.0.0.1:7002
+cargo +stable run --locked -p liltwire-gateway -- serve gateway.toml
+cargo +stable run --locked -p liltwire-gateway --example counter_client -- 127.0.0.1:7000 200
+```
+
+在[客户端](examples/counter_client.rs)持续计数时，对**第一个后端**按 Ctrl+C。[源端](examples/counter_backend.rs)通过观察连接请求迁移。确认网关输出 `stop confirmed`，客户端连续收到回复直到 200。待客户端退出后停止网关。[gateway.toml](../../gateway.toml) 只为 blue 配置了观察连接。测试结束后单独终止 green 演示进程，它的 Ctrl+C 处理逻辑会等待观察端。
+
+### 共享同一房间
+
+按顺序在三个终端分别执行一行。再次运行最后一行即可加入第二名玩家。
+
+```sh
+cargo +stable run --locked -p liltwire-gateway --example room_backend
+cargo +stable run --locked -p liltwire-gateway -- serve room.toml
+cargo +stable run --locked -p liltwire-gateway --example room_client
+```
+
+[room.toml](../../room.toml) 将 TCP 7100 和 WebSocket 7102 转到 7101 上的同一局[首领战](examples/room_backend.rs)。每个[客户端](examples/room_client.rs)每十步发送一个递增的小端 u64，回包依次包含 tick 和剩余生命值两个小端 u64。后端按连接忽略重复输入。首领初始生命值为 100，每个连接每步最多造成一次伤害。重启后端可开始新一局。此示例使用匿名连接。
+
+## 配置准入和路由
+
+| 设置 | 行为 |
+| --- | --- |
+| `listen`、`[transports]` | 必须配置明文长度帧 TCP。可选 UDP、二进制 WebSocket、QUIC 和 WebTransport。同一套接字类型的监听地址须使用不同回环端点。QUIC 和 WebTransport 要求 PEM 格式的 `cert` 和 `key`。浏览器使用 WebSocket 或 WebTransport 时应配置准确的 `origin`。 |
+| `[limits]` | 所有前端共享 `max_sessions`，默认 5,000，包含等待后端确认的连接。可选正整数 `messages_per_second` 和 `bytes_per_second` 按会话允许一秒突发。首次超限即断开，超额输入不会转发。迁移保留限速预算。 |
+| `[routes]` | `service` 标识服务池。重载时须递增 `revision`。静态路由使用 `target`。每个 `[routes.backends.NAME]` 都需要独立的 `addr` 和正整数 `capacity`。 |
+| `[routes]` 下的 `window_ms`、`max_pause_ms`、`parallelism` | 分别限制单次或批量迁移总时长、冻结到激活的时长和一批迁移的并发数。暂停上限不得超过总时限。这些配置只表达预算，实际延迟需测量。 |
+| `[discovery]` | 仅用于可互换实例。每次提供完整的 `healthy` 名单，空名单暂停准入。按已占槽位与容量之比从小到大选择实例，平局轮转。默认连续三次暂时性 Attach 故障会熔断 5,000 毫秒，可调整 `failure_threshold` 和 `cooldown_ms`。应用明确拒绝不计入传输故障。 |
+| `[watch]` | 启动时为每对源端和目标端映射建立专用观察连接。观察连接失败需要人工处理。 |
+| `shutdown_timeout_secs` | 网关收到 Ctrl+C 后关闭准入，等待所有前端退出。配置正整数后，超时会取消剩余会话并返回错误。省略时持续等待。 |
+
+[UDP 适配器](src/frontends.rs)按对端地址建立临时会话，接收 1 至 1,200 字节的包，过载时丢包，空闲 30 秒后回收。UDP 地址不能证明玩家身份。禁止在未受保护的连接上传送凭据或票据。
+
+### 管理命令
+
+在网关标准输入中执行。只读查询写入标准错误，单次和批量迁移异步执行。
+
+| 命令 | 作用 |
+| --- | --- |
+| `status` | 查看路由版本、配置目标和当前会话绑定。迁移前从这里读取会话 ID 和代次。 |
+| `stats` | 查看进程计数器和准入状态。转发计数表示消息已进入下一跳队列，不代表客户端已经收到。 |
+| `backends`、`backends blue` | 按名称排序查看所有实例，或精确查询一个名称。未知名称返回错误。查询不会触发探测。 |
+| `reload` | 重读同一文件。允许更新路由和已开启的发现策略。服务名和已有后端定义保持不变。地址或容量变化时需使用新实例名。其他设置需要重启。更新无效时保留原版本。 |
+| `move 1 1 green` | 迁移会话 1 的第 1 代，请替换为实际绑定。过期代次会被拒绝。 |
+| `drain blue green` | 封停 blue 的新准入，必要时调整静态目标，迁移现有会话。单独执行此命令不会给后端下发停机许可。 |
+
+[后端统计](src/discovery.rs)在静态模式下显示 `route=target|standby`，在发现模式下显示 `route=healthy|unhealthy`。`occupied` 包含待确认的 Attach 和迁移预留。`free` 为容量减去已占槽位。普通未指定后端的新连接能否准入，查看 `eligible`。即使仍有空位，全局上限、`sealed` 封停、`uncertain` 归属不明或熔断也会阻止准入。冷却后的 `half_open` 允许一次试探性 Attach，`probing` 表示试探正在进行。静态模式显示 `disabled`。失败和熔断次数在进程内累计。
+
+## 嵌入宿主
+
+1. 使用 `Config::parse` 解析独立路由表，或从启动配置反序列化嵌套的 `routes`。通过 `Gateway::new`、`with_limits` 或 `with_discovery` 创建网关。克隆共享同一个注册表。
+2. 将已准入的 `TcpSession` 传给 `serve_session`，或将有界消息通道传给 `serve_messages`。加入特定房间时，可信宿主先查询归属，再把 `Placement { backend, revision }` 交给 `serve_session_on` 或 `serve_messages_on`。指定路由无效时直接失败，后端仍需校验房间租约。
+3. 可信后端可用 `room::serve` 发送公共快照，用 [`authenticated::serve`](src/authenticated.rs) 在认证后发送公共快照，或用 `serve_with_view` 按玩家生成下行数据。视图回调接收已验证的玩家 ID 和不可变快照。返回 `Ok(Some(bytes))` 发送完整非空视图，返回 `Ok(None)` 跳过本次更新。生成视图出错会关闭该连接。慢订阅者可能跳过中间 tick。需要逐条确认的交易应使用单独的可靠通道。
+4. 自定义命令服务可使用 `authenticated::handshake` 获取[玩家会话](src/identity.rs)和应答字节。连接期间应持有该句柄。宿主校验凭据、房间成员资格并提供最后**已应用**的序号。回调应快速执行，避免阻塞。
+
+认证业务协议的整数都使用小端编码，以下负载封装在上游 `Data` 消息内。
+
+| 消息 | 布局 |
+| --- | --- |
+| 首包登录 | `0x01`，随后是 1 至 4,096 字节凭据 |
+| 首包重连 | `0x02`、玩家号 u64、32 字节票据 |
+| 成功应答 | `0x81`，随后是玩家号、房间号、连接代次、最后接纳序号四个 u64，再附 32 字节新票据 |
+| 后续输入 | 正整数序号 u64、非零操作码 u16、业务负载 |
+
+成功重连会轮换票据并撤销旧连接的写入资格。断线玩家在宽限期内仍占用注册表容量。应妥善保管票据，重连同一注册表和房间。序号允许跳跃，重复或过期输入会被忽略。成功入队后推进**已接纳**序号。已应用进度应随游戏状态保存，进程重启或整房迁移后需重新认证。
+
+### 签发进程内登录票据
+
+除凭据回调外，宿主也可以通过 [票据注册表](src/identity/tickets.rs)登录。调用 `SessionRegistry::ticketed(max_players, grace, policy)` 为一个非零区域和区服创建注册表。此模式禁用凭据回调，签发方和接入方必须共享同一注册表。待使用的登录票据和已占用的玩家席位分别受 `max_players` 限制，断线宽限期内的席位也占用名额。
+
+1. 校验账号、角色归属、作用域和房间成员资格后，调用 `issue_login(identity, room, last_applied)`，经受保护的通道传送 `LoginTicket::as_bytes` 返回的 32 字节。`Identity.user_id` 标识本区服中的角色。
+2. 调用 `login_ticket(bytes, room)` 一次性兑换登录票据。准入被拒绝后，仍有效的票据可在原期限内重试。重复登录默认采用 `DuplicateLogin::RejectNew`。`KickExisting` 允许同一账号、同一房间、同一角色使用不低于原值的账号代次替换旧连接，并保留较高的输入序号。
+3. 登录票据默认有效 60 秒，独立的重连凭据默认有效 1,800 秒。两项策略均要求 1 至 3,600 的整秒数。断线宽限期最迟在重连凭据过期时结束。在线会话可以在到期前调用 `renew_ticket`，将轮换后的 `ticket()` 返回客户端。重连凭据到期不会主动关闭在线会话。
+4. 使用 `revoke_before(account_id, generation)` 移除较旧的授权和席位，通过 `PlayerSession::revoked()` 等待会话被替换或撤销。宿主负责持久化账号最低有效代次，并在重启接入前恢复。该代次与玩家连接代次、网关绑定代次各自独立。参见[票据测试](tests/tickets.rs)。
+
+### 按区域、区服和业务路由限制准入
+
+[作用域路由接口](src/routing.rs)供宿主通过库接入，回环程序使用普通路由。宿主验证玩家身份后授权 `RouteKey { region_id, realm_id, route }`，区域和区服 ID 都必须非零。`WorldRoutes` 将每个键映射到一组已配置的后端名称。用 `Gateway::with_routes` 创建服务池，随后调用 `serve_session_for` 或 `serve_messages_for`。这个服务池拒绝不带路由键的入口。
+
+| 查询条件 | 处理结果 |
+| --- | --- |
+| 存在精确匹配的组 | 从组内选择符合健康名单、熔断状态和可用容量要求的后端。空组明确暂停该路由。无可用实例时返回 `WouldBlock`，不会转向默认组。 |
+| 路由键不存在 | 只在同一区域、同一区服尝试路由 0。两个组都不存在时返回 `NotFound`。 |
+| 宿主提供 `Some(Placement)` | 必须匹配当前版本和选定组内的指定归属。版本过期或归属不在组内时返回 `InvalidInput`。 |
+
+宿主通过 `reload_routes` 一次提交更新版本的配置、健康名单和完整路由表。现有连接保留原绑定。未固定归属的会话在迁移提交时重新校验路由。批量迁移会在封停前拒绝固定归属或跨组的迁移。标记为 `eligible` 的后端可能属于其他组。网关仅在准入时选择上游流，业务命令不会携带网关注入的路由键。游戏服仍需验证成员资格、允许的命令和当前归属。参见[路由测试](tests/routing.rs)。
+
+## 交接和失败处理
+
+[上游协议](src/wire.rs)依次包含四字节小端总长度、`LWG\x01`、一字节消息类型和相应负载。完整帧上限为 262,144 字节。客户端只发送应用数据。
+
+1. `Attach → Attached` 建立转发。`Reserve → Ready` 预留目标端资源，源端继续服务。
+2. `Freeze → Snapshot` 划定源端输出边界。此前的回包按序进入原前端队列。目标通过 `Restore → Restored` 暂存状态。
+3. 网关先提交新的绑定代次，再执行 `Activate → Active`。等待源端 `Release → Released` 时，网关可继续向新归属转发。
+4. 观察连接使用 `Watch → Drain → SafeToStop → StopAccepted`。重复退役沿用首次期限。一批中某条迁移失败时，已经完成的迁移仍然生效。
+
+[提交前](src/session.rs)恢复失败会尝试 `Resume → Resumed`。提交后激活结果未知时，网关关闭受影响的会话并隔离两个实例。丢失释放确认时，活动目标继续服务，源端无法获准停机。重试前应先核对绑定和实际归属。共享房间拒绝单玩家冻结。请使用[整房迁移](../liltwire-cluster/src/transfer.rs)，提供完整存档，重新查询归属并验证玩家身份。
+
+## 诊断与验证
+
+在所有 TOML 表之前设置顶层 `metrics = "127.0.0.1:7090"`，然后重启。[HTTP 监听器](src/metrics.rs)只接受 GET 请求。`/healthz` 返回 204。`/readyz` 在准入开放时返回 204，关闭后返回 503，与后端健康状态相互独立。`/metrics` 汇总网关和运行时计数。`/observability.pb` 需要运行时已初始化。其他方法和路径返回 404。
+
+`serve` 会初始化[进程诊断](../liltwire-observability/src/lib.rs)，默认向标准输出记录 INFO 日志。可按需配置 `LILTWIRE_LOG_LEVEL` 或 `LILTWIRE_LOG_DIR`。远程导出需要同时启用 `otlp` 特性并配置 `LILTWIRE_OTLP_ENDPOINT`。性能采样需要受支持的 Linux 或 macOS 目标、`profiling` 特性和 `LILTWIRE_PYROSCOPE_URL`。本地测试无需启用远程导出或采样。
+
+```sh
+cargo +stable test --locked -p liltwire-gateway
+cargo +stable test --locked -p liltwire-gateway --test authenticated --test player_views --test handoff
+cargo +stable run --locked -p liltwire-gateway --example gateway_load -- 32 300 3000
+cargo +stable rustdoc --locked -p liltwire-gateway --lib -- -D missing_docs -D warnings
+```
+
+测试需要回环套接字。[负载检查](examples/gateway_load.rs)使用 32 个本地客户端，每阶段各发 300 个请求，单次回复超时为 3,000 毫秒，检查迁移前、中、后的计数连续性。跨主机行为、故障恢复和持续负载能力仍需单独验证。
