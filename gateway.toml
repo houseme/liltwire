@@ -1,0 +1,47 @@
+# Development only. Start the two counter_backend instances before the gateway.
+listen = "127.0.0.1:7000"
+# Optional read-only Prometheus endpoint at /metrics.
+# metrics = "127.0.0.1:7090"
+# Bound Ctrl+C shutdown. Omit to wait for clients indefinitely.
+shutdown_timeout_secs = 30
+
+[limits]
+max_sessions = 5000
+# Per-session token buckets. Omit to disable.
+# messages_per_second = 120
+# bytes_per_second = 262144
+
+# Optional loopback listeners. Enable only the entries you need.
+# [transports]
+# udp = "127.0.0.1:7010"
+# websocket = "127.0.0.1:7011"
+# quic = "127.0.0.1:7012"
+# webtransport = "127.0.0.1:7013"
+# cert = "cert.pem"
+# key = "key.pem"
+# origin = "https://localhost:8443"
+
+# Enable only for independent sessions on interchangeable backends.
+# [discovery]
+# healthy = ["blue", "green"]
+# failure_threshold = 3
+# cooldown_ms = 5000
+
+[watch]
+blue = "green"
+
+[routes]
+service = "counter"
+revision = 1
+target = "blue"
+window_ms = 120000
+max_pause_ms = 50
+parallelism = 64
+
+[routes.backends.blue]
+addr = "127.0.0.1:7001"
+capacity = 100
+
+[routes.backends.green]
+addr = "127.0.0.1:7002"
+capacity = 200

@@ -1,0 +1,268 @@
+//! Optional loopback listeners. The backend always sees the same Data messages.
+use super::invalid;
+use bytes::Bytes;
+use liltwire::{
+    Role, TcpConfig,
+    quic::{QuicConfig, QuicConnection, QuicEndpoint},
+    websocket, webtransport as wt,
+};
+use liltwire_gateway::Gateway;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use serde::Deserialize;
+use std::{collections::HashMap, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use tokio::{
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::mpsc,
+    task::JoinSet,
+    time::timeout,
+};
+
+const HANDSHAKE: Duration = Duration::from_secs(10);
+const UDP_MAX: usize = 1200;
+const MAX_PEERS: usize = 1024;
+
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Ports {
+    pub websocket: Option<SocketAddr>,
+    pub udp: Option<SocketAddr>,
+    pub quic: Option<SocketAddr>,
+    pub webtransport: Option<SocketAddr>,
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    pub origin: Option<String>,
+}
+
+impl Ports {
+    pub fn validate(&self, tcp: SocketAddr) -> io::Result<()> {
+        for group in [
+            [Some(tcp), self.websocket, None],
+            [self.udp, self.quic, self.webtransport],
+        ] {
+            for (i, addr) in group.iter().enumerate() {
+                if let Some(addr) = addr
+                    && (!addr.ip().is_loopback()
+                        || (addr.port() != 0 && group[..i].contains(&Some(*addr))))
+                {
+                    return Err(invalid(
+                        "listeners require distinct loopback addresses within each socket namespace",
+                    ));
+                }
+            }
+        }
+        self.tls()?;
+        Ok(())
+    }
+    fn tls(&self) -> io::Result<Option<rustls::ServerConfig>> {
+        if self.quic.is_none()
+            && self.webtransport.is_none()
+            && self.cert.is_none()
+            && self.key.is_none()
+        {
+            return Ok(None);
+        }
+        let (Some(cert), Some(key)) = (&self.cert, &self.key) else {
+            return Err(invalid("QUIC and WebTransport require cert and key"));
+        };
+        let chain = CertificateDer::pem_file_iter(cert)
+            .map_err(io::Error::other)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io::Error::other)?;
+        let key = PrivateKeyDer::from_pem_file(key).map_err(io::Error::other)?;
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .map_err(io::Error::other)?;
+        config.alpn_protocols = vec![b"h3".to_vec()];
+        Ok(Some(config))
+    }
+}
+
+pub struct Listeners {
+    ws: Option<TcpListener>,
+    wt: Option<wt::Endpoint<wt::endpoint::endpoint_side::Server>>,
+    quic: Option<Arc<QuicEndpoint>>,
+    udp: Option<Arc<UdpSocket>>,
+    peers: HashMap<SocketAddr, mpsc::Sender<Bytes>>,
+    accepting: JoinSet<io::Result<QuicConnection>>,
+}
+
+impl Listeners {
+    pub async fn bind(p: &Ports) -> io::Result<Self> {
+        let tls = p.tls()?;
+        let ws = match p.websocket {
+            Some(addr) => Some(TcpListener::bind(addr).await?),
+            None => None,
+        };
+        let udp = match p.udp {
+            Some(addr) => Some(Arc::new(UdpSocket::bind(addr).await?)),
+            None => None,
+        };
+        let quic = match (p.quic, tls.clone()) {
+            (Some(addr), Some(tls)) => Some(Arc::new(QuicEndpoint::bind(
+                addr,
+                tls,
+                QuicConfig::default(),
+            )?)),
+            _ => None,
+        };
+        let wt = match (p.webtransport, tls) {
+            (Some(addr), Some(tls)) => Some(wt::Endpoint::server(
+                wt::ServerConfig::builder()
+                    .with_bind_address(addr)
+                    .with_custom_tls(tls)
+                    .build(),
+            )?),
+            _ => None,
+        };
+        Ok(Self {
+            ws,
+            wt,
+            udp,
+            quic,
+            peers: HashMap::new(),
+            accepting: JoinSet::new(),
+        })
+    }
+
+    pub async fn run(
+        mut self,
+        gateway: Gateway,
+        origin: Option<String>,
+        mut stop: tokio::sync::oneshot::Receiver<()>,
+    ) -> io::Result<()> {
+        let mut sessions = JoinSet::new();
+        let config = TcpConfig::plain();
+        let mut buf = [0; UDP_MAX + 1];
+        let mut draining = false;
+        loop {
+            let active = !draining && sessions.len() < MAX_PEERS;
+            if active && let Some(ep) = &self.quic {
+                while self.accepting.len() < 8 {
+                    let ep = ep.clone();
+                    self.accepting.spawn(async move { ep.accept().await });
+                }
+            }
+            tokio::select! {
+                _=&mut stop,if !draining=>{
+                    draining=true;
+                    self.ws=None;
+                    self.accepting.abort_all();
+                    if sessions.is_empty(){break}
+                }
+                Some(result)=sessions.join_next()=>{
+                    super::report("frontend",result);
+                    if draining && sessions.is_empty(){break}
+                }
+                incoming=async{self.ws.as_ref().unwrap().accept().await},if active && self.ws.is_some()=>{
+                    let (stream,_)=incoming?;
+                    sessions.spawn(serve_ws(gateway.clone(),stream,origin.clone()));
+                }
+                incoming=async{self.wt.as_ref().unwrap().accept().await},if active && self.wt.is_some()=>{
+                    let gateway=gateway.clone();
+                    let config=config.clone();
+                    let origin=origin.clone();
+                    sessions.spawn(async move{
+                        let (_conn,front)=timeout(HANDSHAKE,async{
+                            let req=incoming.await.map_err(io::Error::other)?;
+                            if req.origin().is_some() && req.origin()!=origin.as_deref(){
+                                req.forbidden().await;
+                                return Err(io::ErrorKind::PermissionDenied.into())
+                            }
+                            let conn=req.accept().await.map_err(io::Error::other)?;
+                            let front=wt::session(&conn,config,Role::Server).await?;
+                            io::Result::Ok((conn,front))
+                        }).await??;
+                        gateway.serve_session(front).await
+                    });
+                }
+                Some(result)=self.accepting.join_next(),if active && !self.accepting.is_empty()=>{
+                    let gateway=gateway.clone();
+                    let config=config.clone();
+                    sessions.spawn(async move{
+                        let mut conn=result.map_err(io::Error::other)??;
+                        let front=timeout(HANDSHAKE,conn.session(config)).await??;
+                        gateway.serve_session(front).await
+                    });
+                }
+                packet=async{self.udp.as_ref().unwrap().recv_from(&mut buf).await},if self.udp.is_some()=>{
+                    let (n,peer)=packet?;
+                    if !(1..=UDP_MAX).contains(&n){continue}
+                    if self.peers.get(&peer).is_none_or(mpsc::Sender::is_closed){
+                        if !active{continue}
+                        if self.peers.len()>=MAX_PEERS{self.peers.retain(|_,tx|!tx.is_closed());}
+                        let (tx,rx)=mpsc::channel(16);
+                        self.peers.insert(peer,tx);
+                        sessions.spawn(serve_udp(gateway.clone(),self.udp.as_ref().unwrap().clone(),peer,rx));
+                    }
+                    // UDP may drop packets on overload. Never stall unrelated peers.
+                    let _=self.peers[&peer].try_send(Bytes::copy_from_slice(&buf[..n]));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn serve_ws(gateway: Gateway, stream: TcpStream, origin: Option<String>) -> io::Result<()> {
+    let mut ws = websocket::accept_origin(stream, origin.as_deref()).await?;
+    let (tx, rx) = mpsc::channel(4);
+    let (out, mut replies) = mpsc::channel(4);
+    let pump = async {
+        loop {
+            tokio::select! {
+                Some(body) = replies.recv() => ws.send(body).await?,
+                msg = async {
+                    let permit = tx.reserve().await.map_err(io::Error::other)?;
+                    io::Result::Ok((permit, ws.recv().await?))
+                } => match msg? {
+                    (permit, Some(body)) => {
+                        permit.send(body);
+                    }
+                    (_, None) => return Ok(()),
+                },
+            }
+        }
+    };
+    let result = tokio::select! {
+        result = gateway.serve_messages(rx, out) => result,
+        done = pump => return done,
+    };
+    let _ = ws.close().await;
+    result
+}
+
+async fn serve_udp(
+    gateway: Gateway,
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+    mut packets: mpsc::Receiver<Bytes>,
+) -> io::Result<()> {
+    let (tx, rx) = mpsc::channel(16);
+    let (out, mut replies) = mpsc::channel(16);
+    let relay = gateway.serve_messages(rx, out);
+    tokio::pin!(relay);
+    let idle = tokio::time::sleep(Duration::from_secs(30));
+    tokio::pin!(idle);
+    loop {
+        tokio::select! {
+            result=&mut relay=>return result,
+            _=&mut idle=>return Ok(()),
+            Some(body)=replies.recv()=>{
+                if !(1..=UDP_MAX).contains(&body.len()){return Err(io::ErrorKind::InvalidData.into())}
+                socket.try_send_to(&body,peer)?;
+            },
+            Some(body)=packets.recv()=>{
+                idle.as_mut().reset(tokio::time::Instant::now()+Duration::from_secs(30));
+                let _=tx.try_send(body);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

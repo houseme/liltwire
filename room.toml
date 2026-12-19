@@ -1,0 +1,23 @@
+# Shared room demo. Start the room_backend example first.
+listen = "127.0.0.1:7100"
+shutdown_timeout_secs = 10
+
+[transports]
+websocket = "127.0.0.1:7102"
+
+[limits]
+max_sessions = 64
+messages_per_second = 30
+bytes_per_second = 1024
+
+[routes]
+service = "boss"
+revision = 1
+target = "arena"
+window_ms = 10000
+max_pause_ms = 1000
+parallelism = 4
+
+[routes.backends.arena]
+addr = "127.0.0.1:7101"
+capacity = 64

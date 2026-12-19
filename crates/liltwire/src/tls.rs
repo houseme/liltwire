@@ -1,0 +1,183 @@
+//! TLS 1.3 endpoints for the length-framed TCP transport.
+
+use std::{io, num::NonZeroUsize, sync::Arc, time::Duration};
+
+use rustls::{
+    ClientConfig, ConfigBuilder, ProtocolVersion, RootCertStore, ServerConfig, WantsVerifier,
+    crypto::aws_lc_rs::default_provider,
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, TcpStream, ToSocketAddrs},
+    sync::OwnedSemaphorePermit,
+    task::JoinSet,
+    time::timeout,
+};
+use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream, server};
+
+use crate::tcp::{Role, TcpConfig, TcpSession};
+
+/// A certificate chain and corresponding private key for mutual TLS.
+pub struct ClientIdentity {
+    pub certificate_chain: Vec<CertificateDer<'static>>,
+    pub private_key: PrivateKeyDer<'static>,
+}
+
+/// A client that verifies the server certificate against the supplied roots and service name.
+pub struct TlsClient {
+    connector: TlsConnector,
+    server_name: ServerName<'static>,
+    handshake_timeout: Duration,
+}
+
+impl TlsClient {
+    /// Supply a client identity when the server requires mutual TLS.
+    pub fn new(
+        roots: RootCertStore,
+        server_name: ServerName<'static>,
+        handshake_timeout: Duration,
+        identity: Option<ClientIdentity>,
+    ) -> Result<Self, rustls::Error> {
+        let builder = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(roots);
+        let config = match identity {
+            Some(identity) => {
+                builder.with_client_auth_cert(identity.certificate_chain, identity.private_key)?
+            }
+            None => builder.with_no_client_auth(),
+        };
+
+        Ok(Self {
+            connector: TlsConnector::from(Arc::new(config)),
+            server_name,
+            handshake_timeout,
+        })
+    }
+
+    /// Open a TCP connection, verify the peer in a bounded TLS handshake, and start framing.
+    pub async fn connect(
+        &self,
+        address: impl ToSocketAddrs,
+        config: TcpConfig,
+    ) -> io::Result<TcpSession> {
+        config.ensure_plain()?;
+        let permit = config.connection_permit()?;
+        let stream = TcpStream::connect(address).await?;
+        stream.set_nodelay(config.nodelay())?;
+        let stream = timeout(
+            self.handshake_timeout,
+            self.connector.connect(self.server_name.clone(), stream),
+        )
+        .await??;
+        TcpSession::start(stream, config, Role::Client, permit)
+    }
+}
+
+/// Build a server configuration restricted to TLS 1.3 using the AWS-LC provider.
+///
+/// Select the client certificate verifier and server identity on the returned builder.
+pub fn server_config_builder() -> Result<ConfigBuilder<ServerConfig, WantsVerifier>, rustls::Error>
+{
+    ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+}
+
+/// A TLS listener that handshakes a limited number of connections concurrently.
+///
+/// Dropping the listener aborts its pending handshakes. An individual handshake failure is
+/// returned by `accept`; subsequent calls can continue accepting connections.
+pub struct TlsListener {
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    config: TcpConfig,
+    handshakes: JoinSet<io::Result<(server::TlsStream<TcpStream>, OwnedSemaphorePermit)>>,
+    max_handshakes: NonZeroUsize,
+    handshake_timeout: Duration,
+}
+
+impl TlsListener {
+    pub async fn bind(
+        address: impl ToSocketAddrs,
+        server_config: Arc<ServerConfig>,
+        config: TcpConfig,
+        max_handshakes: NonZeroUsize,
+        handshake_timeout: Duration,
+    ) -> io::Result<Self> {
+        Self::from_listener(
+            TcpListener::bind(address).await?,
+            server_config,
+            config,
+            max_handshakes,
+            handshake_timeout,
+        )
+    }
+
+    pub fn from_listener(
+        listener: TcpListener,
+        server_config: Arc<ServerConfig>,
+        config: TcpConfig,
+        max_handshakes: NonZeroUsize,
+        handshake_timeout: Duration,
+    ) -> io::Result<Self> {
+        config.ensure_plain()?;
+        Ok(Self {
+            listener,
+            acceptor: TlsAcceptor::from(server_config),
+            config,
+            handshakes: JoinSet::new(),
+            max_handshakes,
+            handshake_timeout,
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// Accept a completed handshake. In-flight handshakes survive cancellation of this call.
+    pub async fn accept(&mut self) -> io::Result<TcpSession> {
+        loop {
+            tokio::select! {
+                biased;
+                Some(result) = self.handshakes.join_next(), if !self.handshakes.is_empty() => {
+                    let (stream, permit) = result.map_err(io::Error::other)??;
+                    ensure_tls13(stream.get_ref().1.protocol_version())?;
+                    return TcpSession::start(stream, self.config.clone(), Role::Server, permit);
+                }
+                result = self.listener.accept(), if self.handshakes.len() < self.max_handshakes.get() => {
+                    let (stream, _) = result?;
+                    let permit = self.config.connection_permit()?;
+                    stream.set_nodelay(self.config.nodelay())?;
+                    let handshake = timeout(self.handshake_timeout, self.acceptor.accept(stream));
+                    self.handshakes.spawn(async move { Ok((handshake.await??, permit)) });
+                }
+            }
+        }
+    }
+}
+
+/// Frame an established TLS 1.3 stream using the authentication policy of its original handshake.
+pub fn from_established<S>(stream: TlsStream<S>, config: TcpConfig) -> io::Result<TcpSession>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    config.ensure_plain()?;
+    ensure_tls13(stream.get_ref().1.protocol_version())?;
+    let role = match &stream {
+        TlsStream::Client(_) => Role::Client,
+        TlsStream::Server(_) => Role::Server,
+    };
+    TcpSession::from_io(stream, config, role)
+}
+
+fn ensure_tls13(version: Option<ProtocolVersion>) -> io::Result<()> {
+    if version != Some(ProtocolVersion::TLSv1_3) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "liltwire TLS requires TLS 1.3",
+        ));
+    }
+    Ok(())
+}

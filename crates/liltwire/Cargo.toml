@@ -1,0 +1,64 @@
+[package]
+name = "liltwire"
+description = "Bounded TCP, UDP, WebSocket, WebTransport and QUIC for game sessions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["legacy-rc4", "udp"]
+tcp = ["dep:tokio", "dep:bytes", "dep:tokio-util", "tokio/net", "tokio/rt", "tokio/io-util", "tokio/time", "tokio/macros", "tokio/sync"]
+legacy-rc4 = ["tcp", "dep:rc4", "dep:zeroize"]
+udp = ["dep:tokio", "dep:bytes", "tokio/net"]
+tls = ["tcp", "dep:tokio-rustls", "dep:rustls"]
+quic = ["dep:quinn", "dep:rustls", "dep:tokio", "dep:bytes", "tokio/rt", "tokio/net", "tokio/sync", "tokio/time", "tokio/io-util", "tokio/macros"]
+
+websocket = ["tcp", "dep:rustls", "dep:webpki-roots", "dep:tokio-tungstenite", "dep:futures-util"]
+webtransport = ["tcp", "dep:wtransport"]
+full = ["legacy-rc4", "udp", "tls", "quic", "websocket", "webtransport"]
+
+[dependencies]
+webpki-roots = { version = "1", optional = true }
+tokio-tungstenite = { version = "0.30", optional = true, features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", features = ["sink"], optional = true }
+wtransport = { version = "0.7.2", default-features = false, features = ["aws-lc-rs"], optional = true }
+bytes = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+rc4 = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+quinn = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "time", "macros", "io-util", "sync", "net"] }
+rcgen.workspace = true
+
+[lints]
+workspace = true
+
+[[example]]
+name = "tcp_echo"
+required-features = ["tcp"]
+
+[[example]]
+name = "udp_echo"
+required-features = ["udp"]
+
+[[example]]
+name = "websocket_echo"
+required-features = ["websocket"]
+
+[[example]]
+name = "tls_echo"
+required-features = ["tls"]
+
+[[example]]
+name = "quic_echo"
+required-features = ["quic"]
+
+[[example]]
+name = "webtransport_echo"
+required-features = ["webtransport"]

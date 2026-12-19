@@ -1,0 +1,241 @@
+use super::*;
+use liltwire::{Policy, RawUdp, Tcp, UdpConfig};
+use liltwire_gateway::{Backend, Config};
+use std::fs;
+
+#[allow(dead_code)]
+#[path = "../../examples/counter_backend.rs"]
+mod counter;
+
+#[test]
+fn reject_conflicts_and_missing_identity() {
+    let addr = "127.0.0.1:7000".parse().unwrap();
+    let mut p = Ports {
+        udp: Some(addr),
+        ..Default::default()
+    };
+    p.validate(addr).unwrap();
+    p.websocket = Some(addr);
+    assert!(p.validate(addr).is_err());
+    p.websocket = None;
+    p.quic = Some(addr);
+    assert!(p.validate(addr).is_err());
+    p.udp = None;
+    assert!(p.validate(addr).is_err());
+    p.quic = None;
+    p.udp = Some("0.0.0.0:7000".parse().unwrap());
+    assert!(p.validate(addr).is_err());
+}
+
+#[tokio::test]
+async fn all_five_keep_counter_across_drain() {
+    timeout(Duration::from_secs(45), exercise())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn exercise() -> io::Result<()> {
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let mut backends = std::collections::BTreeMap::new();
+    for name in ["blue", "green"] {
+        let listener = TcpListener::bind(addr).await?;
+        backends.insert(
+            name.into(),
+            Backend {
+                addr: listener.local_addr()?,
+                capacity: 10,
+            },
+        );
+        tokio::spawn(counter::run(listener));
+    }
+    let gateway = Gateway::new(Config {
+        service: "test".into(),
+        revision: 1,
+        target: "blue".into(),
+        window_ms: 5000,
+        max_pause_ms: 2000,
+        parallelism: 5,
+        backends,
+    })?;
+    let identity =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()]).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "liltwire-{}-{}",
+        std::process::id(),
+        identity.cert.der().len()
+    ));
+    fs::create_dir(&dir)?;
+    let cert = dir.join("cert.pem");
+    let key = dir.join("key.pem");
+    fs::write(&cert, identity.cert.pem())?;
+    fs::write(&key, identity.signing_key.serialize_pem())?;
+    let p = Ports {
+        websocket: Some(addr),
+        udp: Some(addr),
+        quic: Some(addr),
+        webtransport: Some(addr),
+        cert: Some(cert.clone()),
+        key: Some(key.clone()),
+        origin: None,
+    };
+    let listeners = Listeners::bind(&p).await;
+    fs::remove_file(cert)?;
+    fs::remove_file(key)?;
+    fs::remove_dir(dir)?;
+    let listeners = listeners?;
+    let ws_addr = listeners.ws.as_ref().unwrap().local_addr()?;
+    let udp_addr = listeners.udp.as_ref().unwrap().local_addr()?;
+    let quic_addr = listeners.quic.as_ref().unwrap().local_addr()?;
+    let wt_addr = listeners.wt.as_ref().unwrap().local_addr()?;
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let runner = tokio::spawn(listeners.run(gateway.clone(), None, shutdown));
+    let tcp = Tcp::bind(addr, TcpConfig::plain()).await?;
+    let mut plain = Tcp::connect(tcp.local_addr()?, TcpConfig::plain()).await?;
+    let front = tcp.accept().await?;
+    let g = gateway.clone();
+    tokio::spawn(async move { g.serve_session(front).await });
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(identity.cert.der().clone()).unwrap();
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let qe = QuicEndpoint::client(addr, QuicConfig::default())?;
+    let mut qc = qe.connect(quic_addr, "localhost", tls.clone()).await?;
+    let mut quic = qc.session(TcpConfig::plain()).await?;
+    assert!(qc.enable_datagrams().await.is_err());
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let we = wt::Endpoint::client(
+        wt::ClientConfig::builder()
+            .with_bind_address(addr)
+            .with_custom_tls(tls)
+            .build(),
+    )?;
+    let wc = we
+        .connect(format!("https://{wt_addr}/"))
+        .await
+        .map_err(io::Error::other)?;
+    let mut web = wt::session(&wc, TcpConfig::plain(), Role::Client).await?;
+    let mut ws = websocket::connect(&format!("ws://{ws_addr}/")).await?;
+    let mut udp = RawUdp::bind(addr, UdpConfig::default())
+        .await?
+        .connect(udp_addr)
+        .await?;
+    let body = Bytes::from_static(b"next");
+    for count in 1u64..=2 {
+        if count == 2 {
+            assert_eq!(gateway.drain("blue", "green").await?, 5);
+        }
+        let expected = Bytes::copy_from_slice(&count.to_le_bytes());
+        for stream in [&mut plain, &mut quic, &mut web] {
+            stream.try_send(body.clone(), Policy::Required)?;
+            assert_eq!(stream.recv().await?, Some(expected.clone()));
+        }
+        ws.send(body.clone()).await?;
+        assert_eq!(ws.recv().await?, Some(expected.clone()));
+        udp.send(&body).await?;
+        assert_eq!(udp.recv().await?, expected);
+    }
+    ws.close().await?;
+    drop((quic, qc, web, wc, plain));
+    stop.send(()).unwrap();
+    while gateway.sessions().len() > 1 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    runner.await.unwrap()?;
+    assert!(gateway.sessions().is_empty());
+    Ok(())
+}
+
+#[allow(dead_code)]
+#[path = "../../examples/room_backend.rs"]
+mod boss;
+
+fn health(body: Bytes) -> u64 {
+    assert_eq!(body.len(), 16);
+    u64::from_le_bytes(body[8..].try_into().unwrap())
+}
+
+#[tokio::test]
+async fn tcp_and_websocket_share_a_room_and_ignore_replayed_inputs() {
+    timeout(Duration::from_secs(5), async {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let backend = TcpListener::bind(addr).await?;
+        let mut settings: crate::Settings =
+            toml::from_str(include_str!("../../../../room.toml")).unwrap();
+        settings.routes.backends.get_mut("arena").unwrap().addr = backend.local_addr()?;
+        let candidate = TcpListener::bind(addr).await?;
+        settings.routes.backends.insert(
+            "candidate".into(),
+            Backend {
+                addr: candidate.local_addr()?,
+                capacity: 1,
+            },
+        );
+        let candidate = tokio::spawn(counter::run(candidate));
+        let gateway = Gateway::with_limits(settings.routes, settings.limits)?;
+        let (finish, done) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(boss::run(backend, async {
+            done.await.map_err(io::Error::other)
+        }));
+        settings.transports.websocket = Some(addr);
+        let listeners = Listeners::bind(&settings.transports).await?;
+        let ws_addr = listeners.ws.as_ref().unwrap().local_addr()?;
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let runner = tokio::spawn(listeners.run(gateway.clone(), None, shutdown));
+        let tcp = Tcp::bind(addr, TcpConfig::plain()).await?;
+        let mut first = Tcp::connect(tcp.local_addr()?, TcpConfig::plain()).await?;
+        let front = tcp.accept().await?;
+        let g = gateway.clone();
+        let player = tokio::spawn(async move { g.serve_session(front).await });
+        let mut second = websocket::connect(&format!("ws://{ws_addr}/")).await?;
+        assert_eq!(health(first.recv().await?.unwrap()), 100);
+        assert_eq!(health(second.recv().await?.unwrap()), 100);
+        let before = gateway.sessions();
+        assert_eq!(
+            gateway
+                .move_session(before[0].id, 1, "candidate")
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+        assert_eq!(before, gateway.sessions());
+        assert_eq!(gateway.stats().uncertain_backends, 0);
+        candidate.abort();
+        let hit = Bytes::copy_from_slice(&1u64.to_le_bytes());
+        first.try_send(hit.clone(), Policy::Required)?;
+        while health(second.recv().await?.unwrap()) == 100 {}
+        first.try_send(hit.clone(), Policy::Required)?;
+        second.send(hit).await?;
+        while health(second.recv().await?.unwrap()) > 98 {}
+        while health(first.recv().await?.unwrap()) > 98 {}
+        for _ in 0..3 {
+            assert_eq!(health(first.recv().await?.unwrap()), 98);
+            assert_eq!(health(second.recv().await?.unwrap()), 98);
+        }
+        assert_eq!(gateway.stats().active_sessions, 2);
+        assert_eq!(gateway.stats().client_messages, 3);
+        assert_eq!(gateway.stats().client_bytes, 24);
+        gateway.close_admissions();
+        stop.send(()).unwrap();
+        second.close().await?;
+        drop(first);
+        runner.await.unwrap()?;
+        player.await.unwrap()?;
+        finish.send(()).unwrap();
+        server.await.unwrap()?;
+        assert_eq!(gateway.stats().active_sessions, 0);
+        io::Result::Ok(())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+}
