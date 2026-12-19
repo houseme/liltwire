@@ -55,6 +55,9 @@ enum Login {
 #[derive(Default)]
 struct Presence {
     online: BTreeMap<u64, (u64, mpsc::Sender<Bytes>)>,
+    // A replaced connection may still be executing after its successor left.
+    // Keep a weak entry until the last generation drops its lane.
+    lanes: BTreeMap<u64, Weak<tokio::sync::Mutex<()>>>,
     accepting: bool,
     // Count even replaced sessions until their handler and hooks finish.
     active: usize,
@@ -352,7 +355,7 @@ impl WorldBuilder {
             failed: AtomicU64::new(0),
             panics: AtomicU64::new(0),
             timeouts: AtomicU64::new(0),
-            lanes: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            execution: tokio::sync::Semaphore::new(64),
         })))
     }
 }
@@ -368,9 +371,8 @@ struct Runtime {
     failed: AtomicU64,
     panics: AtomicU64,
     timeouts: AtomicU64,
-    // A reconnect cannot overlap its predecessor's handler. A fixed number
-    // of lanes also bounds the number of concurrent application futures.
-    lanes: [tokio::sync::Mutex<()>; 64],
+    // Global concurrency is independent of player ID distribution.
+    execution: tokio::sync::Semaphore,
 }
 
 /// Shared application runtime. Clones share player ownership, dispatch lanes and statistics.
@@ -440,6 +442,8 @@ pub struct WorldStats {
 pub(crate) struct Player {
     connection: u64,
     session: PlayerSession,
+    // Fields drop in declaration order: release this before Online prunes the weak entry.
+    lane: Arc<tokio::sync::Mutex<()>>,
     _online: Online,
     pub(crate) events: mpsc::Receiver<Bytes>,
 }
@@ -460,11 +464,20 @@ impl Player {
 }
 struct Online {
     info: Option<PlayerInfo>,
+    connected_hooks: usize,
     runtime: Arc<Runtime>,
 }
 impl Drop for Online {
     fn drop(&mut self) {
         let mut peers = self.runtime.peers.lock().unwrap();
+        if let Some(info) = self.info
+            && peers
+                .lanes
+                .get(&info.player)
+                .is_some_and(|lane| lane.strong_count() == 0)
+        {
+            peers.lanes.remove(&info.player);
+        }
         if let Some(info) = self.info
             && peers
                 .online
@@ -475,8 +488,15 @@ impl Drop for Online {
             // Hooks may query presence. Keep this task counted as active until
             // they return, but release the registry lock before calling them.
             drop(peers);
-            for hook in self.runtime.app.routes.hooks.iter().rev() {
-                hook.disconnected(info);
+            for hook in self.runtime.app.routes.hooks[..self.connected_hooks]
+                .iter()
+                .rev()
+            {
+                // A destructor may already be unwinding a different hook.
+                // Always finish the remaining cleanup and release the active count.
+                if std::panic::catch_unwind(AssertUnwindSafe(|| hook.disconnected(info))).is_err() {
+                    tracing::error!("player disconnect hook panicked");
+                }
             }
             peers = self.runtime.peers.lock().unwrap();
         }
@@ -659,6 +679,7 @@ impl World {
         }
         let mut online = Online {
             info: None,
+            connected_hooks: 0,
             runtime: self.0.clone(),
         };
         let (session, welcome) = match &app.login {
@@ -674,6 +695,14 @@ impl World {
         if !session.is_current() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        let lane = match peers.lanes.get(&session.player()).and_then(Weak::upgrade) {
+            Some(lane) => lane,
+            None => {
+                let lane = Arc::new(tokio::sync::Mutex::new(()));
+                peers.lanes.insert(session.player(), Arc::downgrade(&lane));
+                lane
+            }
+        };
         peers
             .online
             .insert(session.player(), (session.generation(), tx));
@@ -684,17 +713,23 @@ impl World {
         };
         online.info = Some(info);
         drop(peers);
+        for hook in &app.routes.hooks {
+            if std::panic::catch_unwind(AssertUnwindSafe(|| hook.connected(info))).is_err() {
+                // The peer never received its welcome or reconnect credential.
+                session.logout();
+                return Err(io::Error::other("player connect hook panicked"));
+            }
+            online.connected_hooks += 1;
+        }
         link.event.phase = SessionPhase::Authenticated;
         link.event.identity = session.identity();
         link.event.player = Some(info);
         link.publish();
-        for hook in &app.routes.hooks {
-            hook.connected(info);
-        }
         Ok((
             Player {
                 connection: link.event.connection,
                 session,
+                lane,
                 _online: online,
                 events,
             },
@@ -720,9 +755,13 @@ impl World {
             if !admitted {
                 return Err(Failure::Stale);
             }
-            let _guard = self.0.lanes[session.player() as usize % self.0.lanes.len()]
-                .lock()
-                .await;
+            let _guard = player.lane.lock().await;
+            let _permit = self
+                .0
+                .execution
+                .acquire()
+                .await
+                .map_err(|_| Failure::Internal)?;
             // Waiting for an earlier call can span a reconnect. Recheck before
             // running any user guard or dispatching a stale command.
             if !session.is_current() {
@@ -776,7 +815,7 @@ impl World {
                 }
             })
             .await;
-        let mut out = BytesMut::with_capacity(12);
+        let mut out = BytesMut::with_capacity(12 + result.as_ref().map_or(0, Bytes::len));
         out.put_u8(REPLY);
         out.put_u64_le(seq);
         out.put_u16_le(route);

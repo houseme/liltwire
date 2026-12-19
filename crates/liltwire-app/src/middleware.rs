@@ -2,8 +2,9 @@
 //! final handler share the same per-player execution lane and deadline.
 use crate::{Context, DEADLINE, Failure, MAX_BODY};
 use bytes::Bytes;
+use futures_util::FutureExt;
 use liltwire_gateway::identity::PlayerSession;
-use std::{io, pin::Pin};
+use std::{io, panic::AssertUnwindSafe, pin::Pin};
 use tokio::time::timeout;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -143,6 +144,14 @@ pub(crate) enum Phase {
     Stopped,
 }
 
+// Poll the hook inside the unwind boundary, including construction of its
+// future. A panic must follow the same rollback path as a returned error.
+async fn lifecycle_call(call: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+    timeout(DEADLINE, AssertUnwindSafe(call).catch_unwind())
+        .await?
+        .map_err(|_| io::Error::other("module lifecycle hook panicked"))?
+}
+
 impl Phase {
     pub(crate) async fn start(&mut self, hooks: &[Box<dyn Hook>]) -> io::Result<()> {
         match self {
@@ -159,10 +168,7 @@ impl Phase {
             // Only the preceding hooks completed startup. The current hook
             // owns cleanup of any work it began before failure or cancellation.
             *self = Self::Cleanup(index);
-            if let Err(error) = timeout(DEADLINE, hook.start())
-                .await
-                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
-            {
+            if let Err(error) = lifecycle_call(async { hook.start().await }).await {
                 let rollback = self.stop(hooks).await;
                 return match rollback {
                     Ok(()) => Err(error),
@@ -188,10 +194,7 @@ impl Phase {
             // Include the in-flight hook until it returns. If the caller drops
             // this future, the next stop resumes here and skips completed hooks.
             *self = Self::Cleanup(index + 1);
-            if let Err(err) = timeout(DEADLINE, hooks[index].stop())
-                .await
-                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
-            {
+            if let Err(err) = lifecycle_call(async { hooks[index].stop().await }).await {
                 first.get_or_insert(err);
             }
         }

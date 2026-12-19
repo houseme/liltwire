@@ -112,7 +112,7 @@ A 204 from `/healthz` means the admin server can respond. `/readyz` returns 204 
 | Boundary | Behavior and recovery |
 | --- | --- |
 | Encoded size | Each Postcard request, reply or event body is limited to 32 KiB including encoded length prefixes. Local request encoding errors leave the connection and sequence intact |
-| Command deadline | Calls from the same player execute serially across reconnects. Players share 64 execution lanes. The server's five seconds include lane waiting, filters and handler execution. The client waits up to eight seconds for a reply |
+| Command deadline | Commands for one player serialize across reconnects. Each World allows up to 64 concurrent executions across players. The five-second server deadline covers both waits, filters and the handler. The client waits up to eight seconds for a reply |
 | Application failures | `Invalid`, `UnknownRoute`, `Denied`, `Busy`, `Timeout`, `Internal` and `Stale` arrive wrapped in `io::Error`. A valid failure reply consumes the sequence. The client never retries automatically |
 | Transport interruption | Cancelling an in-flight call or receiving an invalid reply retires its connection. Use `disconnect` to obtain a one-time `Resume` and `Client::resume` to reconnect to the same registry and check admitted progress. `logout` revokes the ticket |
 | Event pressure | Each online player has a server queue of 16 events. A full queue returns `Busy`. While awaiting a reply the client buffers up to 32 pushes. Overflow returns `WouldBlock` and retires the connection. Reconnect and resynchronize state |
@@ -140,6 +140,20 @@ The [ticket policy](../liltwire-gateway/src/identity/tickets.rs) separates a one
 
 With `identity`, the [provider bridge](src/login.rs) exchanges an existing account's credentials for a game grant. Run `provider_login` in a trusted host, then pass only the issued grant to `Client::login`. For a previously authenticated principal, `issue_for_principal` runs the authorization policy again. Check account generation, character ownership, region, realm and room membership, and return the last applied sequence from trusted storage. Registration and account linking are separate operations. The [provider login tests](tests/provider_login.rs) exercise authorization and concurrent redemption with local fixtures.
 
+### Ticket-mode wire format
+
+All integers in the application frames below are little-endian. Login sends `0x01` and a 32-byte grant. Resume sends `0x02`, a `u64` character ID and a 32-byte reconnect credential. Both go to the issuer. The client rejects changes of character, room or ticket mode, a generation that did not advance, or a regressing admitted sequence.
+
+| Operation | Request | Reply |
+| --- | --- | --- |
+| Login or resume | First frame above | `0x81`, character ID, room ID, generation and admitted sequence as four `u64` values, a 32-byte reconnect ticket and lifetime in seconds as `u32` |
+| No free seats | First frame above | `0x88`, suggested retry delay in milliseconds as `u32` |
+| Heartbeat | One byte `0x04` | One byte `0x85` |
+| Renewal | Ten zero bytes, `0x05` and the current 32-byte reconnect ticket | `0x86`, lifetime in seconds as `u32` and a 32-byte replacement. A denial returns only `0x87` |
+| Logout | One byte `0x03` | One byte `0x83` |
+
+An unwinding panic in the command chain returns `Internal`. A validated failure reply consumes its sequence. Use `liltwire_world_panics_total` and `liltwire_world_timeouts_total` to distinguish panics from dispatch timeouts. Reconcile external effects separately.
+
 ## Rules, placement and optional features
 
 - [`ConfigCenter`](src/config.rs) publishes complete immutable revisions. Pin `ConfigReader::current` once per tick. `changed` can skip intermediate versions. Replace the TOML file atomically. Reads have a 256 KiB limit and a three-second deadline. The example polls once per second. Increase `revision` when updating `values.damage`, which accepts 1 through 100. Stale, conflicting or invalid revisions leave the last valid rules in effect.
@@ -164,6 +178,12 @@ With `adapters`, install [GatewayAdapters](src/infrastructure.rs) once through `
 Use `Server::gateway_with_discovery` for a custom directory of interchangeable Worlds. On a standalone World, `with_registrar` publishes its address after startup and stops the service if renewal fails. Attach fast dependency checks with `readiness_probe`. All configured checks must pass for readiness, while liveness is independent.
 
 Use `World::subscribe_sessions` for transition notifications. If the receiver lags or a player reconnects, reconcile with `online_generation` before acting on an old close event. See the [session event tests](tests/session_events.rs), [split service tests](tests/adapters.rs) and [adapter guide](../liltwire-adapters/README.md).
+
+For multiple realms, bind a snapshot, route table, service route and adapters through `Server::gateway_with_routes`. The verifier can call `World::verify_ticket` at the issuer. See the [two-realm test](tests/scoped_gateway.rs) and [implementation scope](../../docs/en/README.md#session-routing-and-implementation-scope). Use `Authority::ticketed_world` to bind a stateful room to the realm and directory assignment.
+
+### Diagnose blocked commands
+
+The [dispatcher](src/world.rs) waits for the previous handler for that player before acquiring a World permit. A reconnect therefore cannot overlap an old handler, and a queued successor does not occupy a global permit. The session is checked again after both waits. If a connection hook panics, login fails before the welcome, and only completed hooks receive disconnect cleanup. See [dispatch isolation tests](tests/dispatch_isolation.rs).
 
 ## Verification and references
 
