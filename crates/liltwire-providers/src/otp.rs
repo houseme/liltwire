@@ -7,7 +7,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -76,7 +76,15 @@ pub struct OtpRecord {
 impl OtpRecord {
     /// A store may reclaim this record once both challenge and cooldown have ended.
     pub fn is_expired(&self, now: Duration) -> bool {
-        now >= self.resend_at && (self.remaining == 0 || now >= self.expires_at)
+        now >= self.reclaim_at()
+    }
+
+    fn reclaim_at(&self) -> Duration {
+        if self.remaining == 0 {
+            self.resend_at
+        } else {
+            self.resend_at.max(self.expires_at)
+        }
     }
 }
 
@@ -160,7 +168,14 @@ pub trait OtpStore: Send + Sync {
 pub struct MemoryOtpStore {
     capacity: usize,
     epoch: Instant,
-    records: Mutex<HashMap<[u8; 32], OtpRecord>>,
+    records: Mutex<Records>,
+}
+
+#[derive(Default)]
+struct Records {
+    entries: HashMap<[u8; 32], OtpRecord>,
+    // One deadline per key, even under repeated resends.
+    deadlines: BTreeSet<(Duration, [u8; 32])>,
 }
 
 impl MemoryOtpStore {
@@ -185,22 +200,35 @@ impl OtpStore for MemoryOtpStore {
             .lock()
             .map_err(|_| ProviderError::Unavailable)?;
         let now = self.epoch.elapsed();
-        let old = records.get(&key).copied();
+        let old = records.entries.get(&key).copied();
         let mut slot = old;
         if slot.is_none()
             && matches!(operation.action, Action::Issue(..))
-            && records.len() == self.capacity
+            && records.entries.len() == self.capacity
         {
-            records.retain(|_, record| !record.is_expired(now));
-            if records.len() == self.capacity {
+            // Reclaim only the one slot needed for admission, even after a mass expiry.
+            let Some(&(at, expired)) = records.deadlines.first() else {
+                return Err(ProviderError::Unavailable);
+            };
+            if at > now {
                 return Err(ProviderError::Unavailable);
             }
+            records.deadlines.pop_first();
+            records.entries.remove(&expired);
         }
         let result = operation.apply(&mut slot, now);
         if let Some(record) = slot
             && slot != old
         {
-            records.insert(key, record);
+            let at = record.reclaim_at();
+            let previous = old.map(|r| r.reclaim_at());
+            if previous != Some(at) {
+                if let Some(deadline) = previous {
+                    records.deadlines.remove(&(deadline, key));
+                }
+                records.deadlines.insert((at, key));
+            }
+            records.entries.insert(key, record);
         }
         result
     }

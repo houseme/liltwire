@@ -17,6 +17,30 @@ use tokio::{sync::Notify, time::advance};
 const PHONE: &str = "+12025550123";
 const OTHER: &str = "+12025550124";
 
+#[tokio::test(start_paused = true)]
+#[ignore = "manual timing for a saturated in-memory store"]
+async fn saturated_store_timing() -> ProviderResult<()> {
+    let service = OtpService::with_memory(
+        OtpConfig::default(),
+        vec![7; 32],
+        Arc::new(Sender::default()),
+    )?;
+    for n in 0..4096 {
+        service.issue(&format!("+1202555{n:04}"), "login").await?;
+    }
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        for _ in 0..10000 {
+            assert!(matches!(
+                service.issue("+12025559999", "login").await,
+                Err(ProviderError::Unavailable)
+            ));
+        }
+        eprintln!("10000 saturated issues: {:?}", start.elapsed());
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Sender(Mutex<Vec<String>>);
 
@@ -76,6 +100,36 @@ async fn rejects_invalid_inputs_before_sending() -> ProviderResult<()> {
         assert!(service.issue(phone, purpose).await.is_err());
     }
     assert!(sender.0.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacement_keeps_its_slot_until_consumed_after_cooldown() -> ProviderResult<()> {
+    let config = OtpConfig {
+        ttl: Duration::from_secs(10),
+        cooldown: Duration::from_secs(3),
+        ..Default::default()
+    };
+    let sender = Arc::new(Sender::default());
+    let service = OtpService::new(
+        config,
+        vec![7; 32],
+        sender.clone(),
+        Arc::new(MemoryOtpStore::new(1)?),
+    )?;
+    service.issue(PHONE, "login").await?;
+    advance(config.cooldown).await;
+    let latest = service.issue(PHONE, "login").await?;
+    advance(config.ttl - config.cooldown).await;
+    // The old deadline has elapsed, but the replacement still has three seconds.
+    assert!(matches!(
+        service.issue(OTHER, "login").await,
+        Err(ProviderError::Unavailable)
+    ));
+    service
+        .verify(&latest.id, PHONE, &sender.code(), "login")
+        .await?;
+    service.issue(OTHER, "login").await?;
     Ok(())
 }
 
