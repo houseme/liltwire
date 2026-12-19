@@ -91,6 +91,22 @@ impl Entry {
 }
 
 impl Gateway {
+    /// Check a verified scope before reserving a ticket or replacing a directory
+    /// lease. This does not consume capacity, advance rotation or start a probe.
+    /// The subsequent admission checks the live configuration again.
+    ///
+    /// # Errors
+    ///
+    /// Returns NotFound for an absent group, WouldBlock for an unavailable
+    /// group or full gateway, and InvalidInput on an unscoped gateway.
+    pub fn check_route(&self, key: RouteKey) -> io::Result<()> {
+        let state = self.lock();
+        if state.admissions_closed || state.sessions.len() >= self.0.limits.max_sessions {
+            return Err(crate::busy("gateway cannot accept a session"));
+        }
+        state.select_backend(Some(key), None).map(|_| ())
+    }
+
     /// Build a discovery gateway requiring a trusted route key on every admission.
     /// Unscoped entry points reject sessions on this gateway.
     ///

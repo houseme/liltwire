@@ -102,11 +102,29 @@ async fn accept(listener: &TcpListener, first: Message) -> TcpSession {
 async fn exact_route_survives_reload_and_never_spills_into_the_default() {
     timeout(WAIT, async {
         let (g, _a, b) = setup().await;
+        g.check_route(KEY).unwrap();
+        assert_eq!(
+            g.check_route(RouteKey { route: 101, ..KEY })
+                .unwrap_err()
+                .kind(),
+            ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            g.check_route(RouteKey { realm_id: 8, ..KEY })
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert!(g.sessions().is_empty());
         let (input, rx) = mpsc::channel(1);
         let (tx, _output) = mpsc::channel(1);
         let gateway = g.clone();
         let task = tokio::spawn(async move { gateway.serve_messages_for(rx, tx, KEY, None).await });
         let mut peer = accept(&b, Message::Attach { id: 1, epoch: 1 }).await;
+        assert_eq!(
+            g.check_route(KEY).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
         send(&mut peer, Message::Attached);
         assert_eq!(rejected(&g, KEY, None).await, ErrorKind::WouldBlock);
         assert_eq!(

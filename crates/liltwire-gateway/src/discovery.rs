@@ -211,12 +211,11 @@ impl Registry {
         Ok(())
     }
 
-    pub(super) fn admit(
-        &mut self,
-        id: u64,
+    pub(super) fn select_backend<'a>(
+        &'a self,
         route: Option<crate::routing::RouteKey>,
-        placement: Option<crate::Placement<'_>>,
-    ) -> io::Result<(String, OwnedSemaphorePermit)> {
+        placement: Option<crate::Placement<'a>>,
+    ) -> io::Result<&'a str> {
         if placement.is_some_and(|p| p.revision != self.config.revision) {
             return Err(invalid("stale placement revision"));
         }
@@ -227,13 +226,12 @@ impl Registry {
             return Err(invalid("owner outside route"));
         }
         let Some(pool) = &self.pool else {
-            let name = placement.map_or(self.config.target.as_str(), |p| p.backend);
-            return Ok((name.to_owned(), self.reserve(name)?));
+            return Ok(placement.map_or(self.config.target.as_str(), |p| p.backend));
         };
         let now = Instant::now();
         // Compare occupied / capacity exactly. Include outstanding migration
         // reservations. Rotate ties, including when all instances are idle.
-        let name = targets
+        targets
             .unwrap_or(&pool.policy.healthy)
             .iter()
             .filter(|name| {
@@ -254,10 +252,21 @@ impl Registry {
                     .then_with(|| (*a > &pool.last).cmp(&(*b > &pool.last)))
                     .then_with(|| b.cmp(a))
             })
-            .map(|(name, _, _)| name.clone())
-            .ok_or_else(|| busy("no available healthy backend"))?;
+            .map(|(name, _, _)| name.as_str())
+            .ok_or_else(|| busy("no available healthy backend"))
+    }
+
+    pub(super) fn admit(
+        &mut self,
+        id: u64,
+        route: Option<crate::routing::RouteKey>,
+        placement: Option<crate::Placement<'_>>,
+    ) -> io::Result<(String, OwnedSemaphorePermit)> {
+        let name = self.select_backend(route, placement)?.to_owned();
         let slot = self.reserve(&name)?;
-        let pool = self.pool.as_mut().expect("discovery is enabled");
+        let Some(pool) = self.pool.as_mut() else {
+            return Ok((name, slot));
+        };
         let circuit = pool.circuits.entry(name.clone()).or_default();
         if circuit.retry_at.is_some() {
             circuit.last_probe = id;
