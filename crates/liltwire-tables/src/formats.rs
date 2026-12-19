@@ -1,7 +1,7 @@
 //! Spreadsheet formats are offline inputs. Import trusted workbooks only.
 //! Formula results use the cached cell value. No formula or macro is executed.
 use super::*;
-use calamine::{Data, Reader, SheetType};
+use calamine::{Data, DataRef, Reader, SheetType, Sheets};
 use rayon::prelude::*;
 use rust_xlsxwriter::Format;
 use std::{io::Cursor, path::Path};
@@ -57,6 +57,132 @@ fn value(cell: &Data) -> io::Result<Cell> {
         Data::DurationIso(s) => Cell::Duration(s.parse().map_err(other)?),
         Data::Error(e) => return Err(invalid(format!("spreadsheet error {e}"))),
     })
+}
+
+// The range API densifies the whole rectangle before returning its dimensions.
+// Stream OOXML/XLSB cells instead, checking each row before padding gaps.
+fn stream_sheet<'a, E: fmt::Display>(
+    name: &str,
+    mut next: impl FnMut() -> Result<Option<calamine::Cell<DataRef<'a>>>, E>,
+    remaining: usize,
+    text_left: &mut usize,
+) -> io::Result<Option<Table>> {
+    let mut origin = None;
+    let mut headers = Vec::new();
+    let mut cells = Vec::new();
+    while let Some(cell) = next().map_err(other)? {
+        let value_ref = cell.get_value();
+        if matches!(value_ref, DataRef::Empty) {
+            continue;
+        }
+        let pos = cell.get_position();
+        let (top, left) = *origin.get_or_insert(pos);
+        let malformed = || invalid(format!("{name}: invalid cell position {pos:?}"));
+        let row = pos.0.checked_sub(top).ok_or_else(malformed)? as usize;
+        let col = pos.1.checked_sub(left).ok_or_else(malformed)? as usize;
+        let text = match value_ref {
+            DataRef::SharedString(s) => Some(*s),
+            DataRef::String(s) => Some(s.as_str()),
+            _ => None,
+        };
+        if let Some(s) = text {
+            if s.len() > MAX_TEXT {
+                return Err(invalid("cell text too long"));
+            }
+            *text_left = text_left
+                .checked_sub(s.len())
+                .ok_or_else(|| invalid("workbook text limit exceeded"))?;
+        }
+        if row == 0 {
+            if !cells.is_empty() || col != headers.len() || col >= MAX_COLUMNS.min(remaining) {
+                return Err(invalid(format!("{name}: missing or excessive headers")));
+            }
+            headers.push(Arc::from(
+                text.ok_or_else(|| invalid(format!("{name}: expected text headers")))?,
+            ));
+            continue;
+        }
+        let width = headers.len();
+        if col >= width {
+            return Err(malformed());
+        }
+        if row > MAX_ROWS || row >= remaining / width {
+            return Err(invalid(format!("{name}: cell limit exceeded")));
+        }
+        let index = (row - 1) * width + col;
+        if index < cells.len() {
+            return Err(malformed());
+        }
+        let item = match text {
+            // Adjacent rows often refer to the same shared string. Reuse its
+            // allocation without retaining a second unbounded string index.
+            Some(s) => match index.checked_sub(width).and_then(|prev| cells.get(prev)) {
+                Some(Cell::Text(last)) if last.as_ref() == s => Cell::Text(last.clone()),
+                _ => Cell::Text(s.into()),
+            },
+            None => value(&Data::from(value_ref.clone()))
+                .map_err(|e| invalid(format!("{name} R{}C{}: {e}", pos.0 + 1, pos.1 + 1)))?,
+        };
+        cells.resize(index, Cell::Empty);
+        cells.push(item);
+    }
+    if headers.is_empty() {
+        return Ok(None);
+    }
+    let width = headers.len();
+    cells.resize(cells.len().next_multiple_of(width), Cell::Empty);
+    Table::new(name, headers, cells).map(Some)
+}
+
+// Calamine exposes only range-based access for XLS and ODS.
+fn range_sheet(
+    name: &str,
+    range: &calamine::Range<Data>,
+    remaining: usize,
+) -> io::Result<Option<Table>> {
+    let Some((r, c)) = range.start() else {
+        return Ok(None);
+    };
+    let width = range.width();
+    let rows = range.height();
+    if width > MAX_COLUMNS || rows > MAX_ROWS + 1 || width > remaining / rows {
+        return Err(invalid(format!("{name}: cell limit exceeded")));
+    }
+    let headers = range
+        .rows()
+        .next()
+        .unwrap()
+        .iter()
+        .map(|h| match h {
+            Data::String(s) => Ok(Arc::from(s.as_str())),
+            _ => Err(invalid(format!("{name}: expected text headers"))),
+        })
+        .collect::<io::Result<_>>()?;
+    let count = width * (rows - 1);
+    // Use the worksheet origin only for diagnostics. Data starts one row
+    // after the header and the output vector stays in row-major order.
+    let read = |pos: usize| {
+        let row = pos / width + 1;
+        let col = pos % width;
+        let cell = range.get((row, col)).expect("position inside used range");
+        value(cell).map_err(|e| {
+            invalid(format!(
+                "{name} R{}C{}: {e}",
+                r as usize + row + 1,
+                c as usize + col + 1
+            ))
+        })
+    };
+    // Parallel collection over an indexed range preserves the serial row order.
+    let cells = if count >= 32_768 {
+        (0..count)
+            .into_par_iter()
+            .map(read)
+            .collect::<io::Result<_>>()?
+    } else {
+        (0..count).map(read).collect::<io::Result<_>>()?
+    };
+    Table::new(name, headers, cells).map(Some)
 }
 
 impl Workbook {
@@ -147,52 +273,26 @@ impl Workbook {
         }
         let mut tables = Vec::new();
         let mut remaining = MAX_CELLS;
+        let mut text_left = MAX_BYTES;
         for name in sheets {
-            let range = book.worksheet_range(&name).map_err(other)?;
-            let Some((r, c)) = range.start() else {
-                continue;
+            let imported = match &mut book {
+                Sheets::Xlsx(xlsx) => {
+                    let mut reader = xlsx.worksheet_cells_reader(&name).map_err(other)?;
+                    stream_sheet(&name, || reader.next_cell(), remaining, &mut text_left)?
+                }
+                Sheets::Xlsb(xlsb) => {
+                    let mut reader = xlsb.worksheet_cells_reader(&name).map_err(other)?;
+                    stream_sheet(&name, || reader.next_cell(), remaining, &mut text_left)?
+                }
+                Sheets::Xls(_) | Sheets::Ods(_) => {
+                    let range = book.worksheet_range(&name).map_err(other)?;
+                    range_sheet(&name, &range, remaining)?
+                }
             };
-            let width = range.width();
-            let rows = range.height();
-            if width > MAX_COLUMNS || rows > MAX_ROWS + 1 || width > remaining / rows {
-                return Err(invalid(format!("{name}: cell limit exceeded")));
+            if let Some(table) = imported {
+                remaining -= table.headers.len() + table.data.len();
+                tables.push(table);
             }
-            remaining -= width * rows;
-            let headers = range
-                .rows()
-                .next()
-                .unwrap()
-                .iter()
-                .map(|h| match h {
-                    Data::String(s) => Ok(Arc::from(s.as_str())),
-                    _ => Err(invalid(format!("{name}: expected text headers"))),
-                })
-                .collect::<io::Result<_>>()?;
-            let count = width * (rows - 1);
-            // Use the worksheet origin only for diagnostics. Data starts one row
-            // after the header and the output vector stays in row-major order.
-            let read = |pos: usize| {
-                let row = pos / width + 1;
-                let col = pos % width;
-                let cell = range.get((row, col)).expect("position inside used range");
-                value(cell).map_err(|e| {
-                    invalid(format!(
-                        "{name} R{}C{}: {e}",
-                        r as usize + row + 1,
-                        c as usize + col + 1
-                    ))
-                })
-            };
-            // Parallel collection over an indexed range preserves the serial row order.
-            let cells = if count >= 32_768 {
-                (0..count)
-                    .into_par_iter()
-                    .map(read)
-                    .collect::<io::Result<_>>()?
-            } else {
-                (0..count).map(read).collect::<io::Result<_>>()?
-            };
-            tables.push(Table::new(name, headers, cells)?);
         }
         Self::new(tables)
     }

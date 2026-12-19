@@ -158,7 +158,7 @@ fn xlsx_export_keeps_long_integer_keys_exact_across_the_digit_boundary() -> io::
 }
 
 #[test]
-fn parallel_conversion_and_fingerprint_match_ordered_source() -> io::Result<()> {
+fn streaming_conversion_and_parallel_fingerprint_match_ordered_source() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("inventory.xlsx");
     let description = std::sync::Arc::<str>::from("rare-item".repeat(9));
@@ -180,5 +180,48 @@ fn parallel_conversion_and_fingerprint_match_ordered_source() -> io::Result<()> 
     );
     let index = parsed.sheets()[0].index_by("id")?;
     assert_eq!(index.row_number("17000"), Some(16_999));
+    Ok(())
+}
+
+#[test]
+fn streaming_honors_offsets_blank_rows_and_column_boundaries()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut file = rust_xlsxwriter::Workbook::new();
+    file.add_worksheet().set_name("empty")?;
+    let data = file.add_worksheet();
+    data.set_name("offset")?;
+    data.write_string(2, 3, "id")?.write_string(2, 4, "name")?;
+    data.write_number(3, 3, 11)?.write_string(3, 4, "tag")?;
+    data.write_string(4, 4, "tag")?;
+    data.write_number(6, 3, 20)?;
+    let loaded = Workbook::from_excel(&file.save_to_buffer()?)?;
+    assert_eq!(loaded.sheets().len(), 1);
+    let sheet = loaded.sheet("offset").unwrap();
+    assert_eq!(sheet.len(), 4);
+    assert_eq!(sheet.get(1, "id"), Some(&Cell::Empty));
+    assert_eq!(sheet.get(2, "name"), Some(&Cell::Empty));
+    assert_eq!(sheet.get(3, "name"), Some(&Cell::Empty));
+    assert_eq!(sheet.get(3, "id"), Some(&Cell::Integer(20)));
+    let (Some(Cell::Text(first)), Some(Cell::Text(second))) =
+        (sheet.get(0, "name"), sheet.get(1, "name"))
+    else {
+        panic!("expected text")
+    };
+    assert!(std::sync::Arc::ptr_eq(first, second));
+    Ok(())
+}
+
+#[test]
+fn sparse_worksheet_outside_budget_fails_before_padding() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut file = rust_xlsxwriter::Workbook::new();
+    let data = file.add_worksheet();
+    for col in 0..64 {
+        data.write_string(0, col, format!("field{col}"))?;
+    }
+    data.write_number(39_999, 63, 42)?;
+    let err = Workbook::from_excel(&file.save_to_buffer()?).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("cell limit"));
     Ok(())
 }

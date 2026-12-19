@@ -77,6 +77,8 @@ fn check_items(path: &Path) -> io::Result<()> {
 
 [格式导入器](src/formats.rs) 面向可信构建输入。每份原文件、解压后的工作簿和编码后的表体均受 64 MiB 上限约束，二进制外层另占 20 字节。工作簿最多 128 张表，每表最多 4,096 列、1,048,575 行数据，总计最多 2,000,000 个单元格，含表头。单个表名、列名或文本值的 UTF-8 长度最多 1 MiB。第三方工作簿解析器可能在范围检查前分配内存，这些上限无法限制进程峰值内存。
 
+纯整数索引使用规范十进制键，如 `1`。`001`、`+1` 和 `-0` 不会匹配整数键。需保留前导零时请选择文本类型。XLSX 和 XLSB 的流式读取器会先检查行列边界，再填充空缺。各流式工作表共享 64 MiB 文本预算。XLS 和 ODS 使用区域读取器。
+
 ### 二进制兼容性
 
 - [二进制写入器](src/binary.rs) 把 `LWT1` 表体放入 [`LWC1` 编码封装](../liltwire/src/codec.rs)。每张表依次保存表名、列数、数据行数、有序列名，然后逐行保存带类型的单元格。计数和字符串字节长度采用小端 `u32`，数值采用小端 `i64` 或 `f64`，文本使用 UTF-8。空值、文本、整数、浮点数、布尔、日期时间和时长分别带有类型标记。Jiff 民用日期时间不含时区。电子表格中的数值型日期和时长按毫秒精度转换。
@@ -84,6 +86,26 @@ fn check_items(path: &Path) -> io::Result<()> {
 - 外层 16 字节头部存放魔数、压缩标志、三个保留字节、原始长度和原文 CRC32C。4 字节尾部存放头部与编码载荷的 CRC32C。解码器先验证长度和外层校验，再使用固定 256 KiB 字典解压，验证实际长度、原文校验并拒绝尾随数据。CRC 用于检测意外损坏，来源身份需单独验证。
 - `pack` 输出整个二进制文件的 BLAKE3 十六进制指纹。达到 1 MiB 的文件可用 Rayon 并行计算。文件内的数据顺序不依赖 hashbrown 内存索引的桶布局。发布时写入新路径，再通过可信的发布清单选择所需版本。
 - 网络协议仅在应用双方明确约定后使用该编码。避免把秘密与外部可控数据一起压缩。[TCP 示例](../liltwire/examples/checked_frame.rs) 可通过 `cargo run -p liltwire --no-default-features --features tcp,codec --example checked_frame` 运行。
+
+## 测量本机性能
+
+[table_perf](examples/table_perf.rs) 示例校验 10 万行数据的二进制往返，输出七组样本的耗时中位数，单位为纳秒。`lookup_100k` 每次计时包含 10 万次查找。请分别对比整数与文本索引构建、原始与压缩数据解码。
+
+```sh
+cargo +stable run --locked --release -p liltwire-tables --example table_perf
+```
+
+[worksheet_perf](examples/worksheet_perf.rs) 提供两种样本。密集表有 10 万行重复文本，检查时包含序列化并输出 BLAKE3 指纹。稀疏表的使用范围超出单元格上限，必须拒绝导入。生成与导入分别启动进程，两个版本复用同一套输入。以下命令用 macOS 的最大驻留集衡量内存，Linux 可改用 `/usr/bin/time -v`。
+
+```sh
+cargo +stable build --locked --release -p liltwire-tables --features formats --example worksheet_perf
+runner=target/release/examples/worksheet_perf
+inputs=$(mktemp -d)
+for shape in dense sparse; do
+    "$runner" generate "$shape" "$inputs/$shape.xlsx"
+    /usr/bin/time -l "$runner" check "$shape" "$inputs/$shape.xlsx"
+done
+```
 
 ## 验证
 
@@ -95,4 +117,4 @@ cargo +stable test --locked -p liltwire --no-default-features --features codec,s
 cargo +stable test --locked -p liltwire --no-default-features --features simd-wide --lib legacy_transform
 ```
 
-[运行时测试](tests/runtime.rs) 覆盖二进制校验、键冲突和版本切换。[格式测试](tests/formats.rs) 使用 Rust 构造真实 BIFF8 工作簿，验证 CSV 和 XLSX 往返、长整数编号保真以及并行转换的行序。
+[运行时测试](tests/runtime.rs) 覆盖二进制校验、键冲突和版本切换。[格式测试](tests/formats.rs) 使用 Rust 构造真实 BIFF8 工作簿，验证 CSV 和 XLSX 往返、长整数编号保真以及流式转换的行序及并行指纹一致性。

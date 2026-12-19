@@ -30,3 +30,7 @@ cfb.workspace = true
 
 [lints]
 workspace = true
+
+[[example]]
+name = "worksheet_perf"
+required-features = ["formats"]

@@ -77,6 +77,8 @@ fn check_items(path: &Path) -> io::Result<()> {
 
 [Format import](src/formats.rs) is designed for trusted build inputs. Each source file, uncompressed workbook and encoded body has a 64 MiB limit. The envelope adds 20 bytes. A workbook supports up to 128 sheets, each with up to 4,096 columns and 1,048,575 data rows. The total budget is 2,000,000 cells including headers. Each name, header or text value is limited to 1 MiB of UTF-8. A spreadsheet parser can allocate memory before range validation. These limits do not bound peak process memory.
 
+For an all-integer index, use the canonical decimal key `1`. The spellings `001`, `+1` and `-0` never match integer keys. Keep identifiers as text if leading zeros matter. The XLSX/XLSB cell readers check row and column bounds before filling gaps and share a 64 MiB text budget across streamed sheets. XLS and ODS use the range reader.
+
 ### Binary compatibility
 
 - [The binary writer](src/binary.rs) stores `LWT1` in the [`LWC1` codec envelope](../liltwire/src/codec.rs). Each sheet contains its name, width and row count, ordered headers, then typed cells in row-major order. Counts and string byte lengths are little-endian `u32`. Numbers use little-endian `i64` or `f64`. Strings use UTF-8. Blank, text, integer, float, boolean, civil datetime and duration are distinguished by tags. Jiff civil datetimes have no time zone. Numeric spreadsheet dates and durations are converted with millisecond precision.
@@ -84,6 +86,26 @@ fn check_items(path: &Path) -> io::Result<()> {
 - The 16-byte outer header stores the magic, compression flag, three reserved bytes, original length and original CRC32C. A four-byte CRC32C covers the header and encoded body. The decoder checks bounds and wire integrity before decompression with a fixed 256 KiB dictionary. It checks the original size and checksum and rejects trailing data. CRCs detect accidental corruption. Authenticate the source separately.
 - `pack` prints the BLAKE3 hexadecimal fingerprint of the complete file. Files of at least 1 MiB can use Rayon for hashing. The byte order is independent of hashbrown's in-memory lookup order. Publish files to new paths and use a trusted release manifest to select the intended revision.
 - Network frames use the codec only by explicit application agreement. Avoid compressing secrets alongside external input. The [TCP example](../liltwire/examples/checked_frame.rs) demonstrates `cargo run -p liltwire --no-default-features --features tcp,codec --example checked_frame`.
+
+## Measure local performance
+
+The [table_perf example](examples/table_perf.rs) checks a 100,000-row binary round trip and reports median nanoseconds over seven samples. Each `lookup_100k` operation covers 100,000 queries. Compare numeric and text index construction separately from raw and compressed decoding.
+
+```sh
+cargo +stable run --locked --release -p liltwire-tables --example table_perf
+```
+
+[worksheet_perf](examples/worksheet_perf.rs) measures a dense sheet with 100,000 rows of repeated text and a sparse sheet whose used range exceeds the cell limit. Generate the fixtures separately. The dense check includes serialization and prints a BLAKE3 fingerprint. The sparse check must reject the sheet. On macOS, compare the maximum resident set size of the two builds using the same fixtures. On Linux use `/usr/bin/time -v`.
+
+```sh
+cargo +stable build --locked --release -p liltwire-tables --features formats --example worksheet_perf
+runner=target/release/examples/worksheet_perf
+inputs=$(mktemp -d)
+for shape in dense sparse; do
+    "$runner" generate "$shape" "$inputs/$shape.xlsx"
+    /usr/bin/time -l "$runner" check "$shape" "$inputs/$shape.xlsx"
+done
+```
 
 ## Verify
 
@@ -95,4 +117,4 @@ cargo +stable test --locked -p liltwire --no-default-features --features codec,s
 cargo +stable test --locked -p liltwire --no-default-features --features simd-wide --lib legacy_transform
 ```
 
-[Runtime tests](tests/runtime.rs) cover binary validation, key collisions and revision changes. [Format tests](tests/formats.rs) construct a real BIFF8 workbook in Rust, round-trip CSV and XLSX, check large integer IDs and compare parallel conversion with ordered input.
+[Runtime tests](tests/runtime.rs) cover binary validation, key collisions and revision changes. [Format tests](tests/formats.rs) construct a real BIFF8 workbook in Rust, round-trip CSV and XLSX, check large integer IDs and check streaming conversion and parallel fingerprints.
