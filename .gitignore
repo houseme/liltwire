@@ -4,3 +4,9 @@
 *.pem
 *.key
 docs/
+!/docs/
+/docs/**
+!/docs/en/
+!/docs/zh/
+!/docs/en/README.md
+!/docs/zh/README.md
