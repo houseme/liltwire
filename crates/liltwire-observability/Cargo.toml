@@ -1,0 +1,43 @@
+[package]
+name = "liltwire-observability"
+description = "Service logging, metrics, tracing and optional continuous profiling"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+otlp = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:opentelemetry-appender-tracing", "dep:tracing-opentelemetry"]
+profiling = ["dep:pyroscope"]
+
+[dependencies]
+jiff.workspace = true
+liltwire-logging.workspace = true
+opentelemetry = { workspace = true, optional = true }
+opentelemetry-appender-tracing = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+prost.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+tracing-opentelemetry = { workspace = true, optional = true }
+tracing-subscriber.workspace = true
+url.workspace = true
+
+[target.'cfg(all(any(target_os = "linux", target_os = "macos"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+pyroscope = { workspace = true, optional = true }
+
+[build-dependencies]
+prost-build.workspace = true
+protox.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+opentelemetry-proto.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "time", "net", "io-util"] }
+
+[lints]
+workspace = true

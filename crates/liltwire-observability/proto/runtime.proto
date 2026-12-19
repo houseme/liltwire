@@ -1,0 +1,26 @@
+syntax = "proto3";
+package liltwire.observability.v1;
+
+// Process-local diagnostics. No credentials, player identifiers or payloads.
+message RuntimeStats {
+  // Service name supplied to the process initializer.
+  string service = 1;
+  // Records rejected by the file queue since startup.
+  uint64 log_records_dropped = 2;
+  // Local output and cleanup errors observed by the writer.
+  uint64 log_io_errors = 3;
+  // One sample per supported operation, including idle operations.
+  repeated OperationStats operations = 4;
+}
+
+// Lifetime totals for a bounded operation label.
+message OperationStats {
+  // Fixed label such as session or command.
+  string name = 1;
+  // Finished calls, including failures and excluding cancelled futures.
+  uint64 completed = 2;
+  // Subset of completed calls that returned an error.
+  uint64 failed = 3;
+  // Sum of elapsed microseconds across all completed calls.
+  uint64 elapsed_micros = 4;
+}
