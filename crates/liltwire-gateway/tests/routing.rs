@@ -99,6 +99,106 @@ async fn accept(listener: &TcpListener, first: Message) -> TcpSession {
 }
 
 #[tokio::test]
+async fn readiness_probes_follow_the_service_route_in_each_realm() {
+    let (g, a, b) = setup().await;
+    let a = a.local_addr().unwrap();
+    let b = b.local_addr().unwrap();
+    // Empty overrides pause a route even if a responsive default exists.
+    assert_eq!(g.probe_targets(Some(101)), (1, vec![]));
+    assert_eq!(g.probe_targets(Some(100)), (1, vec![b]));
+    assert_eq!(g.probe_targets(Some(102)), (1, vec![a]));
+    let mut config = g.config();
+    config.revision = 2;
+    let mut groups = routes();
+    groups.insert(
+        RouteKey {
+            realm_id: 9,
+            route: 0,
+            ..KEY
+        },
+        ["a".into()].into(),
+    );
+    g.reload_routes(config, health(&["a", "b"]), groups)
+        .unwrap();
+    assert_eq!(g.probe_targets(Some(100)), (2, vec![a, b]));
+    assert_eq!(g.probe_targets(Some(101)), (2, vec![a]));
+    assert_eq!(g.stats().admitted_sessions, 0);
+    g.close_admissions();
+    assert_eq!(g.probe_targets(Some(100)), (2, vec![]));
+}
+
+#[tokio::test]
+async fn expired_attach_budget_never_opens_a_backend_or_signals_success() {
+    let (g, _a, b) = setup().await;
+    let (_input, rx) = mpsc::channel(1);
+    let (tx, _output) = mpsc::channel(1);
+    let (signal, attached) = tokio::sync::oneshot::channel();
+    let err = g
+        .serve_messages_with_attach(rx, tx, Some(KEY), tokio::time::Instant::now(), signal)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::TimedOut);
+    assert!(attached.await.is_err());
+    assert!(g.sessions().is_empty());
+    assert_eq!(g.backend_stats(Some("b"))[0].attach_failures, 0);
+    assert!(
+        timeout(Duration::from_millis(25), b.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn attachment_signal_requires_confirmation_and_an_interested_receiver() {
+    timeout(WAIT, async {
+        let (scoped, a, _b) = setup().await;
+        let g = Gateway::new(scoped.config()).unwrap();
+        g.check_admission(None).unwrap();
+        assert!(g.sessions().is_empty());
+        assert_eq!(
+            g.check_admission(Some(KEY)).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        let (input, rx) = mpsc::channel(1);
+        let (tx, _output) = mpsc::channel(1);
+        let (signal, mut attached) = tokio::sync::oneshot::channel();
+        let gateway = g.clone();
+        let task = tokio::spawn(async move {
+            gateway
+                .serve_messages_with_attach(
+                    rx,
+                    tx,
+                    None,
+                    tokio::time::Instant::now() + WAIT,
+                    signal,
+                )
+                .await
+        });
+        let mut peer = accept(&a, Message::Attach { id: 1, epoch: 1 }).await;
+        assert_eq!(
+            g.check_admission(None).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            attached.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        drop(attached);
+        input.try_send(Bytes::from_static(b"unsent")).unwrap();
+        send(&mut peer, Message::Attached);
+        assert_eq!(
+            task.await.unwrap().unwrap_err().kind(),
+            ErrorKind::ConnectionAborted
+        );
+        assert!(!matches!(peer.recv().await, Ok(Some(_))));
+        assert!(g.sessions().is_empty());
+        g.check_admission(None).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn exact_route_survives_reload_and_never_spills_into_the_default() {
     timeout(WAIT, async {
         let (g, _a, b) = setup().await;

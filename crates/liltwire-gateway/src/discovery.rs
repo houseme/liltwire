@@ -12,6 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
     io::{self, ErrorKind},
+    net::SocketAddr,
     ops::Bound::{Included, Unbounded},
     time::Duration,
 };
@@ -198,6 +199,21 @@ impl Registration {
 }
 
 impl Registry {
+    // The caller has already selected the static target or intersected its
+    // route with the discovery health set.
+    pub(super) fn available_slots(&self, name: &str, now: Instant) -> usize {
+        if self.sealed.contains_key(name)
+            || self.uncertain.contains(name)
+            || self
+                .pool
+                .as_ref()
+                .is_some_and(|pool| !pool.available(name, now))
+        {
+            return 0;
+        }
+        self.slots[name].available_permits()
+    }
+
     pub(super) fn check_destination(&self, name: &str) -> io::Result<()> {
         if let Some(pool) = &self.pool
             && (!pool.policy.healthy.contains(name)
@@ -237,12 +253,9 @@ impl Registry {
             .filter(|name| {
                 placement.is_none_or(|p| p.backend == name.as_str())
                     && (targets.is_none() || pool.policy.healthy.contains(*name))
-                    && !self.sealed.contains_key(*name)
-                    && !self.uncertain.contains(*name)
-                    && pool.available(name, now)
             })
             .filter_map(|name| {
-                let free = self.slots[name].available_permits();
+                let free = self.available_slots(name, now);
                 let total = self.config.backends[name].capacity;
                 (free != 0).then_some((name, free as u128, total as u128))
             })
@@ -300,6 +313,49 @@ impl Gateway {
     pub fn reload_discovery(&self, config: Config, discovery: Discovery) -> io::Result<()> {
         discovery.validate(&config)?;
         self.install(config, Some(discovery), None)
+    }
+
+    /// Snapshot the revision and eligible addresses for readiness probes.
+    /// Scoped listeners supply their fixed service route. For each region and
+    /// realm an explicit group, even an empty one, overrides route zero.
+    /// The addresses are unique and ordered by backend name. No slots are taken.
+    pub fn probe_targets(&self, route: Option<u16>) -> (u64, Vec<SocketAddr>) {
+        let state = self.lock();
+        let revision = state.config.revision;
+        if state.admissions_closed
+            || state.sessions.len() >= self.0.limits.max_sessions
+            || state.routes.is_some() != route.is_some()
+        {
+            return (revision, Vec::new());
+        }
+        let routed = state.routes.as_ref().zip(route).map(|(groups, route)| {
+            groups
+                .iter()
+                .filter(|(key, _)| {
+                    key.route == route
+                        || (key.route == 0
+                            && !groups.contains_key(&crate::routing::RouteKey { route, ..**key }))
+                })
+                .flat_map(|(_, names)| names)
+                .collect::<BTreeSet<_>>()
+        });
+        let now = Instant::now();
+        let addresses = state
+            .config
+            .backends
+            .iter()
+            .filter_map(|(name, backend)| {
+                let healthy = match &state.pool {
+                    Some(pool) => pool.policy.healthy.contains(name),
+                    None => name == &state.config.target,
+                };
+                (healthy
+                    && routed.as_ref().is_none_or(|names| names.contains(name))
+                    && state.available_slots(name, now) > 0)
+                    .then_some(backend.addr)
+            })
+            .collect();
+        (revision, addresses)
     }
 
     /// Sample all configured backends in name order, or just one exact name.

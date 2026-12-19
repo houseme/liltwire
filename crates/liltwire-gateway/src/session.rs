@@ -96,11 +96,23 @@ impl Bucket {
 
 pub(super) async fn run(
     registration: Registration,
-    front: Front,
+    mut front: Front,
     addr: SocketAddr,
     mut commands: mpsc::Receiver<Transfer>,
 ) -> io::Result<()> {
-    let current = timeout(CONNECT_TIMEOUT, async {
+    let signal = match &mut front {
+        Front::Messages { attached, .. } => attached.take(),
+        Front::Stream(_) => None,
+    };
+    let now = Instant::now();
+    let mut deadline = now + CONNECT_TIMEOUT;
+    if let Some((limit, _)) = &signal {
+        deadline = deadline.min(*limit);
+        if deadline <= now {
+            return Err(ErrorKind::TimedOut.into());
+        }
+    }
+    let current = timeout_at(deadline, async {
         let mut backend = Link::connect(&registration.gateway, addr).await?;
         backend.send(Message::Attach {
             id: registration.id,
@@ -119,6 +131,12 @@ pub(super) async fn run(
     let current = current?.ok_or_else(|| {
         io::Error::new(ErrorKind::ConnectionRefused, "backend rejected operation")
     })?;
+    if let Some((_, signal)) = signal {
+        if Instant::now() >= deadline {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        signal.send(()).map_err(|_| ErrorKind::ConnectionAborted)?;
+    }
     let limits = registration.gateway.0.limits;
     let mut relay = Relay {
         registration,
@@ -284,6 +302,7 @@ pub(super) enum Front {
     Messages {
         incoming: mpsc::Receiver<bytes::Bytes>,
         outgoing: mpsc::Sender<bytes::Bytes>,
+        attached: Option<(Instant, oneshot::Sender<()>)>,
     },
 }
 

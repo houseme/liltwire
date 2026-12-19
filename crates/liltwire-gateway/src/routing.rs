@@ -100,11 +100,22 @@ impl Gateway {
     /// Returns NotFound for an absent group, WouldBlock for an unavailable
     /// group or full gateway, and InvalidInput on an unscoped gateway.
     pub fn check_route(&self, key: RouteKey) -> io::Result<()> {
+        self.check_admission(Some(key))
+    }
+
+    /// Check a static target, discovery pool or authorized route without
+    /// reserving a slot. Pass a key exactly when the gateway is scoped.
+    /// A successful check is advisory until the backend actually attaches.
+    pub fn check_admission(&self, route: Option<RouteKey>) -> io::Result<()> {
         let state = self.lock();
         if state.admissions_closed || state.sessions.len() >= self.0.limits.max_sessions {
             return Err(crate::busy("gateway cannot accept a session"));
         }
-        state.select_backend(Some(key), None).map(|_| ())
+        let target = state.select_backend(route, None)?;
+        if state.pool.is_none() && state.available_slots(target, tokio::time::Instant::now()) == 0 {
+            return Err(crate::busy("static backend unavailable"));
+        }
+        Ok(())
     }
 
     /// Build a discovery gateway requiring a trusted route key on every admission.
@@ -178,7 +189,15 @@ impl Gateway {
         key: RouteKey,
         owner: Option<Placement<'_>>,
     ) -> io::Result<()> {
-        self.serve_front(Front::Messages { incoming, outgoing }, Some(key), owner)
-            .await
+        self.serve_front(
+            Front::Messages {
+                incoming,
+                outgoing,
+                attached: None,
+            },
+            Some(key),
+            owner,
+        )
+        .await
     }
 }

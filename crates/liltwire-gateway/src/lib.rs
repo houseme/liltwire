@@ -488,6 +488,11 @@ impl Gateway {
         self.lock().config.clone()
     }
 
+    /// Read the current routing revision without copying the backend table.
+    pub fn revision(&self) -> u64 {
+        self.lock().config.revision
+    }
+
     /// Permanently stop new registrations across all clones, including after
     /// route reloads. Existing sessions and migrations continue normally.
     pub fn close_admissions(&self) {
@@ -568,8 +573,45 @@ impl Gateway {
         incoming: mpsc::Receiver<bytes::Bytes>,
         outgoing: mpsc::Sender<bytes::Bytes>,
     ) -> io::Result<()> {
-        self.serve_front(session::Front::Messages { incoming, outgoing }, None, None)
-            .await
+        self.serve_front(
+            session::Front::Messages {
+                incoming,
+                outgoing,
+                attached: None,
+            },
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Relay an unpinned session and notify the host after the World accepts
+    /// Attach. Supply a key only for a scoped gateway. Keep the input channel
+    /// empty until admission succeeds. The deadline bounds attachment only.
+    /// Dropping the relay releases its slot.
+    ///
+    /// # Errors
+    ///
+    /// Routing and attachment errors close the signal without notifying the
+    /// host. A dropped signal receiver aborts the relay before forwarding.
+    pub async fn serve_messages_with_attach(
+        &self,
+        incoming: mpsc::Receiver<bytes::Bytes>,
+        outgoing: mpsc::Sender<bytes::Bytes>,
+        route: Option<routing::RouteKey>,
+        deadline: Instant,
+        attached: oneshot::Sender<()>,
+    ) -> io::Result<()> {
+        self.serve_front(
+            session::Front::Messages {
+                incoming,
+                outgoing,
+                attached: Some((deadline, attached)),
+            },
+            route,
+            None,
+        )
+        .await
     }
 
     /// Message-transport equivalent of [Gateway::serve_session_on].
@@ -580,7 +622,11 @@ impl Gateway {
         placement: Placement<'_>,
     ) -> io::Result<()> {
         self.serve_front(
-            session::Front::Messages { incoming, outgoing },
+            session::Front::Messages {
+                incoming,
+                outgoing,
+                attached: None,
+            },
             None,
             Some(placement),
         )
