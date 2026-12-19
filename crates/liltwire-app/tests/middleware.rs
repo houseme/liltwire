@@ -530,3 +530,47 @@ async fn route_extensions_shadow_globals_only_for_the_current_command() -> io::R
     assert_eq!(player.call::<Read>(()).await?, 1);
     Ok(())
 }
+
+struct TrackCommand(Arc<()>);
+
+impl Middleware for TrackCommand {
+    async fn handle(&self, ctx: &Context, body: Bytes, next: Next<'_>) -> Result<Bytes, Failure> {
+        assert!(ctx.extension::<Arc<()>>().is_none());
+        next.run_with(body, self.0.clone()).await
+    }
+}
+
+struct WaitOnce;
+
+impl Module for WaitOnce {
+    fn register(self, routes: &mut Routes) -> io::Result<()> {
+        routes.register::<Echo, _, _>(|ctx, input| async move {
+            let token = ctx.extension::<Arc<()>>().unwrap();
+            assert_eq!(ctx.extension::<Bonus>().unwrap().0, 1);
+            if ctx.sequence == 1 {
+                std::future::pending::<()>().await;
+            }
+            assert_eq!(Arc::strong_count(token), 3);
+            Ok(input)
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_releases_nested_extensions_before_next_command() -> io::Result<()> {
+    let token = Arc::new(());
+    let world = World::builder(4, verify)
+        .middleware(TrackCommand(token.clone()))
+        .route_middleware::<Echo>(Grant(1))
+        .mount(WaitOnce)?
+        .build(1, GRACE)?;
+    let mut player = world.local_client(b"test").await?;
+    assert_eq!(
+        failure(player.call::<Echo>(1).await.unwrap_err()),
+        Failure::Timeout
+    );
+    assert_eq!(Arc::strong_count(&token), 2);
+    assert_eq!(player.call::<Echo>(2).await?, 2);
+    assert_eq!(Arc::strong_count(&token), 2);
+    player.logout().await
+}

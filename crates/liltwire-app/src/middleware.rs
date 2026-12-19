@@ -4,7 +4,7 @@ use crate::{Context, DEADLINE, Failure, MAX_BODY};
 use bytes::Bytes;
 use futures_util::FutureExt;
 use liltwire_gateway::identity::PlayerSession;
-use std::{io, panic::AssertUnwindSafe, pin::Pin};
+use std::{borrow::Cow, io, panic::AssertUnwindSafe, pin::Pin};
 use tokio::time::timeout;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -64,18 +64,31 @@ impl Next<'_> {
         payload: Bytes,
         value: T,
     ) -> Result<Bytes, Failure> {
+        self.validate(&payload)?;
         let ctx = self.ctx.with_extension(value);
-        Next { ctx: &ctx, ..self }.run(payload).await
+        self.advance(payload, Cow::Owned(ctx)).await
     }
 
     /// Recheck session validity and size limits before advancing to the next filter or handler.
-    pub async fn run(mut self, payload: Bytes) -> Result<Bytes, Failure> {
+    pub async fn run(self, payload: Bytes) -> Result<Bytes, Failure> {
+        self.validate(&payload)?;
+        let ctx = self.ctx;
+        self.advance(payload, Cow::Borrowed(ctx)).await
+    }
+
+    fn validate(&self, payload: &Bytes) -> Result<(), Failure> {
         if !self.session.is_current() {
             return Err(Failure::Stale);
         }
         if payload.len() > MAX_BODY {
             return Err(Failure::Invalid);
         }
+        Ok(())
+    }
+
+    // Move the extended context into the terminal handler. Only borrowed
+    // contexts need a clone to outlive the middleware call.
+    async fn advance(mut self, payload: Bytes, ctx: Cow<'_, Context>) -> Result<Bytes, Failure> {
         let layer = if let Some((head, rest)) = self.global.split_first() {
             self.global = rest;
             head
@@ -83,9 +96,10 @@ impl Next<'_> {
             self.local = rest;
             head
         } else {
-            return (self.handler)(self.ctx.clone(), payload).await;
+            return (self.handler)(ctx.into_owned(), payload).await;
         };
-        let reply = layer.call(self.ctx, payload, self).await?;
+        let next = Next { ctx: &ctx, ..self };
+        let reply = layer.call(&ctx, payload, next).await?;
         if reply.len() > MAX_BODY {
             return Err(Failure::Internal);
         }
