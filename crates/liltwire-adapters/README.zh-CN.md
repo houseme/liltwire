@@ -16,6 +16,25 @@
 
 按需选择后端。例如工作区成员可声明 `liltwire-adapters = { workspace = true, features = ["postgres", "redis"] }`。启用编译特性不会主动建立连接。同一作用域内的处理器应共享存储实例。独立的内存实例在重启时会丢失状态。
 
+## 跑通 Gateway 和 World
+
+在仓库根目录运行[完整示例](../liltwire-app/examples/adapter_gateway.rs)。示例在两个临时回环端口上启动网关和 World，用一次性票据登录，向当前玩家推送房间号，最后注销并确认在线数归零。
+
+```sh
+cargo +stable run --locked -p liltwire-app --features adapters --example adapter_gateway
+```
+
+推送成功时会打印 `room=42 queued=1 players=1 sessions=1`。示例中两个服务共享进程内票据签发器。独立部署时，需由可信认证服务校验登录或重连帧，并把连接路由到持有相应状态的 World。
+
+| 应用接入点 | 作用 |
+| --- | --- |
+| [`GatewayAdapters`](../liltwire-app/src/infrastructure.rs) 和 `Server::with_gateway_adapters` | 分别注入准入策略、账号代次、票据防重放、在线目录、推送和控制通道。通过 `subscribe_sessions` 订阅连接、认证、关闭事件 |
+| [`Server::with_registrar` 和 `Server::gateway_with_discovery`](../liltwire-app/src/server.rs) | 注册独立 World，续租并刷新可互换的实例，正常退出时注销 |
+| [`WorldBuilder::push_transport` 和 `Context::push_to`](../liltwire-app/src/world.rs) | 按会话、玩家、玩家列表或群组发送类型化事件，业务负责接收权限 |
+| `Server::readiness_probe` | 把快速检查加入 `/readyz`。使用 Redis 时还要由宿主运行 `RedisHealth::run`，探针读取 `ready()` |
+
+各能力均可注入自定义实现。参考 [Elura 适配器目录](https://elura.rustyspottedcat.dev/zh/adapters/)划分职责，网关和 World 继续使用 Liltwire 的帧协议。
+
 ## 试用本地会话
 
 [可执行示例](src/lib.rs) 先取得 30 秒租约，再登记一个队伍成员并注销会话。真实网关应使用登录服务提供的已验证身份。在仓库根目录运行 `cargo +stable test --locked -p liltwire-adapters --doc` 即可检查此流程。
@@ -54,6 +73,8 @@ async fn main() -> io::Result<()> {
 3. 每次登录都要分配新的 UUID，再调用 [`OnlineDirectory::acquire`](src/online.rs)。目录同时检查可选的区服会话上限和重复登录策略。默认策略为 `RejectNew`。`AllowMultiple` 分别计入每台设备，`KickExisting` 返回需要由调用方断开的旧租约。`RealmFull.retry_after` 只是估计值。后端出错和策略拒绝应分开处理。
 4. 在到期前续租，**用返回的新租约替换本地保存的旧值**。旧租约不能删除新租约下的群组成员关系。每条会话最多加入 64 个群组。用 `OnlineStatsReader` 监测会话数和去重玩家数，容量判断交给原子准入操作。断线时注销当前租约。
 
+`KickExisting` 要求同时配置目录和会话控制，只有同一账号且代次不低于现有会话的登录才能执行替换。网关先用 `ReplayStore::reserve_for` 绑定本次连接，避免重复票据影响旧会话。明确拒绝重复登录或容量不足时，网关按连接 ID 和到期时间回退预留。后端超时时保留预留，防止结果不明的登录被再次接受。进程异常退出时，未注销的在线记录依靠 TTL 清理。
+
 ## 发现 World 并刷新网关
 
 [`WorldSource`](src/discovery.rs) 把可互换 World 的完整名单转换为[网关发现快照](../liltwire-providers/README.zh-CN.md)。每个服务、区域和区服组合保留一个数据源，所有克隆共享本地版本历史。用 `load_checked` 在接受新定义前检查宿主的地址策略。对首份快照调用 `gateway(limits)`，后续更高版本通过 `Gateway::reload_discovery` 安装。
@@ -89,6 +110,7 @@ cargo +stable doc --locked -p liltwire-adapters --all-features --no-deps
 ```sh
 cargo +stable test --locked -p liltwire-adapters --features redis --test online -- --ignored --exact redis_contract
 cargo +stable test --locked -p liltwire-adapters --features redis --test redis -- --ignored --exact cluster_readiness_and_reservations
+cargo +stable test --locked -p liltwire-app --features redis --test adapters -- --ignored --exact redis_cluster_kicks_and_pushes_across_gateways
 cargo +stable test --locked -p liltwire-adapters --features postgres --test outbox_sql -- --ignored --exact postgres
 cargo +stable test --locked -p liltwire-adapters --features mysql --test outbox_sql -- --ignored --exact mysql
 ```

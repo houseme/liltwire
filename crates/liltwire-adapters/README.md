@@ -16,6 +16,25 @@ Choose infrastructure separately for admission, player presence, service discove
 
 Enable only the backends you use. For example, a workspace member can declare `liltwire-adapters = { workspace = true, features = ["postgres", "redis"] }`. Compiling a feature starts no connections. Share the chosen stores across all handlers in the same scope. Independent in-memory instances forget their state on restart.
 
+## Run the Gateway and World
+
+Run the [complete example](../liltwire-app/examples/adapter_gateway.rs) at the workspace root. It binds the Gateway and World on ephemeral loopback ports, authenticates with a one-use ticket, pushes the room number to the player and checks that presence returns to zero after logout.
+
+```sh
+cargo +stable run --locked -p liltwire-app --features adapters --example adapter_gateway
+```
+
+Expect `room=42 queued=1 players=1 sessions=1`. The two services share a process-local ticket issuer in this example. In separate processes, use a trusted verifier for both login and reconnect frames and route to the World holding the relevant state.
+
+| Application API | Behavior |
+| --- | --- |
+| [`GatewayAdapters`](../liltwire-app/src/infrastructure.rs) and `Server::with_gateway_adapters` | Inject admission, version checks, replay protection, presence, push and control independently. Call `subscribe_sessions` for connection, authentication and close events |
+| [`Server::with_registrar` and `Server::gateway_with_discovery`](../liltwire-app/src/server.rs) | Register a standalone World, renew its lease, refresh interchangeable targets and unregister on clean shutdown |
+| [`WorldBuilder::push_transport` and `Context::push_to`](../liltwire-app/src/world.rs) | Send a typed event to an authorized session, player, list of players or group |
+| `Server::readiness_probe` | Add a fast check to `/readyz`. For Redis, supervise `RedisHealth::run` separately and read `ready()` in the probe |
+
+Each capability accepts custom implementations. The [Elura adapter catalog](https://elura.rustyspottedcat.dev/zh/adapters/) informed the division of responsibilities. The Gateway and World retain Liltwire framing.
+
 ## Try a local session
 
 This [executable example](src/lib.rs) acquires a 30-second lease, tracks one party membership and releases the session. Use claims supplied by your login service in a real gateway. Run it with `cargo +stable test --locked -p liltwire-adapters --doc` from the repository root.
@@ -54,6 +73,8 @@ async fn main() -> io::Result<()> {
 3. Allocate a new UUID for each login and call [`OnlineDirectory::acquire`](src/online.rs). The directory checks the optional realm session cap together with the duplicate policy. `RejectNew` is the default. `AllowMultiple` counts each device. `KickExisting` returns the displaced leases for the caller to disconnect. Treat `RealmFull.retry_after` as an estimate. Handle backend errors separately from policy denials.
 4. Renew before expiry and **replace the local lease with the returned value**. A stale lease cannot remove newer group membership. A session can belong to 64 groups. Use `OnlineStatsReader` to monitor sessions and distinct users, and rely on atomic admission for capacity decisions. Unregister the current lease on disconnect.
 
+`KickExisting` requires both the directory and session control. Only the same account at an equal or higher generation can replace an active session. The Gateway uses `ReplayStore::reserve_for` before replacing a lease so a replay cannot displace a live connection. Explicit duplicate or capacity rejection releases the reservation by connection ID and expiry. A timeout leaves the reservation intact because admission may have succeeded. Unreleased leases expire by TTL after a crash.
+
 ## Discover Worlds and refresh the gateway
 
 A [`WorldSource`](src/discovery.rs) turns complete lists of interchangeable Worlds into [gateway discovery snapshots](../liltwire-providers/README.md). Retain one source per service, region and realm. Clones share local revision history. Use `load_checked` to enforce host address policies before accepting a new definition. Feed the first snapshot to `gateway(limits)` and install newer revisions with `Gateway::reload_discovery`.
@@ -89,6 +110,7 @@ Use disposable services only. The [SQL outbox tests](tests/outbox_sql.rs) requir
 ```sh
 cargo +stable test --locked -p liltwire-adapters --features redis --test online -- --ignored --exact redis_contract
 cargo +stable test --locked -p liltwire-adapters --features redis --test redis -- --ignored --exact cluster_readiness_and_reservations
+cargo +stable test --locked -p liltwire-app --features redis --test adapters -- --ignored --exact redis_cluster_kicks_and_pushes_across_gateways
 cargo +stable test --locked -p liltwire-adapters --features postgres --test outbox_sql -- --ignored --exact postgres
 cargo +stable test --locked -p liltwire-adapters --features mysql --test outbox_sql -- --ignored --exact mysql
 ```
