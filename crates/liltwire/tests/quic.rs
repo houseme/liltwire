@@ -18,6 +18,38 @@ use tokio::{
 
 const LOOPBACK: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
 
+#[tokio::test]
+async fn incompatible_endpoint_limits_fail_before_binding() {
+    let config = QuicConfig::default();
+    for invalid in [
+        QuicConfig {
+            max_connections: config.max_handshakes - 1,
+            ..config
+        },
+        QuicConfig {
+            max_control_frame_size: 4,
+            ..config
+        },
+        QuicConfig {
+            admission_timeout: Duration::ZERO,
+            ..config
+        },
+        // A full datagram must fit together with its queue metadata.
+        QuicConfig {
+            datagram_buffer_bytes: config.max_datagram_size,
+            ..config
+        },
+    ] {
+        assert!(
+            matches!(
+                QuicEndpoint::client(LOOPBACK, invalid),
+                Err(e) if e.kind() == ErrorKind::InvalidInput
+            ),
+            "{invalid:?}"
+        );
+    }
+}
+
 fn tls_configs() -> (rustls::ServerConfig, rustls::ClientConfig) {
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();

@@ -10,6 +10,89 @@ use tokio::time::{Instant, timeout};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
+#[tokio::test(start_paused = true)]
+async fn invalid_required_payloads_leave_the_only_slot_available() -> io::Result<()> {
+    let config = TcpConfig::plain().with_limits(TcpLimits {
+        max_frame: 8,
+        write_slots: 1,
+        write_bytes_per_connection: 8,
+        shared_write_bytes: 8,
+        ..Default::default()
+    })?;
+    let (stream, mut peer) = duplex(8);
+    let mut session = TcpSession::from_io(stream, config, Role::Client)?;
+    for body in [Bytes::new(), Bytes::from_static(b"12345")] {
+        let err = session.try_send(body, Policy::Required).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    // The exact-limit message must own the entire budget and be first on the wire.
+    assert_eq!(
+        session.try_send(Bytes::from_static(b"1234"), Policy::Required)?,
+        Admission::Queued
+    );
+    session.drain_until(Instant::now() + TIMEOUT).await?;
+    let mut bytes = Vec::new();
+    peer.read_to_end(&mut bytes).await?;
+    assert_eq!(bytes, b"\x08\0\0\x001234");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_releases_partial_frame_credit_and_connection_slot_together() -> io::Result<()> {
+    let config = TcpConfig::plain().with_limits(TcpLimits {
+        max_frame: 8,
+        connections: 1,
+        shared_read_bytes: 8,
+        ..Default::default()
+    })?;
+    let (stream, mut peer) = duplex(8);
+    let mut first = TcpSession::from_io(stream, config.clone(), Role::Server)?;
+    peer.write_all(b"\x08\0\0\0a").await?;
+    assert!(timeout(TIMEOUT, first.recv()).await.is_err());
+    let (extra, _peer) = duplex(8);
+    assert!(matches!(
+        TcpSession::from_io(extra, config.clone(), Role::Server),
+        Err(e) if e.kind() == io::ErrorKind::OutOfMemory
+    ));
+    first.abort();
+
+    // Start the replacement without yielding to the original writer task.
+    let (stream, mut peer) = duplex(8);
+    let mut second = TcpSession::from_io(stream, config, Role::Server)?;
+    peer.write_all(b"\x08\0\0\0next").await?;
+    assert_eq!(second.recv().await?, Some(Bytes::from_static(b"next")));
+    assert_eq!(
+        first.recv().await.unwrap_err().kind(),
+        io::ErrorKind::ConnectionAborted
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn partial_eof_is_terminal_even_when_half_close_is_enabled() -> io::Result<()> {
+    for partial in [b"\x06\0".as_slice(), b"\x06\0\0\0a"] {
+        let (stream, mut peer) = duplex(8);
+        let config = TcpConfig::plain().with_half_close(true);
+        let mut session = TcpSession::from_io(stream, config, Role::Server)?;
+        peer.write_all(partial).await?;
+        peer.shutdown().await?;
+        assert_eq!(
+            session.recv().await.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let error = session
+            .try_send(Bytes::from_static(b"reply"), Policy::Try)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            peer.read_u8().await.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn plain_loopback_preserves_order() -> io::Result<()> {
     let listener = Tcp::bind("127.0.0.1:0".parse().unwrap(), TcpConfig::plain()).await?;

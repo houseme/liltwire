@@ -16,21 +16,28 @@ quic = ["dep:quinn", "dep:rustls", "dep:tokio", "dep:bytes", "tokio/rt", "tokio/
 
 websocket = ["tcp", "dep:rustls", "dep:webpki-roots", "dep:tokio-tungstenite", "dep:futures-util"]
 webtransport = ["tcp", "dep:wtransport"]
-full = ["legacy-rc4", "udp", "tls", "quic", "websocket", "webtransport"]
+codec = ["dep:crc-fast", "dep:lzma-rust2"]
+simd = ["legacy-rc4", "dep:fearless_simd"]
+simd-wide = ["legacy-rc4", "dep:wide"]
+full = ["codec", "simd", "legacy-rc4", "udp", "tls", "quic", "websocket", "webtransport"]
 
 [dependencies]
-webpki-roots = { version = "1", optional = true }
-tokio-tungstenite = { version = "0.30", optional = true, features = ["rustls-tls-webpki-roots"] }
-futures-util = { version = "0.3", features = ["sink"], optional = true }
-wtransport = { version = "0.7.2", default-features = false, features = ["aws-lc-rs"], optional = true }
+crc-fast = { workspace = true, optional = true }
+lzma-rust2 = { workspace = true, optional = true }
+fearless_simd = { workspace = true, optional = true }
+wide = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
-tokio-util = { workspace = true, optional = true }
-rc4 = { workspace = true, optional = true }
-zeroize = { workspace = true, optional = true }
-tokio-rustls = { workspace = true, optional = true }
-rustls = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 quinn = { workspace = true, optional = true }
+rc4 = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
+wtransport = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "time", "macros", "io-util", "sync", "net"] }
@@ -62,3 +69,7 @@ required-features = ["quic"]
 [[example]]
 name = "webtransport_echo"
 required-features = ["webtransport"]
+
+[[example]]
+name = "checked_frame"
+required-features = ["tcp", "codec"]

@@ -1,3 +1,29 @@
+//! Bounded length framing over Tokio streams. Reads keep partial progress on
+//! cancellation. A write interrupted after it starts permanently closes the writer.
+//!
+//! # Examples
+//!
+//! A frame with four payload bytes needs a total budget of eight bytes. Closing
+//! the writer at a frame boundary lets the reader distinguish EOF from truncation.
+//!
+//! ```
+//! use liltwire::{FrameReader, FrameWriter};
+//! use std::time::Duration;
+//!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> std::io::Result<()> {
+//! let (tx, rx) = tokio::io::duplex(8);
+//! let limit = Duration::from_secs(1);
+//! let mut writer = FrameWriter::new(tx, 8, limit)?;
+//! let mut reader = FrameReader::new(rx, 8, limit)?;
+//! writer.send(b"join").await?;
+//! writer.shutdown().await?;
+//! assert_eq!(reader.recv().await?.as_deref(), Some(b"join".as_slice()));
+//! assert!(reader.recv().await?.is_none());
+//! # Ok(())
+//! # }
+//! ```
+
 use std::{
     future::Future,
     io::{self, ErrorKind},
@@ -43,6 +69,9 @@ pub struct FrameReader<R> {
 }
 
 impl<R: AsyncRead + Unpin> FrameReader<R> {
+    /// Configure the maximum total bytes per frame, including the four-byte prefix.
+    /// The partial-frame deadline starts on the first byte, so an application
+    /// that also needs an idle timeout must bound the wait for that first byte.
     pub fn new(stream: R, max_total: usize, partial_timeout: Duration) -> io::Result<Self> {
         validate_limits(max_total, partial_timeout)?;
         Ok(Self {
@@ -93,6 +122,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                     "frame body expanded",
                 ));
             }
+            // The owner carries the permit through clones and slices of the returned Bytes.
             let bytes = if frame.permit.is_some() {
                 Bytes::from_owner(frame)
             } else {
@@ -191,6 +221,8 @@ pub struct FrameWriter<W> {
 }
 
 impl<W: AsyncWrite + Unpin> FrameWriter<W> {
+    /// Set a total wire limit of at least five bytes and a positive per-write timeout.
+    /// A message has one deadline for its prefix, body and flush.
     pub fn new(stream: W, max_total: usize, write_timeout: Duration) -> io::Result<Self> {
         validate_limits(max_total, write_timeout)?;
         Ok(Self {
@@ -289,6 +321,8 @@ async fn write_frame<W: AsyncWrite + Unpin>(
 ) -> io::Result<()> {
     let header = (total as u32).to_le_bytes();
     let mut frame = Buf::chain(header.as_slice(), body);
+    // Dropping the future at either await must leave the writer unusable:
+    // the peer may already be expecting the rest of this frame.
     *writable = false;
     before_deadline(Instant::now(), timeout, async {
         stream.write_all_buf(&mut frame).await?;

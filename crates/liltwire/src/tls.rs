@@ -20,7 +20,9 @@ use crate::tcp::{Role, TcpConfig, TcpSession};
 
 /// A certificate chain and corresponding private key for mutual TLS.
 pub struct ClientIdentity {
+    /// DER certificates, starting with the client's leaf certificate.
     pub certificate_chain: Vec<CertificateDer<'static>>,
+    /// Private key corresponding to the leaf certificate.
     pub private_key: PrivateKeyDer<'static>,
 }
 
@@ -98,6 +100,8 @@ pub struct TlsListener {
 }
 
 impl TlsListener {
+    /// Bind a TCP listener and bound both pending TLS handshakes and their individual durations.
+    /// Use plain framing over TLS and configure client verification in the server policy.
     pub async fn bind(
         address: impl ToSocketAddrs,
         server_config: Arc<ServerConfig>,
@@ -114,6 +118,7 @@ impl TlsListener {
         )
     }
 
+    /// Adopt an existing Tokio listener. Each pending handshake consumes a session permit.
     pub fn from_listener(
         listener: TcpListener,
         server_config: Arc<ServerConfig>,
@@ -132,6 +137,7 @@ impl TlsListener {
         })
     }
 
+    /// Return the local socket address before or after the first TLS handshake.
     pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
         self.listener.local_addr()
     }

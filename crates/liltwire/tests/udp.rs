@@ -8,6 +8,26 @@ use tokio::{net::UdpSocket, time::timeout};
 const LOOPBACK: &str = "127.0.0.1:0";
 
 #[tokio::test]
+async fn a_rate_window_must_admit_at_least_one_maximum_packet() {
+    for (packets_per_second, bytes_per_second) in [(0, 1200), (1, 1199)] {
+        let config = UdpConfig {
+            max_datagram_size: 1200,
+            rate_limit: Some(UdpRateLimit {
+                packets_per_second,
+                bytes_per_second,
+            }),
+        };
+        assert!(
+            matches!(
+                RawUdp::bind(LOOPBACK, config).await,
+                Err(e) if e.kind() == ErrorKind::InvalidInput
+            ),
+            "{config:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn multi_peer_and_fixed_peer_preserve_datagram_boundaries() {
     let mut server = RawUdp::bind(LOOPBACK, UdpConfig::default()).await.unwrap();
     let server_addr = server.local_addr().unwrap();

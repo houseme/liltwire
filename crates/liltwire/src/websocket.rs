@@ -19,10 +19,12 @@ use tokio_tungstenite::{
 /// Default application message size, matching a 64 KiB liltwire frame without its prefix.
 pub const MAX_PAYLOAD: usize = 65536 - 4;
 
+/// Limits applied to the HTTP upgrade and subsequent WebSocket message exchange.
 #[derive(Clone, Copy, Debug)]
 pub struct WebSocketConfig {
     /// Maximum binary message length, including all fragments.
     pub max_payload: usize,
+    /// Time allowed for a client dial and upgrade, or the upgrade of an accepted stream.
     pub handshake_timeout: Duration,
     /// Applies to a complete send, automatic control response, or local close.
     pub write_timeout: Duration,
@@ -163,6 +165,7 @@ pub async fn accept_origin<S: AsyncRead + AsyncWrite + Unpin>(
         .await
 }
 
+/// Ordered binary messages over an upgraded stream. Poll receive to service ping and close frames.
 pub struct WebSocket<S> {
     socket: Option<WebSocketStream<S>>,
     config: WebSocketConfig,

@@ -29,7 +29,9 @@ const LEGACY_SERVER_MAX_IN: usize = 152_400;
 /// Direction of the session's wire protocol.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
+    /// Initiating side. Legacy clients append a serial byte before transmission.
     Client,
+    /// Accepting side. Legacy servers consume the inbound serial before delivery.
     Server,
 }
 
@@ -47,22 +49,34 @@ pub enum Policy {
 /// Local admission outcome. Queued frames may still fail during transport.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Admission {
+    /// The local FIFO accepted the frame and reserved byte credit until the write completes.
     Queued,
+    /// Shared byte pressure prevented a broadcast. No frame was enqueued.
     Skipped,
 }
 
 /// Bounds for one group of TCP sessions created from clones of a configuration.
 #[derive(Clone, Debug)]
 pub struct TcpLimits {
+    /// Total wire size including the four-byte prefix and any legacy serial.
     pub max_frame: usize,
+    /// Simultaneous connections sharing this configuration's quotas.
     pub connections: usize,
+    /// Number of frames waiting behind the write currently in progress on one session.
     pub write_slots: usize,
+    /// Wire bytes reserved by queued and in-progress writes on one session.
     pub write_bytes_per_connection: usize,
+    /// Read credits shared across sessions and retained by delivered frame slices.
     pub shared_read_bytes: usize,
+    /// Combined wire-byte budget for all queued and in-progress writes in the group.
     pub shared_write_bytes: usize,
+    /// Time allowed to finish an inbound frame after observing its first byte.
     pub partial_frame_timeout: Duration,
+    /// Time allowed for the writer task to write and flush one frame once dequeued.
     pub write_timeout: Duration,
+    /// Deadline for legacy key exchange or framed QUIC and WebTransport stream setup.
     pub handshake_timeout: Duration,
+    /// Maximum interval between complete inbound messages. Outbound traffic does not reset it.
     pub idle_timeout: Duration,
 }
 
@@ -172,6 +186,7 @@ impl TcpConfig {
         Ok(self)
     }
 
+    /// Set TCP_NODELAY for newly configured TCP sockets. Enabled by default.
     pub fn with_nodelay(mut self, enabled: bool) -> Self {
         self.nodelay = enabled;
         self
@@ -255,11 +270,13 @@ fn overloaded(message: &'static str) -> io::Error {
 pub struct Tcp;
 
 impl Tcp {
+    /// Bind a listener whose accepted sessions draw from the supplied configuration's quotas.
     pub async fn bind(addr: SocketAddr, config: TcpConfig) -> io::Result<TcpListener> {
         let listener = SocketListener::bind(addr).await?;
         Ok(TcpListener { listener, config })
     }
 
+    /// Reserve a connection slot before dialing. Apply a caller deadline to bound the dial itself.
     pub async fn connect(addr: SocketAddr, config: TcpConfig) -> io::Result<TcpSession> {
         let permit = config.connection_permit()?;
         let stream = TcpStream::connect(addr).await?;
@@ -275,13 +292,22 @@ pub struct TcpListener {
 }
 
 impl TcpListener {
+    /// Return the bound address, including the port selected for a port-zero bind.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
     }
 
+    /// Accept a server session. If quota is exhausted, this socket is dropped and the listener remains usable.
     pub async fn accept(&self) -> io::Result<TcpSession> {
-        let (stream, _) = self.listener.accept().await?;
-        TcpSession::from_stream(stream, self.config.clone(), Role::Server)
+        self.accept_with_addr().await.map(|(session, _)| session)
+    }
+
+    /// Accept a session and preserve the peer address observed by the socket.
+    /// A proxy's address is not the original client's identity.
+    pub async fn accept_with_addr(&self) -> io::Result<(TcpSession, SocketAddr)> {
+        let (stream, peer) = self.listener.accept().await?;
+        let session = TcpSession::from_stream(stream, self.config.clone(), Role::Server)?;
+        Ok((session, peer))
     }
 }
 
@@ -301,11 +327,14 @@ pub struct TcpSession {
 }
 
 impl TcpSession {
+    /// Apply the configured socket options to an established TCP connection and start framing.
     pub fn from_stream(stream: TcpStream, config: TcpConfig, role: Role) -> io::Result<Self> {
         stream.set_nodelay(config.nodelay)?;
         Self::from_io(stream, config, role)
     }
 
+    /// Take ownership of an established duplex stream and spawn its writer on the current Tokio runtime.
+    /// The host is responsible for socket options, peer admission and any transport handshake.
     pub fn from_io<S>(stream: S, config: TcpConfig, role: Role) -> io::Result<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -463,6 +492,8 @@ impl TcpSession {
                     return Err(error);
                 }
             };
+            // Capture the wire state before admission. Frames already in the FIFO
+            // must still use it if a later command switches the active key.
             let seal = self.snapshot();
             let total = checked_total(body.len(), seal.extra(), self.config.write_limit())?;
             let sender = self.sender.as_ref().expect("session sender active");
@@ -645,6 +676,8 @@ fn reserve<'a>(
     ),
     Pressure,
 > {
+    // Acquisition order determines how Broadcast classifies simultaneous
+    // pressure. A failed step drops every earlier reservation automatically.
     let local = Arc::clone(local)
         .try_acquire_many_owned(total as u32)
         .map_err(|_| Pressure::Local)?;
@@ -829,6 +862,8 @@ impl SharedIo {
 
     fn finish_locked(&self, mut state: MutexGuard<'_, ConnectionState>, result: io::Result<()>) {
         if matches!(*state, ConnectionState::Open { .. }) {
+            // Preserve the first terminal outcome. Release the stream and slot
+            // outside the lock before waking the other half of the session.
             let old = std::mem::replace(
                 &mut *state,
                 ConnectionState::Closed(result.err().map(Arc::new)),

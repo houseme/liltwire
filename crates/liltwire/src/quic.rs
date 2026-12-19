@@ -20,17 +20,25 @@ use tokio::{
 
 use crate::frame::{FrameReader, FrameWriter};
 
+/// Application protocol negotiated and verified by both QUIC endpoints.
 pub const ALPN: &[u8] = b"liltwire/1";
 
+/// Endpoint quotas and per-connection deadlines for the reliable stream and datagrams.
 #[derive(Clone, Copy, Debug)]
 pub struct QuicConfig {
+    /// Upper bound on total connections, including pending handshakes.
     pub max_connections: usize,
+    /// Concurrent handshakes within the connection limit.
     pub max_handshakes: usize,
+    /// Maximum time to negotiate the transport before application admission begins.
     pub handshake_timeout: Duration,
+    /// Time after handshake to admit datagrams or select a stream-only session.
     pub admission_timeout: Duration,
     /// Maximum on-wire control frame size, including the four-byte prefix.
     pub max_control_frame_size: usize,
+    /// Deadline for each partial control frame or complete control write and flush.
     pub control_frame_timeout: Duration,
+    /// Per-datagram payload cap. The path and peer can impose smaller send limits.
     pub max_datagram_size: usize,
     /// Independent byte ceiling for each of Quinn's datagram buffers.
     pub datagram_buffer_bytes: usize,
@@ -127,6 +135,7 @@ impl QuicEndpoint {
         Ok(Self::new(quinn::Endpoint::server(server, addr)?, config))
     }
 
+    /// Bind the local UDP address for outbound connections. Supply TLS policy at connect time.
     pub fn client(addr: SocketAddr, config: QuicConfig) -> io::Result<Self> {
         config.validate()?;
         Ok(Self::new(quinn::Endpoint::client(addr)?, config))
@@ -141,6 +150,7 @@ impl QuicEndpoint {
         }
     }
 
+    /// Return the local UDP socket address shared by this endpoint's connections.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.endpoint.local_addr()
     }
@@ -186,6 +196,7 @@ impl QuicEndpoint {
             .await
     }
 
+    /// Close the endpoint and all connections associated with it.
     pub fn close(&self) {
         self.endpoint.close(VarInt::from_u32(0), b"endpoint closed");
     }
@@ -272,6 +283,7 @@ impl QuicConnection {
         }
     }
 
+    /// Return the peer's current network address, which may change during connection migration.
     pub fn remote_addr(&self) -> SocketAddr {
         self.conn.remote_address()
     }
@@ -399,6 +411,8 @@ impl QuicConnection {
         })
     }
 
+    /// Wait for an admitted datagram, silently discarding packets above the configured cap.
+    /// The application must still validate the generation and tolerate loss and reordering.
     pub async fn recv_datagram(&self) -> io::Result<Bytes> {
         self.max_datagram_size()?;
         loop {
@@ -410,6 +424,7 @@ impl QuicConnection {
         }
     }
 
+    /// Close this connection and its streams without shutting down other endpoint users.
     pub fn close(&self) {
         self.conn.close(VarInt::from_u32(0), b"connection closed");
     }
@@ -483,10 +498,12 @@ pub struct QuicControl {
 }
 
 impl QuicControl {
+    /// Write and flush one nonempty control message under the configured frame deadline.
     pub async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.writer.send(bytes).await
     }
 
+    /// Read one reliable message. Only a clean stream end between frames returns `None`.
     pub async fn recv(&mut self) -> io::Result<Option<Bytes>> {
         self.reader.recv().await
     }

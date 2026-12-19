@@ -101,14 +101,78 @@ impl Seal {
 fn crypt(key: &[u8; 8], body: &mut [u8]) -> io::Result<()> {
     let mut cipher = Rc4::new_from_slice(key)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid legacy key length"))?;
+    // Preserve the RustCrypto state machine. Vectorize only the independent
+    // byte XOR, with fixed-size, zeroized scratch and no heap allocation.
+    #[cfg(any(feature = "simd", feature = "simd-wide"))]
+    if body.len() >= 256 {
+        let mut block = Zeroizing::new([0u8; 1024]);
+        for chunk in body.chunks_mut(block.len()) {
+            let mask = &mut block[..chunk.len()];
+            cipher
+                .try_write_keystream(mask)
+                .map_err(|_| io::ErrorKind::InvalidData)?;
+            xor_bytes(chunk, mask);
+        }
+        return Ok(());
+    }
     cipher
         .try_apply_keystream(body)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid legacy frame body"))
 }
 
+#[cfg(feature = "simd")]
+fn xor_bytes(data: &mut [u8], mask: &[u8]) {
+    use fearless_simd::{Level, dispatch, prelude::*};
+    fn apply<S: Simd>(simd: S, data: &mut [u8], mask: &[u8]) {
+        let width = S::u8s::LEN;
+        let mut left = data.chunks_exact_mut(width);
+        let mut right = mask.chunks_exact(width);
+        for (dst, src) in left.by_ref().zip(right.by_ref()) {
+            (S::u8s::from_slice(simd, dst) ^ S::u8s::from_slice(simd, src)).store_slice(dst);
+        }
+        for (dst, src) in left.into_remainder().iter_mut().zip(right.remainder()) {
+            *dst ^= src;
+        }
+    }
+    let level = Level::new();
+    #[cfg(feature = "simd-wide")]
+    if level.is_fallback() {
+        return xor_wide(data, mask);
+    }
+    dispatch!(level, simd => apply(simd, data, mask));
+}
+
+#[cfg(all(feature = "simd-wide", not(feature = "simd")))]
+use xor_wide as xor_bytes;
+
+#[cfg(feature = "simd-wide")]
+fn xor_wide(data: &mut [u8], mask: &[u8]) {
+    let (left, tail) = data.as_chunks_mut::<32>();
+    let (right, rest) = mask.as_chunks::<32>();
+    for (dst, src) in left.iter_mut().zip(right) {
+        *dst = (wide::u8x32::from(*dst) ^ wide::u8x32::from(*src)).into();
+    }
+    for (dst, src) in tail.iter_mut().zip(rest) {
+        *dst ^= src;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_transform_matches_rustcrypto_at_vector_and_scratch_boundaries() {
+        for size in [0, 1, 255, 256, 257, 287, 512, 1023, 1024, 1025, 4097, 65531] {
+            let mut actual: Vec<u8> = (0..size).map(|n| n as u8).collect();
+            let mut expected = actual.clone();
+            Rc4::new_from_slice(&INITIAL_KEY)
+                .unwrap()
+                .apply_keystream(&mut expected);
+            crypt(&INITIAL_KEY, &mut actual).unwrap();
+            assert_eq!(actual, expected, "length {size}");
+        }
+    }
 
     // The two 64-bit test keys from RFC 6229, section 2.
     const INITIAL_KEY: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];

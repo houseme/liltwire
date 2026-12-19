@@ -27,3 +27,6 @@ pub use udp::{RawUdp, UdpConfig};
 pub mod websocket;
 #[cfg(feature = "webtransport")]
 pub mod webtransport;
+
+#[cfg(feature = "codec")]
+pub mod codec;
