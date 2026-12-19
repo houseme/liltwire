@@ -95,6 +95,14 @@ async fn consume_one(
 - **提交应答丢失。** 通过其他已注册连接查询归属。已提交但内存状态丢失时，使用可信的最低 tick 调用 `transfer::restore`，激活前核验返回的暂存状态。回退副本、错误代次和过旧的 tick 都会被拒绝。
 - **所有者过期。** 先隔离旧写入者并核对权威存档。`recover_expired` 在申请新代次前校验最新存档，取得代次后再次保存。若保存失败，重试前核对目录与存储。单独调用 `Client::recover` 只改变归属。
 
+## 测量本机性能
+
+[directory_load](examples/directory_load.rs) 固定 64 个已注册节点，对同一房间执行 20,000 次归属检查。比较其他房间有 0 和 2,048 个待提交迁移时的总耗时。单线程计时包含内存流上的帧处理、RPC 和调度，不含跨机网络延迟。
+
+```sh
+cargo +stable run --locked --release -p liltwire-cluster --example directory_load
+```
+
 ## 故障处理与验证
 
 | 错误种类 | 处理建议 |

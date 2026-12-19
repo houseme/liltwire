@@ -95,6 +95,14 @@ The game codec must include members, applied input sequences, pending actions an
 - **Lost commit response.** Query ownership on another registered link. If committed state was lost in memory, call `transfer::restore` with a trusted minimum tick and verify the returned stage before resuming. Fallback copies, wrong epochs and stale ticks are rejected.
 - **Expired owner.** Fence the old writer and reconcile the authoritative checkpoint first. `recover_expired` validates the head before claiming a fresh epoch and saving it. If that save fails, reconcile the directory and storage before retrying. A bare `Client::recover` changes ownership only.
 
+## Measure local performance
+
+[directory_load](examples/directory_load.rs) The same owner is checked 20,000 times with 64 registered nodes. Compare the runs with 0 and 2,048 pending transfers for other rooms. The single-threaded timer includes framing, RPC and scheduling over in-memory streams. It excludes network latency.
+
+```sh
+cargo +stable run --locked --release -p liltwire-cluster --example directory_load
+```
+
 ## Failure handling and verification
 
 | Error kind | How to respond |
