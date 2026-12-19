@@ -1,0 +1,32 @@
+[package]
+name = "liltwire-storage"
+description = "Bounded database access for Liltwire checkpoints and game data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+postgres = ["dep:sqlx", "sqlx/postgres", "dep:liltwire-game", "dep:tokio"]
+mysql = ["dep:sqlx", "sqlx/mysql", "dep:liltwire-game", "dep:tokio"]
+redis = ["dep:redis", "dep:rustls", "dep:liltwire-game", "dep:tokio"]
+fjall = ["dep:fjall", "dep:liltwire-game", "dep:tokio"]
+
+[dependencies]
+liltwire-game = { workspace = true, optional = true }
+fjall = { workspace = true, optional = true }
+redis = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+jiff.workspace = true
+liltwire-cluster.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true
