@@ -107,6 +107,8 @@ curl -fsS http://127.0.0.1:17001/metrics
 4. [`Client::call`](src/client.rs) 在每条连接上串行发送请求。`Event` 使用独立编号空间。`Context::push` 只能排入同一 World 的在线玩家队列，业务负责授权。用 `Client::next_event` 和 `Push::decode` 读取。交易回执应单独持久化和去重。
 5. `Routes::lifecycle` 或 `WorldBuilder::lifecycle` 注册启停钩子。[`Server::run_until`](src/server.rs) 负责启动和清理 World。直接嵌入带钩子的 World 时，显式调用 `start`，完成会话排空后调用 `stop`。启动按注册顺序，关闭与回滚逆序。每个钩子各限 5 秒。启动失败的钩子需自行清理未完成的工作。外部取消 `stop` 后再次调用会从中断的钩子继续，该钩子要允许重试。
 
+通过 `world.route_name(id)` 查询命令名称。中间件可用 `ctx.route_name` 和 `ctx.started_at.elapsed()` 记录名称和包含排队时间的调度耗时。调用 `next.run_with(payload, Bonus(3)).await` 后，下游通过 `ctx.extension::<Bonus>()` 复用计算结果。同类型取最近一次传入的值，外层中间件看到的值保持不变，每条命令都从空集合开始。详见[中间件测试](tests/middleware.rs)。
+
 ### 超时、重连与容量
 
 | 边界 | 行为和恢复 |

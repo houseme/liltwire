@@ -56,6 +56,18 @@ pub struct Next<'a> {
 }
 
 impl Next<'_> {
+    /// Continue with a typed value visible only to downstream filters and the handler.
+    /// A later value of the same type shadows it. Use newtypes for distinct roles.
+    /// The same session and payload checks apply as in [Self::run].
+    pub async fn run_with<T: Send + Sync + 'static>(
+        self,
+        payload: Bytes,
+        value: T,
+    ) -> Result<Bytes, Failure> {
+        let ctx = self.ctx.with_extension(value);
+        Next { ctx: &ctx, ..self }.run(payload).await
+    }
+
     /// Recheck session validity and size limits before advancing to the next filter or handler.
     pub async fn run(mut self, payload: Bytes) -> Result<Bytes, Failure> {
         if !self.session.is_current() {

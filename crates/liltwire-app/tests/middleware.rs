@@ -357,7 +357,7 @@ impl Middleware for Delay {
         if ctx.sequence == 1 {
             self.0.notified().await;
         }
-        next.run(body).await
+        next.run_with(body, ctx.sequence).await
     }
 }
 
@@ -472,5 +472,61 @@ async fn player_hooks_drive_scene_admission_and_release() -> io::Result<()> {
     assert!(scenes.lock().unwrap().check(seat).is_err());
     world.stop().await?;
     assert!(scenes.lock().unwrap().seat(seat.player).is_none());
+    Ok(())
+}
+
+struct Bonus(u8);
+struct Grant(u8);
+
+impl Middleware for Grant {
+    async fn handle(&self, ctx: &Context, body: Bytes, next: Next<'_>) -> Result<Bytes, Failure> {
+        let previous = ctx.extension::<Bonus>().map(|bonus| bonus.0);
+        if self.0 == 1 {
+            assert_eq!(previous, None);
+        } else {
+            assert_eq!(previous, Some(1));
+        }
+        let body = if body.as_ref() == [99] {
+            vec![0; 32769].into()
+        } else {
+            body
+        };
+        let result = next.run_with(body, Bonus(self.0)).await;
+        assert_eq!(ctx.extension::<Bonus>().map(|bonus| bonus.0), previous);
+        result
+    }
+}
+
+struct Rewards;
+impl Module for Rewards {
+    fn register(self, routes: &mut Routes) -> io::Result<()> {
+        routes.register::<Echo, _, _>(|ctx, input| async move {
+            assert_eq!(ctx.route_name, Echo::NAME);
+            assert!(ctx.started_at <= std::time::Instant::now());
+            assert!(ctx.extension::<u8>().is_none());
+            Ok(input + ctx.extension::<Bonus>().unwrap().0)
+        })?;
+        routes.register::<Read, _, _>(
+            |ctx, ()| async move { Ok(ctx.extension::<Bonus>().unwrap().0) },
+        )
+    }
+}
+
+#[tokio::test]
+async fn route_extensions_shadow_globals_only_for_the_current_command() -> io::Result<()> {
+    let world = World::builder(4, verify)
+        .mount(Rewards)?
+        .middleware(Grant(1))
+        .route_middleware::<Echo>(Grant(3))
+        .build(1, GRACE)?;
+    assert_eq!(world.route_name(Echo::ID), Some(Echo::NAME));
+    assert_eq!(world.route_name(99), None);
+    let mut player = world.local_client(b"test").await?;
+    assert_eq!(
+        failure(player.call::<Echo>(99).await.unwrap_err()),
+        Failure::Invalid
+    );
+    assert_eq!(player.call::<Echo>(5).await?, 8);
+    assert_eq!(player.call::<Read>(()).await?, 1);
     Ok(())
 }

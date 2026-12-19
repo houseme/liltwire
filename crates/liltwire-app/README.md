@@ -107,6 +107,8 @@ A 204 from `/healthz` means the admin server can respond. `/readyz` returns 204 
 4. [`Client::call`](src/client.rs) serializes requests on one connection. `Event` has a separate ID space. `Context::push` queues best-effort messages for online players in the same World. The game authorizes recipients. Read messages with `Client::next_event` and `Push::decode`. Persist and deduplicate transaction receipts separately.
 5. Register hooks through `Routes::lifecycle` or `WorldBuilder::lifecycle`. [`Server::run_until`](src/server.rs) manages World startup and cleanup. When embedding a World with hooks, call `start` explicitly and `stop` after sessions drain. Startup follows registration order. Shutdown and rollback run in reverse. Each hook gets five seconds. A failed start must release its own partial work. If the caller cancels `stop`, a later call resumes at the interrupted hook, which must tolerate a retry.
 
+Use `world.route_name(id)` to look up a command. Inside middleware, `ctx.route_name` and `ctx.started_at.elapsed()` give its name and elapsed dispatch time, including queue waits. To reuse a computed value, call `next.run_with(payload, Bonus(3)).await` and read `ctx.extension::<Bonus>()` downstream. The nearest value of that type wins. Outer filters keep their original view and each command starts empty. [See the middleware tests](tests/middleware.rs).
+
 ### Deadlines, reconnects and capacity
 
 | Boundary | Behavior and recovery |

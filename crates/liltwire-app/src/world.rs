@@ -13,6 +13,7 @@ use liltwire_gateway::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
+    any::Any,
     collections::BTreeMap,
     io,
     panic::AssertUnwindSafe,
@@ -20,7 +21,7 @@ use std::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{broadcast, mpsc},
@@ -63,6 +64,12 @@ struct Presence {
     active: usize,
 }
 
+// No allocation until a filter adds a value. Context clones share the immutable chain.
+struct Extension<T: ?Sized = dyn Any + Send + Sync> {
+    parent: Option<Arc<Extension>>,
+    value: T,
+}
+
 /// Authenticated metadata supplied by the World, never by the request payload.
 #[derive(Clone)]
 pub struct Context {
@@ -80,10 +87,38 @@ pub struct Context {
     pub sequence: u64,
     /// Opcode used to select the registered handler.
     pub route: u16,
+    /// Registered diagnostic name for this opcode.
+    pub route_name: &'static str,
+    /// Local dispatch start, including waits for the player lane and World permit.
+    pub started_at: Instant,
+    extensions: Option<Arc<Extension>>,
     runtime: Weak<Runtime>,
 }
 
 impl Context {
+    /// Borrow the nearest value of this type supplied by upstream [Next::run_with].
+    /// Lookup walks the command's extensions from newest to oldest.
+    pub fn extension<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        let mut current = self.extensions.as_deref();
+        while let Some(entry) = current {
+            if let Some(value) = entry.value.downcast_ref() {
+                return Some(value);
+            }
+            current = entry.parent.as_deref();
+        }
+        None
+    }
+
+    pub(crate) fn with_extension<T: Send + Sync + 'static>(&self, value: T) -> Self {
+        Self {
+            extensions: Some(Arc::new(Extension {
+                value,
+                parent: self.extensions.clone(),
+            })),
+            ..self.clone()
+        }
+    }
+
     /// Resolve an authorized audience and enqueue a typed push on its gateways.
     /// Callers choose the scope and authorize every recipient. Success counts
     /// queued deliveries. A failure may follow partial delivery.
@@ -659,6 +694,11 @@ impl World {
         phase.stop(&self.0.app.routes.hooks).await
     }
 
+    /// Look up a registered command name without scanning the route list.
+    pub fn route_name(&self, id: u16) -> Option<&'static str> {
+        self.0.app.routes.entries.get(&id).map(|entry| entry.name)
+    }
+
     /// Iterate the installed route IDs and names in ascending ID order.
     pub fn routes(&self) -> impl Iterator<Item = (u16, &'static str)> + '_ {
         self.0
@@ -773,6 +813,7 @@ impl World {
         if data.len() < 10 {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        let started_at = Instant::now();
         let seq = data.get_u64_le();
         let route = data.get_u16_le();
         let session = &player.session;
@@ -810,6 +851,9 @@ impl World {
                 room: session.room(),
                 sequence: seq,
                 route,
+                route_name: entry.name,
+                started_at,
+                extensions: None,
                 runtime: Arc::downgrade(&self.0),
             };
             for guard in &self.0.app.guards {
