@@ -119,3 +119,7 @@ cargo test --locked -p liltwire-cli --test table
 ```
 
 [初始化测试](tests/init.rs) 检查生成布局、双语说明、框架校验与凭据。[代码生成测试](tests/scaffold.rs) 检查声明冲突、已有改动保留及路径处理。[数据表测试](tests/table.rs) 验证二进制往返及损坏输入。[部署测试](src/deploy.rs) 检查生成的清单，运行时无需启动容器。
+
+## 验证业务模块与生成 SDK
+
+在生成工程根目录运行 `cargo +stable test --features profile` 验证票据登录和档案路由。使用已安装的 CLI 运行 `liltwire protocol src ../game-sdk --version 1`，输出目录需与源码分离。只传入本次应用使用的静态协议声明。SDK 不会自动发现通过依赖挂载的路由。

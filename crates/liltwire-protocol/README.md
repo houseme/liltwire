@@ -1,0 +1,24 @@
+# liltwire-protocol
+
+[中文](README.zh-CN.md) · [Interoperability tests](tests/generate.rs)
+
+Generate SDKs for one application at a time. Supply one Rust file or a source tree, a separate new destination and a positive protocol version.
+
+```sh
+cargo +stable run --locked -p liltwire-cli -- protocol tools/liltwire-cli/templates/lib.rs target/encounter-sdk --version 1
+```
+
+The generator emits sdk.rs, sdk.ts and protocol.md. Each file identifies the source using a BLAKE3 digest of sorted relative paths and contents. Identical generation can be repeated. For changed sources, use a fresh destination. Keep existing IDs and payload layouts stable. Allocate a new ID for incompatible changes, support both versions during rollout and retire the old one only after old clients expire.
+
+* Include sdk.rs in the client crate as module sdk, with liltwire-app and serde with derive. The generated types reuse the existing Rust Client. For example, call `client.call::<sdk::route_1::Command>(()).await?`. Decode events as `sdk::event_1::Push`.
+* The TypeScript file handles application payloads. Supply your own transport. Call `request(1, 1n, [])`, process interleaved pushes with `push(data)`, then call `reply(data, 1, 1n)`. Use arrays for tuples and tuple structs, null for absent options, plain objects for named structs and bigint for 64-bit integers. Validate identities on the server.
+* See protocol.md for field ordering and wire limits. Gateway backend Attach messages are private. Only the client payload is represented in the SDK.
+
+The scanner accepts literal Route and Event implementations, with distinct ID namespaces. Supported types include unit, tuples, sized 8–64-bit integers, usize, bool, String, Vec, Option and unique same-file structs deriving both Serialize and Deserialize. Use one schema per build. Do not mix mutually exclusive cfg branches. Macro expansion, aliases, custom serializers, cross-file type resolution and compiler trait inference are outside static extraction. Compile application and generated client to check Rust trait bounds. TypeScript limits lists to 32,768 entries and decoded values to 65,536 nodes.
+
+```sh
+cargo +stable test --locked -p liltwire-protocol
+cargo +stable test --locked -p liltwire-protocol --test generate -- --ignored
+```
+
+The second command uses cached Cargo dependencies and separately exercises tsc and Node.js with ES2020 support.

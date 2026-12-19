@@ -1,0 +1,91 @@
+use liltwire_economy::{Bank, Economy};
+use liltwire_leaderboard::{Leaderboard, ScoreEntry, Season, SeasonState};
+use std::io;
+#[tokio::test]
+async fn frozen_reward_replay() -> io::Result<()> {
+    let a = Leaderboard::memory();
+    let b = Leaderboard::memory();
+    let season = Season {
+        id: 7,
+        revision: 1,
+        start: 10,
+        end: 40,
+        currency: 1,
+        rewards: vec![80, 40],
+    };
+    let entry = |p| ScoreEntry {
+        player: (1, 2, p),
+        score: 10,
+        achieved_at: if p == 3 { 12 } else { 15 },
+        revision: 1,
+    };
+    for (board, order) in [(&a, [1, 2, 3]), (&b, [3, 2, 1])] {
+        board.publish(season.clone()).await?;
+        for p in order {
+            assert!(board.submit_score(7, entry(p)).await?);
+        }
+        assert!(!board.submit_score(7, entry(1)).await?);
+        assert_eq!(board.rank_of(7, (1, 2, 1)).await?, Some(2));
+        assert!(board.top_n(7, 0, 101).await.is_err());
+    }
+    assert_eq!(a.top_n(7, 0, 3).await?, b.top_n(7, 0, 3).await?);
+    let bank = Bank::memory();
+    assert!(a.settle(7, 1, 30, &bank).await.is_err());
+    a.settle(7, 1, 40, &bank).await?;
+    a.settle(7, 1, 41, &bank).await?;
+    assert!(a.settle(7, 2, 41, &bank).await.is_err());
+    assert!(a.submit_score(7, entry(4)).await.is_err());
+    assert_eq!(bank.balance((1, 2, 3), 1).await?, 80);
+    assert_eq!(a.season_state(7).await?, SeasonState::Settled(1));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_winner_per_revision() -> io::Result<()> {
+    let board = Leaderboard::memory();
+    let rules = Season {
+        id: 1,
+        revision: 2,
+        start: 1,
+        end: 5,
+        currency: 1,
+        rewards: vec![],
+    };
+    board.publish(rules.clone()).await?;
+    assert!(
+        board
+            .publish(Season {
+                revision: 1,
+                ..rules
+            })
+            .await
+            .is_err()
+    );
+    let a = ScoreEntry {
+        player: (1, 2, 3),
+        revision: 1,
+        achieved_at: 2,
+        score: 5,
+    };
+    let b = ScoreEntry { score: 7, ..a };
+    let other = board.clone();
+    let t = tokio::spawn(async move { other.submit_score(1, a).await });
+    assert_ne!(board.submit_score(1, b).await?, t.await??);
+    let current = board.score_of(1, a.player).await?.unwrap();
+    assert!(
+        board
+            .submit_score(
+                1,
+                ScoreEntry {
+                    score: current.score + 1,
+                    revision: current.revision + 1,
+                    ..current
+                }
+            )
+            .await?
+    );
+    let page = board.top_n(1, 0, 10).await?;
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].score, current.score + 1);
+    Ok(())
+}

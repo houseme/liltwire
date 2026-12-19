@@ -46,7 +46,37 @@
 //! ```
 
 mod authority;
+#[cfg(feature = "profile")]
+pub mod business;
 pub use authority::Authority;
+#[cfg(feature = "analytics")]
+pub use liltwire_analytics as analytics;
+#[cfg(feature = "api")]
+pub use liltwire_api as api;
+#[cfg(feature = "economy")]
+pub use liltwire_economy as economy;
+#[cfg(feature = "eventbus")]
+pub use liltwire_eventbus as eventbus;
+#[cfg(feature = "flags")]
+pub use liltwire_flags as flags;
+#[cfg(feature = "leaderboard")]
+pub use liltwire_leaderboard as leaderboard;
+#[cfg(feature = "mailbox")]
+pub use liltwire_mailbox as mailbox;
+#[cfg(feature = "matchmaking")]
+pub use liltwire_matchmaking as matchmaking;
+#[cfg(feature = "moderation")]
+pub use liltwire_moderation as moderation;
+#[cfg(feature = "ops")]
+pub use liltwire_ops as ops;
+#[cfg(feature = "profile")]
+pub use liltwire_profile as profile;
+#[cfg(feature = "progression")]
+pub use liltwire_progression as progression;
+#[cfg(feature = "scheduler")]
+pub use liltwire_scheduler as scheduler;
+#[cfg(feature = "trust")]
+pub use liltwire_trust as trust;
 mod client;
 pub mod config;
 #[cfg(feature = "adapters")]

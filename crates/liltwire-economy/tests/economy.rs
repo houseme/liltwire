@@ -1,0 +1,128 @@
+use liltwire_adapters::outbox::{MemoryOutbox, OutboxStore};
+use liltwire_economy::*;
+use std::{
+    io::{self, ErrorKind},
+    time::Duration,
+};
+const P: Player = (1, 1, 1);
+const Q: Player = (1, 2, 1);
+#[tokio::test]
+async fn replay_and_compensation() -> io::Result<()> {
+    let b = Bank::memory();
+    b.credit(P, 1, 10, "order:1", "paid").await?;
+    let r = b.debit(P, 1, 4, "order:2", "purchase").await?;
+    assert_eq!(r, b.debit(P, 1, 4, "order:2", "purchase").await?);
+    assert_eq!(
+        ErrorKind::AlreadyExists,
+        b.debit(P, 1, 5, "order:2", "purchase")
+            .await
+            .unwrap_err()
+            .kind()
+    );
+    assert_eq!(Some(r), b.reconcile(2).await?);
+    b.credit(Q, 1, u64::MAX, "order:3", "limit").await?;
+    assert!(b.transfer(P, Q, 1, 1, "order:4", "trade").await.is_err());
+    assert_eq!(b.order(4).await?.unwrap().state, TransferState::Compensated);
+    assert_eq!(b.balance(P, 1).await?, 6);
+    assert_eq!(b.balance(Q, 1).await?, u64::MAX);
+    assert!(b.debit(P, 1, 7, "order:5", "purchase").await.is_err());
+    assert_eq!(b.balance(P, 1).await?, 6);
+    let out = MemoryOutbox::new();
+    while b.flush_one(&out).await? {}
+    assert_eq!(out.stats().await?.pending, 2);
+    let event = out
+        .claim("worker", Duration::from_secs(5))
+        .await?
+        .unwrap()
+        .event;
+    assert_eq!(event.id, b.order(1).await?.unwrap().fulfillment_id);
+    Ok(())
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_spend() -> io::Result<()> {
+    let b = Bank::memory();
+    b.credit(P, 1, 8, "initial", "grant").await?;
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..16 {
+        let db = b.clone();
+        set.spawn(async move { db.debit(P, 1, 1, &i.to_string(), "use").await });
+    }
+    let mut success = 0;
+    while let Some(result) = set.join_next().await {
+        match result? {
+            Ok(_) => success += 1,
+            Err(e) => assert_eq!(e.kind(), ErrorKind::PermissionDenied),
+        }
+    }
+    assert_eq!(success, 8);
+    assert_eq!(b.balance(P, 1).await?, 0);
+    Ok(())
+}
+#[cfg(feature = "fjall")]
+#[tokio::test]
+async fn restart() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for _ in 0..2 {
+        let bank = Bank::database(
+            liltwire_storage::Database::fjall(dir.path(), "economy", Default::default()).await?,
+        );
+        assert_eq!(bank.credit(P, 1, 50, "reward", "claim").await?.balance, 50);
+        assert_eq!(bank.balance(P, 1).await?, 50);
+    }
+    Ok(())
+}
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires LILTWIRE_TEST_POSTGRES"]
+async fn postgres() -> io::Result<()> {
+    let db = liltwire_storage::Database::postgres(
+        &std::env::var("LILTWIRE_TEST_POSTGRES").unwrap(),
+        &format!("econ_{}", uuid::Uuid::new_v4()),
+        Default::default(),
+    )
+    .await?;
+    let b = Bank::database(db);
+    b.credit(P, 1, 10, "credit", "seed").await?;
+    for _ in 0..2 {
+        b.transfer(P, Q, 1, 4, "sale", "trade").await?;
+    }
+    assert_eq!(b.balance(Q, 1).await?, 4);
+    assert_eq!(b.balance(P, 1).await?, 6);
+    Ok(())
+}
+
+#[tokio::test]
+async fn entitlement_and_item_keys_are_separate() -> io::Result<()> {
+    let b = Bank::memory();
+    let r = Request {
+        player: P,
+        asset: AssetKind::Entitlement(1),
+        action: Action::Credit,
+        amount: 1,
+        request_id: "plan".into(),
+        reason: "paid".into(),
+    };
+    assert_eq!(b.apply(r.clone()).await?.balance, 1);
+    assert!(
+        b.apply(Request {
+            request_id: "again".into(),
+            ..r.clone()
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        b.apply(Request {
+            request_id: "inventory".into(),
+            amount: 3,
+            asset: AssetKind::Item(1),
+            ..r
+        })
+        .await?
+        .balance,
+        3
+    );
+    assert_eq!(b.balance(P, 1).await?, 0);
+    assert_eq!(b.asset_balance(P, AssetKind::Entitlement(1)).await?, 1);
+    Ok(())
+}

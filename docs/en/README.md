@@ -370,3 +370,13 @@ cargo +stable test --locked --workspace --all-features
 ```
 
 The [arena example](../../crates/liltwire-game/examples/arena.rs) checks visibility changes and replay. The [three-process example](../../crates/liltwire-cluster/examples/cluster_match.rs) transfers a room and acknowledges a mailbox delivery on loopback. Verify real identity services, cross-host partitions, power-loss recovery and production capacity separately in the deployment environment.
+
+## From match result to reward
+
+Select [game services](../../README.md#optional-game-services) as app features. Keep storage off the simulation tick. Scope players by region, realm and character.
+
+1. Own a queue per realm and reserve globally unique room IDs. Resolve an ambiguous placement by looking up the original room before retrying.
+2. Persist the authoritative result and its stable event ID before publication. Append to the outbox in the same SQL transaction or store a recoverable intent with the single-key result. Use one queue per required subscription and deduplicate when applying effects.
+3. [Progression](../../crates/liltwire-progression/README.md) uses event time and pinned rules. Drain accepted scores before closing a season. [Scheduled jobs](../../crates/liltwire-scheduler/README.md) prepare pure data. Act only on a committed window and reuse its ID downstream.
+4. Credit the [ledger](../../crates/liltwire-economy/README.md) with a stable business key. Reconcile timeouts before retrying and retain unfinished claims. Recover the ledger before restarting dispatch. Use a new audited operation for compensation. Transfers across independent databases require host coordination.
+5. Exercise [restart and replay](../../crates/liltwire-app/tests/settlement.rs). Rehearse recovery, cross-host loss, revocation propagation, clock changes and capacity exhaustion before deployment.

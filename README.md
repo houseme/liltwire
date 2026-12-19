@@ -62,6 +62,23 @@ Expect `room=42 queued=1 players=1 sessions=1`. The client verifies the typed pu
 
 Follow the [application walkthrough](crates/liltwire-app/README.md) and [end-to-end tests](crates/liltwire-app/tests/framework.rs) to add gameplay. The [scaffolding code](tools/liltwire-cli/src/scaffold.rs) shows how the CLI updates modules. The [advanced guide](crates/liltwire-app/EVOLUTION.md) and [container deployment notes](tools/liltwire-cli/templates/deploy/DEPLOY.md) are in Chinese.
 
+## Optional game services
+
+Enable individual features by name in `liltwire-app` or a generated project. They are off by default. Protocol generation runs through the CLI. The host mounts services, verifies identity and selects storage. See the [shared World and HTTP routes](crates/liltwire-app/src/business.rs) and [settlement recovery test](crates/liltwire-app/tests/settlement.rs).
+
+| Area | Modules |
+| --- | --- |
+| Player services | [profile](crates/liltwire-profile/README.md) · [economy](crates/liltwire-economy/README.md) · [matchmaking](crates/liltwire-matchmaking/README.md) · [leaderboard](crates/liltwire-leaderboard/README.md) |
+| Governance | [trust](crates/liltwire-trust/README.md) · [moderation](crates/liltwire-moderation/README.md) · [ops](crates/liltwire-ops/README.md) |
+| Live operations | [eventbus](crates/liltwire-eventbus/README.md) · [progression](crates/liltwire-progression/README.md) · [mailbox](crates/liltwire-mailbox/README.md) · [scheduler](crates/liltwire-scheduler/README.md) · [flags](crates/liltwire-flags/README.md) |
+| Clients and data | [api](crates/liltwire-api/README.md) · [protocol](crates/liltwire-protocol/README.md) · [analytics](crates/liltwire-analytics/README.md) |
+
+```sh
+cargo +stable test --locked -p liltwire-app --features api,moderation --test business
+cargo +stable test --locked -p liltwire-app --features progression,leaderboard,scheduler,fjall --test settlement
+cargo +stable run --locked -p liltwire-cli -- protocol tools/liltwire-cli/templates/lib.rs target/encounter-sdk --version 1
+```
+
 ## Compile game tables
 
 Run from the repository root. The [table tools](crates/liltwire-tables/README.md) accept CSV, XLS, XLSX, XLSM, XLSB and ODS input. Choose an unused output filename. The sample preserves the text key `001`. The lookup example prints the health bonuses for `001` and `003`.

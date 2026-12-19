@@ -1,0 +1,21 @@
+[package]
+name = "liltwire-leaderboard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+[dependencies]
+serde.workspace = true
+liltwire-profile.workspace = true
+liltwire-economy.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

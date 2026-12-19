@@ -201,3 +201,11 @@ cargo +stable doc --locked -p liltwire-app --all-features --no-deps
 [Framework tests](tests/framework.rs) cover local clients, actual loopback listeners, encoding limits and split deployment. [Middleware tests](tests/middleware.rs) exercise ordering, cancellation and lifecycle. [Configuration tests](tests/config.rs) cover publication and subscriber shutdown. [Realm tests](tests/realm_world.rs) verify ownership during transfer. Network tests require permission to bind loopback ports.
 
 Design references include Elura's [quick start](https://elura.rustyspottedcat.dev/zh/guide/quick-start), [module registration](https://github.com/Arion-Dsh/elura/blob/main/crates/elura-world/src/module.rs), [monolith assembly](https://github.com/Arion-Dsh/elura/blob/main/crates/elura-monolith/src/lib.rs) and [test client](https://github.com/Arion-Dsh/elura/blob/main/crates/elura-world/src/testing.rs). Liltwire uses its own login, framing and upstream protocols. The two frameworks are wire-incompatible.
+
+## Optional business routes
+
+Use `.mount(profile_store)?` in a ticketed World for `profile.get` (60001). With `api`, mount an `Arc<business::Services>` instead to add `mail.claim` (60002) and `leaderboard.page` (60003). Choose one mount because both install the profile route. Public scores contain the scoped player and score only. Bind each instance to one authorized board scope.
+
+Share the services with the [HTTP adapter](../liltwire-api/README.md). Implement `Authorize` to check generation and sanctions on every call. With `moderation`, pass the same policy to WorldBuilder's `moderation` method and GatewayAdapters.admission. Check addresses at the gateway and devices at issuance. Raise the account floor on all issuers when revoking online sessions. See [cross-channel tests](tests/business.rs).
+
+Run the release examples `dispatch_perf` and `business_perf` (features `matchmaking,economy,eventbus`). The latter measures memory-only operations. Measure real database and network capacity separately.

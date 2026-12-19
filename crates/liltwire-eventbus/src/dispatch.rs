@@ -1,0 +1,81 @@
+use super::*;
+use liltwire_profile::Store;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Applied,
+    Duplicate,
+}
+
+pub struct Subscription {
+    name: String,
+    topic: String,
+    version: u32,
+    handler: Arc<dyn Subscriber>,
+    store: Store,
+    serial: Mutex<()>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Cursor {
+    sequence: u64,
+    id: Uuid,
+}
+
+impl Subscription {
+    /// Use a stable name across restarts and one worker per subscription.
+    pub fn new(
+        name: &str,
+        topic: &str,
+        version: u32,
+        store: Store,
+        handler: Arc<dyn Subscriber>,
+    ) -> io::Result<Self> {
+        if !valid(name) || !valid(topic) || version == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(Self {
+            name: name.into(),
+            topic: topic.into(),
+            version,
+            handler,
+            store,
+            serial: Mutex::new(()),
+        })
+    }
+    pub async fn dispatch(&self, event: &EventEnvelope) -> io::Result<Outcome> {
+        event.validate()?;
+        if event.topic != self.topic || event.schema_version != self.version {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let _guard = self.serial.lock().await;
+        let stream = format!("{}/{}/{}", self.name, self.topic, event.producer);
+        let key = format!("bus:cursor:{}", blake3::hash(stream.as_bytes()));
+        let current: Cursor = self.store.read(&key).await?;
+        if current.sequence == event.sequence && current.id != event.id {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        if current.sequence >= event.sequence {
+            return Ok(Outcome::Duplicate);
+        }
+        if event.sequence != current.sequence + 1 {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        self.handler.consume(event).await?;
+        self.store
+            .update(&key, |c: &mut Cursor| {
+                if c.sequence == current.sequence {
+                    c.sequence = event.sequence;
+                    c.id = event.id
+                }
+                if c.sequence == event.sequence && c.id != event.id {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(Outcome::Applied)
+    }
+}

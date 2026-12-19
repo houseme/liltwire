@@ -1,0 +1,35 @@
+[package]
+name = "liltwire-economy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+fjall = ["liltwire-profile/fjall", "dep:liltwire-storage", "liltwire-storage/fjall"]
+postgres = ["liltwire-adapters/postgres","dep:sqlx","sqlx/postgres", "liltwire-profile/postgres", "dep:liltwire-storage", "liltwire-storage/postgres"]
+mysql = ["liltwire-adapters/mysql","dep:sqlx","sqlx/mysql", "liltwire-profile/mysql", "dep:liltwire-storage", "liltwire-storage/mysql"]
+redis = ["liltwire-profile/redis", "dep:liltwire-storage", "liltwire-storage/redis"]
+
+[dependencies]
+sqlx = {workspace=true,optional=true}
+liltwire-adapters.workspace = true
+liltwire-profile.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+postcard.workspace = true
+uuid.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tempfile.workspace = true
+
+[dependencies.liltwire-storage]
+workspace = true
+optional = true

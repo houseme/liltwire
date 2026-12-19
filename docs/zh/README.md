@@ -370,3 +370,13 @@ cargo +stable test --locked --workspace --all-features
 ```
 
 [房间示例](../../crates/liltwire-game/examples/arena.rs) 验证视野变化和回放。[三进程示例](../../crates/liltwire-cluster/examples/cluster_match.rs) 在本机完成整房迁移和收件箱确认。真实身份服务、跨机网络分区、掉电恢复和生产容量仍需在部署环境单独验证。
+
+## 从对局结果到奖励到账
+
+按[业务模块索引](../../README.zh-CN.md#按需接入业务服务)在 app 上启用功能。保持同步模拟循环只产生权威结果，由宿主在 tick 外提交。使用区域、区服和角色三元组区分玩家。
+
+1. 按区服管理匹配队列。宿主保留全局房间号，目录调用结果未知时核对原房间归属，避免另开一局。
+2. 持久化结果及稳定事件 ID 后发布。SQL 可在同一事务写 Outbox。单键存储将待发布意图随结果共同保存，按可恢复索引重发。每个必达订阅使用独立队列。消费端在业务写入时去重。
+3. [周期任务](../../crates/liltwire-progression/README.zh-CN.md)使用事件发生时间和原始规则版本。赛季先排空已接纳分数，再由[调度器](../../crates/liltwire-scheduler/README.zh-CN.md)提交结算窗口结果。工作任务只计算结果，提交后再以相同窗口号通知下游。
+4. [账本](../../crates/liltwire-economy/README.zh-CN.md)按业务键发放。超时后核对原号，保留未完成的邮件和结算意图。先恢复账本再恢复派发。补偿使用经审计的新操作号。跨库转账需宿主另行协调。
+5. 通过[重启用例](../../crates/liltwire-app/tests/settlement.rs)检查事件重放、奖励入账与最终余额。上线前演练持久化恢复、跨机故障、撤销广播、时钟回拨与容量耗尽。

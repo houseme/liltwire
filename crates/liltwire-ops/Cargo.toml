@@ -1,0 +1,39 @@
+[package]
+name = "liltwire-ops"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+postgres = ["liltwire-profile/postgres"]
+mysql = ["liltwire-profile/mysql"]
+redis = ["liltwire-profile/redis"]
+fjall = ["liltwire-profile/fjall"]
+
+[dependencies]
+liltwire-profile.workspace = true
+liltwire-economy.workspace = true
+liltwire-moderation.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+postcard.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tokio = { workspace = true, features = ["macros","net","time","sync","rt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }
+tempfile.workspace = true
+liltwire-storage.workspace = true
+liltwire-mailbox.workspace = true
+liltwire-trust.workspace = true

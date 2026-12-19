@@ -13,6 +13,7 @@ doc = false
 path = "src/main.rs"
 
 [dependencies]
+liltwire-protocol.workspace = true
 liltwire-tables = { workspace = true, features = ["formats"] }
 getrandom.workspace = true
 syn.workspace = true

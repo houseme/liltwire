@@ -13,6 +13,7 @@ const USAGE: &str = "liltwire init [all|monolith|split] --dir PATH [--framework 
 liltwire module MODULE --dir PATH [--dry-run]
 liltwire route MODULE.ROUTE --id ID --dir PATH [--dry-run]
 liltwire dev-keys --dir PATH
+liltwire protocol SRC OUT --version VERSION
 liltwire table pack INPUT OUTPUT [--compression auto|none|lzma2]
 liltwire table inspect INPUT
 liltwire table export INPUT OUTPUT.xlsx|OUTPUT.csv [--sheet NAME]
@@ -170,6 +171,22 @@ fn main() -> io::Result<()> {
             return Ok(());
         }
         Some("init") => (),
+        Some("protocol") => {
+            let remaining = args.collect::<Vec<_>>();
+            let [src, out, flag, version] = remaining.as_slice() else {
+                return Err(invalid(USAGE));
+            };
+            if flag != "--version" {
+                return Err(invalid(USAGE));
+            }
+            let version = version
+                .parse::<u32>()
+                .ok()
+                .filter(|v| *v > 0)
+                .ok_or_else(|| invalid(USAGE))?;
+            liltwire_protocol::generate(Path::new(src), Path::new(out), version)?;
+            return Ok(());
+        }
         Some("table") => return table::run(args.collect()),
         Some(command @ ("module" | "route")) => return scaffold::run(command, args),
         Some("dev-keys") => {

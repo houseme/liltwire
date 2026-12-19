@@ -1,0 +1,27 @@
+[package]
+name = "liltwire-trust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+postgres = ["liltwire-profile/postgres"]
+mysql = ["liltwire-profile/mysql"]
+redis = ["liltwire-profile/redis"]
+fjall = ["liltwire-profile/fjall"]
+
+[dependencies]
+liltwire-profile.workspace = true
+serde.workspace = true
+blake3.workspace = true
+postcard.workspace = true
+
+[dev-dependencies]
+tokio = { workspace=true, features=["macros","rt"] }
+tempfile.workspace = true

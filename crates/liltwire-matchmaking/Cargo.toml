@@ -1,0 +1,32 @@
+[package]
+name = "liltwire-matchmaking"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+fjall = ["dep:liltwire-storage", "liltwire-storage/fjall"]
+postgres = ["dep:liltwire-storage", "liltwire-storage/postgres"]
+mysql = ["dep:liltwire-storage", "liltwire-storage/mysql"]
+redis = ["dep:liltwire-storage", "liltwire-storage/redis"]
+
+[dependencies]
+liltwire-game.workspace = true
+liltwire-cluster.workspace = true
+liltwire-storage = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["time"] }
+serde.workspace = true
+toml.workspace = true
+postcard.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+liltwire = { workspace = true, features = ["tcp"] }
+tokio = { workspace = true, features = ["test-util", "macros", "rt"] }
+tempfile.workspace = true

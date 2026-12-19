@@ -213,6 +213,8 @@ impl Routes {
 
 /// Assemble routes, admission checks and lifecycle hooks for a single authorization scope.
 pub struct WorldBuilder {
+    #[cfg(feature = "moderation")]
+    moderation: Option<Arc<crate::moderation::ModerationService>>,
     #[cfg(feature = "adapters")]
     push: Option<(Arc<dyn PushTransport>, Arc<dyn PushTargetResolver>)>,
     routes: Routes,
@@ -226,6 +228,8 @@ pub struct WorldBuilder {
 impl WorldBuilder {
     fn new(room: u64, login: Login, idle: Option<Duration>) -> Self {
         Self {
+            #[cfg(feature = "moderation")]
+            moderation: None,
             #[cfg(feature = "adapters")]
             push: None,
             room,
@@ -235,6 +239,20 @@ impl WorldBuilder {
             guards: vec![],
             layers: vec![],
         }
+    }
+
+    /// Check authoritative sanctions before both ticket redemption and resume.
+    /// Configure IP checks on the Gateway and device checks at the issuer.
+    #[cfg(feature = "moderation")]
+    pub fn moderation(
+        mut self,
+        service: Arc<crate::moderation::ModerationService>,
+    ) -> io::Result<Self> {
+        if !matches!(self.login, Login::Ticket(_)) {
+            return Err(invalid("moderation requires verified ticket identities"));
+        }
+        self.moderation = Some(service);
+        Ok(self)
     }
 
     /// Enable [Context::push_to] independently of local [Context::push].
@@ -660,6 +678,16 @@ impl World {
             panics: self.0.panics.load(Relaxed),
             timeouts: self.0.timeouts.load(Relaxed),
         }
+    }
+
+    #[cfg(feature = "moderation")]
+    pub(crate) async fn check_moderation(&self, login: &[u8]) -> io::Result<()> {
+        if let Some(service) = &self.0.app.moderation {
+            service
+                .check_identity(self.verify_ticket(login)?.identity)
+                .await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn authenticate(

@@ -126,3 +126,47 @@ async fn poller_recovers_after_rejected_file_and_stops_on_drop() -> io::Result<(
     assert!(task.await.unwrap_err().is_cancelled());
     Ok(())
 }
+
+#[cfg(feature = "flags")]
+#[tokio::test]
+async fn flag_source_publishes_only_valid_new_snapshots() -> std::io::Result<()> {
+    use liltwire_app::{
+        ConfigCenter,
+        config::Revision,
+        flags::{FlagSet, Refresh, Source},
+    };
+    let mut center = ConfigCenter::new(
+        Revision {
+            revision: 1,
+            values: FlagSet::default(),
+        },
+        FlagSet::validate,
+    )?;
+    let reader = center.subscribe();
+    let pinned = reader.current();
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("flags.toml");
+    let source = Source::File(path.clone());
+    let mut refresh = Refresh::default();
+    for (revision, enabled) in [(2, true), (3, false), (1, true)] {
+        tokio::fs::write(
+            &path,
+            format!("revision={revision}\n[values.flags]\nranked={enabled}\n"),
+        )
+        .await?;
+        let applied = refresh
+            .poll(&source, |revision, values| {
+                center.publish(Revision { revision, values })
+            })
+            .await;
+        if revision == 1 {
+            assert!(applied.is_err());
+        } else {
+            assert!(applied?);
+        }
+        assert_eq!(reader.current().values.evaluate("ranked"), revision == 2);
+    }
+    assert_eq!(reader.current().revision, 3);
+    assert_eq!(pinned.revision, 1);
+    Ok(())
+}

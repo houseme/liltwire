@@ -62,6 +62,23 @@ cargo +stable run --locked -p liltwire-app --features adapters --example adapter
 
 开发玩法可从[应用开发指南](crates/liltwire-app/README.zh-CN.md)和[端到端测试](crates/liltwire-app/tests/framework.rs)入手。[脚手架代码](tools/liltwire-cli/src/scaffold.rs) 展示了 CLI 如何更新模块。另见[进阶框架指南](crates/liltwire-app/EVOLUTION.md)和[容器化部署](tools/liltwire-cli/templates/deploy/DEPLOY.md)。
 
+## 按需接入业务服务
+
+在 `liltwire-app` 或生成工程中按表内名称启用功能，默认关闭。协议生成通过 CLI 使用。启用功能后仍需挂载服务、校验身份并提供持久化配置。[业务路由](crates/liltwire-app/src/business.rs)展示 HTTP 和长连接如何共用档案、榜单及邮箱。[结算测试](crates/liltwire-app/tests/settlement.rs)演示发奖前后重启及重放。
+
+| 领域 | 模块 |
+| --- | --- |
+| 玩家服务 | [profile](crates/liltwire-profile/README.zh-CN.md) · [economy](crates/liltwire-economy/README.zh-CN.md) · [matchmaking](crates/liltwire-matchmaking/README.zh-CN.md) · [leaderboard](crates/liltwire-leaderboard/README.zh-CN.md) |
+| 运营治理 | [trust](crates/liltwire-trust/README.zh-CN.md) · [moderation](crates/liltwire-moderation/README.zh-CN.md) · [ops](crates/liltwire-ops/README.zh-CN.md) |
+| 持续运营 | [eventbus](crates/liltwire-eventbus/README.zh-CN.md) · [progression](crates/liltwire-progression/README.zh-CN.md) · [mailbox](crates/liltwire-mailbox/README.zh-CN.md) · [scheduler](crates/liltwire-scheduler/README.zh-CN.md) · [flags](crates/liltwire-flags/README.zh-CN.md) |
+| 客户端与数据 | [api](crates/liltwire-api/README.zh-CN.md) · [protocol](crates/liltwire-protocol/README.zh-CN.md) · [analytics](crates/liltwire-analytics/README.zh-CN.md) |
+
+```sh
+cargo +stable test --locked -p liltwire-app --features api,moderation --test business
+cargo +stable test --locked -p liltwire-app --features progression,leaderboard,scheduler,fjall --test settlement
+cargo +stable run --locked -p liltwire-cli -- protocol tools/liltwire-cli/templates/lib.rs target/encounter-sdk --version 1
+```
+
 ## 编译游戏配置表
 
 回到仓库根目录。[表格工具和运行时](crates/liltwire-tables/README.zh-CN.md) 支持从 CSV、XLS、XLSX、XLSM、XLSB 和 ODS 构建可校验的二进制数据。请使用尚不存在的输出文件名。下列命令保留文本主键 `001`，查询示例会打印 `001` 和 `003` 的生命值加成。

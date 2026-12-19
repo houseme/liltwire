@@ -1,0 +1,28 @@
+# liltwire-matchmaking
+
+[中文](README.zh-CN.md) · [Tests](tests/matchmaking.rs)
+
+Use one single-writer `Matchmaker` per authenticated (region, realm) scope. Forward a verified party as `MatchRequest { mode, members }`, with nonzero mode and one (player tuple, preferred position) pair per member. Never accept player ownership or rating from the client.
+
+```toml
+revision = 1
+positions = [1, 2, 2, 3]
+tiers = [0, 1200, 1500, 1800]
+initial_gap = 50
+expand_per_second = 10
+relax_seconds = 20
+expire_seconds = 60
+```
+
+Load with `RatingPolicy::parse` and install newer revisions with `publish`. The number of seats stays fixed. Tiers are inclusive lower bounds for displaying rank. The party score is the floor of the arithmetic mean of authoritative entry ratings. The oldest ticket in a mode anchors a greedy pass through parties in arrival order. The gap grows linearly until relaxation drops position and rating limits. Expiry remains fixed at enqueue. A large party may wait for a compatible group. Set relaxation below expiry and tune using queue age and rating spread.
+
+1. Enqueue all members into Lobby or roll back the partial admission. Cancellation removes the whole party.
+2. Poll with a unique room ID from the host. Incomplete groups keep waiting. Full rooms return WouldBlock without consuming the tickets. The selected group moves into private mode zero for Lobby to seat atomically. The local ID remains private.
+3. Retain the returned MatchResult, call assign on a cluster Client and validate the owner before starting. Inspect the same global ID on uncertain outcomes. Release the directory room before closing the match. Queue state is local and does not survive restart. The host must route a player to a single owner.
+4. Submit verified outcomes with RatingStore::record in increasing per-player result order. Elo uses K = 32 and expected = 1 / (1 + 10 ^ ((opponent − player) / 400)). Round the signed delta to the nearest point. CAS conflicts retry up to eight attempts. The latest result number is idempotent, older results fail. Never change the outcome when retrying. Coordinate multi-player settlement in the host.
+
+Default MemoryRatings is transient. With fjall, postgres, mysql or redis, pass a shared Database handle. Values under rating:{region}:{realm}:{user} use Postcard. Storage access occurs during enqueue or settlement, outside the synchronous game tick.
+
+```sh
+cargo +stable test --locked -p liltwire-matchmaking --features fjall
+```

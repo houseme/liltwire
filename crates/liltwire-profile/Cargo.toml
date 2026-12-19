@@ -1,0 +1,26 @@
+[package]
+name = "liltwire-profile"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+postgres = ["liltwire-storage/postgres"]
+mysql = ["liltwire-storage/mysql"]
+redis = ["liltwire-storage/redis"]
+fjall = ["liltwire-storage/fjall"]
+
+[dependencies]
+serde.workspace = true
+postcard.workspace = true
+liltwire-storage = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

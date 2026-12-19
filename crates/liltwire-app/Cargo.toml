@@ -8,6 +8,21 @@ license.workspace = true
 publish = false
 
 [features]
+profile = ["dep:liltwire-profile"]
+economy = ["dep:liltwire-economy", "profile"]
+matchmaking = ["dep:liltwire-matchmaking"]
+leaderboard = ["dep:liltwire-leaderboard", "economy"]
+trust = ["dep:liltwire-trust", "profile"]
+moderation = ["dep:liltwire-moderation", "adapters", "profile"]
+ops = ["dep:liltwire-ops", "economy", "moderation"]
+eventbus = ["dep:liltwire-eventbus", "adapters", "profile"]
+progression = ["dep:liltwire-progression", "economy", "eventbus"]
+mailbox = ["dep:liltwire-mailbox", "economy"]
+scheduler = ["dep:liltwire-scheduler", "economy", "dep:tokio-util"]
+flags = ["dep:liltwire-flags"]
+flags-http = ["flags", "liltwire-flags/http"]
+analytics = ["dep:liltwire-analytics"]
+api = ["dep:async-trait", "dep:serde_json", "dep:liltwire-api", "profile", "mailbox", "economy", "leaderboard"]
 default = []
 adapters = ["dep:liltwire-adapters", "dep:tokio-util"]
 kubernetes = ["adapters", "liltwire-adapters/kubernetes"]
@@ -28,13 +43,29 @@ full = [
 ]
 otlp = ["liltwire-observability/otlp"]
 profiling = ["liltwire-observability/profiling"]
-postgres = ["adapters", "liltwire-adapters/postgres", "dep:liltwire-storage", "liltwire-storage/postgres", "liltwire-providers/postgres"]
-mysql = ["adapters", "liltwire-adapters/mysql", "dep:liltwire-storage", "liltwire-storage/mysql", "liltwire-providers/mysql"]
-redis = ["adapters", "liltwire-adapters/redis", "dep:liltwire-storage", "liltwire-storage/redis", "liltwire-providers/redis"]
-fjall = ["dep:liltwire-storage", "liltwire-storage/fjall", "liltwire-providers/fjall"]
+postgres = ["adapters", "liltwire-adapters/postgres", "dep:liltwire-storage", "liltwire-storage/postgres", "liltwire-providers/postgres", "liltwire-profile?/postgres", "liltwire-economy?/postgres", "liltwire-matchmaking?/postgres"]
+mysql = ["adapters", "liltwire-adapters/mysql", "dep:liltwire-storage", "liltwire-storage/mysql", "liltwire-providers/mysql", "liltwire-profile?/mysql", "liltwire-economy?/mysql", "liltwire-matchmaking?/mysql"]
+redis = ["adapters", "liltwire-adapters/redis", "dep:liltwire-storage", "liltwire-storage/redis", "liltwire-providers/redis", "liltwire-profile?/redis", "liltwire-economy?/redis", "liltwire-matchmaking?/redis"]
+fjall = ["dep:liltwire-storage", "liltwire-storage/fjall", "liltwire-providers/fjall", "liltwire-profile?/fjall", "liltwire-economy?/fjall", "liltwire-matchmaking?/fjall"]
 sqlite = ["liltwire-providers/sqlite"]
 
 [dependencies]
+async-trait = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+liltwire-profile = { workspace = true, optional = true }
+liltwire-economy = { workspace = true, optional = true }
+liltwire-matchmaking = { workspace = true, optional = true }
+liltwire-leaderboard = { workspace = true, optional = true }
+liltwire-trust = { workspace = true, optional = true }
+liltwire-moderation = { workspace = true, optional = true }
+liltwire-ops = { workspace = true, optional = true }
+liltwire-eventbus = { workspace = true, optional = true }
+liltwire-progression = { workspace = true, optional = true }
+liltwire-mailbox = { workspace = true, optional = true }
+liltwire-scheduler = { workspace = true, optional = true }
+liltwire-flags = { workspace = true, optional = true }
+liltwire-analytics = { workspace = true, optional = true }
+liltwire-api = { workspace = true, optional = true }
 liltwire = { workspace = true, features = ["tcp"] }
 liltwire-adapters = { workspace = true, optional = true }
 liltwire-cluster.workspace = true
@@ -57,7 +88,7 @@ zeroize.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }
 
 [lints]
 workspace = true
@@ -69,3 +100,7 @@ required-features = ["otp"]
 [[example]]
 name = "adapter_gateway"
 required-features = ["adapters"]
+
+[[example]]
+name = "business_perf"
+required-features = ["matchmaking", "economy", "eventbus"]

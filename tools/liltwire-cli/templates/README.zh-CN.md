@@ -71,3 +71,7 @@ cargo test
 默认向 stdout 输出 INFO 日志。设置 `LILTWIRE_LOG_DIR` 可启用按 UTC 日期和大小轮转的文件日志，`LILTWIRE_LOG_STDOUT=false` 仅写文件。管理地址提供 `GET /metrics` 和 `GET /observability.pb`。需要远端导出时启用 `--features otlp` 并设置 `LILTWIRE_OTLP_ENDPOINT`，或在支持的目标平台启用 `--features profiling` 并设置 `LILTWIRE_PYROSCOPE_URL`。
 
 Docker BuildKit、Compose 与本地 Kubernetes 的用法见生成项目中的 `DEPLOY.md`。部署清单只使用回环通信，在运行时挂载开发凭据。这一局保存在内存中，请保持单副本。
+
+## 验证业务模块与生成 SDK
+
+在生成工程根目录运行 `cargo +stable test --features profile` 验证票据登录和档案路由。使用已安装的 CLI 运行 `liltwire protocol src ../game-sdk --version 1`，输出目录需与源码分离。只传入本次应用使用的静态协议声明。SDK 不会自动发现通过依赖挂载的路由。

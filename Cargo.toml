@@ -1,5 +1,20 @@
 [workspace]
 members = [
+    "crates/liltwire-profile",
+    "crates/liltwire-economy",
+    "crates/liltwire-matchmaking",
+    "crates/liltwire-leaderboard",
+    "crates/liltwire-trust",
+    "crates/liltwire-moderation",
+    "crates/liltwire-ops",
+    "crates/liltwire-eventbus",
+    "crates/liltwire-progression",
+    "crates/liltwire-mailbox",
+    "crates/liltwire-scheduler",
+    "crates/liltwire-flags",
+    "crates/liltwire-protocol",
+    "crates/liltwire-analytics",
+    "crates/liltwire-api",
     "crates/liltwire",
     "crates/liltwire-adapters",
     "crates/liltwire-app",
@@ -22,6 +37,21 @@ rust-version = "1.100.1"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+liltwire-profile = { path = "crates/liltwire-profile", default-features = false }
+liltwire-economy = { path = "crates/liltwire-economy", default-features = false }
+liltwire-matchmaking = { path = "crates/liltwire-matchmaking", default-features = false }
+liltwire-leaderboard = { path = "crates/liltwire-leaderboard", default-features = false }
+liltwire-trust = { path = "crates/liltwire-trust", default-features = false }
+liltwire-moderation = { path = "crates/liltwire-moderation", default-features = false }
+liltwire-ops = { path = "crates/liltwire-ops", default-features = false }
+liltwire-eventbus = { path = "crates/liltwire-eventbus", default-features = false }
+liltwire-progression = { path = "crates/liltwire-progression", default-features = false }
+liltwire-mailbox = { path = "crates/liltwire-mailbox", default-features = false }
+liltwire-scheduler = { path = "crates/liltwire-scheduler", default-features = false }
+liltwire-flags = { path = "crates/liltwire-flags", default-features = false }
+liltwire-protocol = { path = "crates/liltwire-protocol", default-features = false }
+liltwire-analytics = { path = "crates/liltwire-analytics", default-features = false }
+liltwire-api = { path = "crates/liltwire-api", default-features = false }
 liltwire = { path = "crates/liltwire", version = "=0.1.0-beta.1", default-features = false }
 liltwire-adapters = { path = "crates/liltwire-adapters", default-features = false }
 liltwire-cluster = { path = "crates/liltwire-cluster" }
@@ -83,6 +113,7 @@ serde_json = "1"
 sha2 = "0.11"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs"] }
 subtle = "2.6"
+proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", features = ["full", "visit"] }
 tempfile = "3"
 tokio = { version = "1.54.2", default-features = false }

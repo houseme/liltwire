@@ -119,3 +119,7 @@ cargo test --locked -p liltwire-cli --test table
 ```
 
 [Initialization tests](tests/init.rs) check layout, both guides, framework validation and credentials. [Scaffolding tests](tests/scaffold.rs) check conflicting declarations, preservation of edits and path handling. [Table tests](tests/table.rs) exercise binary round trips and corrupted input. [Deployment tests](src/deploy.rs) check the generated manifests without starting containers.
+
+## Check business modules and generate an SDK
+
+In the generated project, run `cargo +stable test --features profile` to exercise ticket login and the profile route. With the installed CLI, run `liltwire protocol src ../game-sdk --version 1`. Keep output outside the input tree. Supply the static declarations for one application. Routes mounted from dependencies require their own source input.

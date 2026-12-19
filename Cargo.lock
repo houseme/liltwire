@@ -1960,6 +1960,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "liltwire-analytics"
+version = "0.1.0-beta.1"
+dependencies = [
+ "blake3",
+ "crossbeam-channel",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "liltwire-api"
+version = "0.1.0-beta.1"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "liltwire-gateway",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "liltwire-app"
 version = "0.1.0-beta.1"
 dependencies = [
@@ -1968,15 +1993,30 @@ dependencies = [
  "futures-util",
  "liltwire",
  "liltwire-adapters",
+ "liltwire-analytics",
+ "liltwire-api",
  "liltwire-cluster",
+ "liltwire-economy",
+ "liltwire-eventbus",
+ "liltwire-flags",
  "liltwire-game",
  "liltwire-gateway",
+ "liltwire-leaderboard",
+ "liltwire-mailbox",
+ "liltwire-matchmaking",
+ "liltwire-moderation",
  "liltwire-observability",
+ "liltwire-ops",
+ "liltwire-profile",
+ "liltwire-progression",
  "liltwire-providers",
+ "liltwire-scheduler",
  "liltwire-storage",
  "liltwire-tables",
+ "liltwire-trust",
  "postcard",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -1990,6 +2030,7 @@ name = "liltwire-cli"
 version = "0.1.0-beta.1"
 dependencies = [
  "getrandom 0.4.4",
+ "liltwire-protocol",
  "liltwire-tables",
  "syn 2.0.119",
  "tempfile",
@@ -2007,6 +2048,52 @@ dependencies = [
  "serde",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "liltwire-economy"
+version = "0.1.0-beta.1"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "liltwire-adapters",
+ "liltwire-profile",
+ "liltwire-storage",
+ "postcard",
+ "serde",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "liltwire-eventbus"
+version = "0.1.0-beta.1"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "liltwire",
+ "liltwire-adapters",
+ "liltwire-cluster",
+ "liltwire-profile",
+ "postcard",
+ "serde",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "liltwire-flags"
+version = "0.1.0-beta.1"
+dependencies = [
+ "blake3",
+ "reqwest 0.13.5",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml",
 ]
 
 [[package]]
@@ -2048,6 +2135,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "liltwire-leaderboard"
+version = "0.1.0-beta.1"
+dependencies = [
+ "liltwire-economy",
+ "liltwire-profile",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "liltwire-logging"
 version = "0.1.0-beta.1"
 dependencies = [
@@ -2056,6 +2153,47 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "liltwire-mailbox"
+version = "0.1.0-beta.1"
+dependencies = [
+ "liltwire-adapters",
+ "liltwire-economy",
+ "liltwire-profile",
+ "postcard",
+ "serde",
+ "tokio",
+]
+
+[[package]]
+name = "liltwire-matchmaking"
+version = "0.1.0-beta.1"
+dependencies = [
+ "async-trait",
+ "liltwire",
+ "liltwire-cluster",
+ "liltwire-game",
+ "liltwire-storage",
+ "postcard",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "liltwire-moderation"
+version = "0.1.0-beta.1"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "liltwire-adapters",
+ "liltwire-profile",
+ "postcard",
+ "serde",
+ "tokio",
 ]
 
 [[package]]
@@ -2080,6 +2218,65 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "url",
+]
+
+[[package]]
+name = "liltwire-ops"
+version = "0.1.0-beta.1"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "liltwire-economy",
+ "liltwire-mailbox",
+ "liltwire-moderation",
+ "liltwire-profile",
+ "liltwire-storage",
+ "liltwire-trust",
+ "postcard",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "liltwire-profile"
+version = "0.1.0-beta.1"
+dependencies = [
+ "liltwire-storage",
+ "postcard",
+ "serde",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "liltwire-progression"
+version = "0.1.0-beta.1"
+dependencies = [
+ "async-trait",
+ "liltwire-economy",
+ "liltwire-eventbus",
+ "liltwire-profile",
+ "serde",
+ "tokio",
+]
+
+[[package]]
+name = "liltwire-protocol"
+version = "0.1.0-beta.1"
+dependencies = [
+ "blake3",
+ "postcard",
+ "proc-macro2",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+ "tempfile",
 ]
 
 [[package]]
@@ -2121,6 +2318,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "liltwire-scheduler"
+version = "0.1.0-beta.1"
+dependencies = [
+ "async-trait",
+ "jiff",
+ "liltwire-economy",
+ "liltwire-game",
+ "liltwire-profile",
+ "postcard",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "liltwire-storage"
 version = "0.1.0-beta.1"
 dependencies = [
@@ -2152,6 +2366,18 @@ dependencies = [
  "rayon",
  "rust_xlsxwriter",
  "tempfile",
+]
+
+[[package]]
+name = "liltwire-trust"
+version = "0.1.0-beta.1"
+dependencies = [
+ "blake3",
+ "liltwire-profile",
+ "postcard",
+ "serde",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

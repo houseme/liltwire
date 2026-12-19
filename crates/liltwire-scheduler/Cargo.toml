@@ -1,0 +1,29 @@
+[package]
+name = "liltwire-scheduler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+[dependencies]
+jiff = { workspace = true, features = ["tzdb-zoneinfo"] }
+tokio = { workspace = true, features = ["macros","time","sync"] }
+tokio-util.workspace = true
+async-trait.workspace = true
+liltwire-profile.workspace = true
+liltwire-game.workspace = true
+liltwire-economy.workspace = true
+tracing.workspace = true
+serde.workspace = true
+postcard.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features=["rt","test-util"] }
+tempfile.workspace = true

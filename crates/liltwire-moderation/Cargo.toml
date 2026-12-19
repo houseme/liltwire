@@ -1,0 +1,28 @@
+[package]
+name = "liltwire-moderation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+postgres = ["liltwire-profile/postgres"]
+mysql = ["liltwire-profile/mysql"]
+redis = ["liltwire-profile/redis"]
+fjall = ["liltwire-profile/fjall"]
+
+[dependencies]
+liltwire-profile.workspace = true
+serde.workspace = true
+async-trait.workspace = true
+liltwire-adapters.workspace = true
+postcard.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }

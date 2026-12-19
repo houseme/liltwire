@@ -201,3 +201,11 @@ cargo +stable doc --locked -p liltwire-app --all-features --no-deps
 [框架测试](tests/framework.rs) 覆盖内存连接、实际回环端口、编码边界和分离部署。[中间件测试](tests/middleware.rs) 覆盖过滤顺序、取消与生命周期。[配置测试](tests/config.rs) 覆盖规则更新和订阅关闭。[跨区测试](tests/realm_world.rs) 覆盖迁移期间的归属校验。网络测试需要本机回环监听权限。
 
 设计参考了 Elura 的[快速开始](https://elura.rustyspottedcat.dev/zh/guide/quick-start)、[World 模块注册](https://github.com/Arion-Dsh/elura/blob/main/crates/elura-world/src/module.rs)、[单进程组装](https://github.com/Arion-Dsh/elura/blob/main/crates/elura-monolith/src/lib.rs)和[业务测试入口](https://github.com/Arion-Dsh/elura/blob/main/crates/elura-world/src/testing.rs)。Liltwire 使用自己的登录、分帧和 Gateway 上游协议，两者的线协议不兼容。
+
+## 可选业务路由
+
+在票据 World 调用 `.mount(profile_store)?` 注册 `profile.get`（60001）。启用 `api` 后改用 `.mount(services.clone())?`，其中 services 为 `Arc<business::Services>`，额外注册 `mail.claim`（60002）和 `leaderboard.page`（60003）。两种入口共用同一个档案路由，选择其一。分数视图仅含角色三元组和分数。每个服务实例使用独立榜单授权范围。
+
+[HTTP 适配器](../liltwire-api/README.zh-CN.md)使用同一组服务。宿主实现 `Authorize`，在每次请求核对账号代次与处罚。启用 `moderation` 后向 WorldBuilder 的 `moderation` 传入服务，并在 GatewayAdapters.admission 添加相同服务。IP 由网关检查，设备由签发方校验。对在线账号执行撤销时同步提高所有签发方的最低代次。参考[跨通道测试](tests/business.rs)。
+
+性能示例用 release 构建运行 `dispatch_perf`，以及启用 `matchmaking,economy,eventbus` 的 `business_perf`。后者只测内存队列与账本，无法推算外部数据库或公网容量。

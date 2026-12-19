@@ -1,0 +1,25 @@
+[package]
+name = "liltwire-flags"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+http = ["dep:reqwest"]
+
+[dependencies]
+serde.workspace = true
+blake3.workspace = true
+toml.workspace = true
+reqwest = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["time", "fs", "io-util"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt","macros","test-util","net"] }
+tempfile.workspace = true

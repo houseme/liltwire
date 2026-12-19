@@ -264,3 +264,23 @@ async fn two_players_share_authoritative_state() -> io::Result<()> {
     owner.await.map_err(io::Error::other)?;
     Ok(())
 }
+
+/// Integration fixture for an opt-in domain module. The sample players.key
+/// verifier used by the encounter carries no account or realm information.
+#[cfg(all(test, feature = "profile"))]
+#[tokio::test]
+async fn authenticated_character_profile() -> io::Result<()> {
+    use liltwire_app::{business::GetProfile, profile::{Profile, ProfileStore}};
+    let store = ProfileStore::memory();
+    assert!(store.put_compare_and_swap(None, &Profile::new((1, 1, 7), 9, 1)?).await?);
+    let world = World::ticketed(1, TicketPolicy::default())
+        .mount(store)?
+        .build(4, Duration::from_secs(5))?;
+    let ticket = world.issue_login(Identity {
+        region_id: 1, realm_id: 1, user_id: 7, account_id: 9, generation: 1,
+    }, 0)?;
+    let mut client = world.local_client(ticket.as_bytes()).await?;
+    assert_eq!(client.call::<GetProfile>(()).await?.player, 7);
+    client.logout().await?;
+    world.stop().await
+}

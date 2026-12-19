@@ -637,7 +637,11 @@ impl World {
         let login = timeout(DEADLINE, async {
             loop {
                 match peer.recv().await? {
-                    Some(Message::Data(login)) => return io::Result::Ok(login),
+                    Some(Message::Data(login)) => {
+                        #[cfg(feature = "moderation")]
+                        self.check_moderation(&login).await?;
+                        return io::Result::Ok(login);
+                    }
                     Some(Message::Freeze) => peer.reject_freeze().await?,
                     _ => return Err(ErrorKind::InvalidData.into()),
                 }

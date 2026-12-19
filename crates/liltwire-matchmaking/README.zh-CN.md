@@ -1,0 +1,28 @@
+# liltwire-matchmaking
+
+[English](README.md) · [示例与测试](tests/matchmaking.rs)
+
+每个区服使用单写者 Matchmaker。宿主先验证组队及玩家归属，再传入 MatchRequest，成员由 (region, realm, user) 和首选位置组成。模式号非零，分数从权威存储读取。
+
+```toml
+revision = 1
+positions = [1, 2, 2, 3]
+tiers = [0, 1200, 1500, 1800]
+initial_gap = 50
+expand_per_second = 10
+relax_seconds = 20
+expire_seconds = 60
+```
+
+用 RatingPolicy::parse 解析配置，在下一次轮询前通过 publish 发布更高版本。座位数保持不变。tiers 指展示段位的下界。队伍分数取入队时成员评分的算术平均值向下取整。以模式中最早等待的队伍为基准，按到达顺序贪心选择完整队伍，分差上限随等待秒数线性扩大。到达 relax_seconds 后解除位置和分差限制。过期时间在入队时固定。大队伍可能因人数无法凑齐而等待，按实际等待时间和分差调参。
+
+1. 全队进入 Lobby，部分失败则撤销已入队成员。取消对整个队伍生效。
+2. 宿主提供全局唯一房间号并执行 poll。人数不足继续等待，房间满则返回 WouldBlock 并保留有效票据。选中成员进入保留模式 0，由 Lobby 分配本地房间，内部保存房间号映射。
+3. 保留 MatchResult，调用 assign 请求集群 Client 分配归属，校验 owner 后启动。结果不明时用新连接查询原房号。目录释放后再关闭本地房间。队列不跨重启保存，宿主需确保玩家只由一个实例匹配。
+4. 对局结束后按每个玩家递增的结果号调用 RatingStore::record。Elo 期望值为 1 / (1 + 10 ^ ((对手分 − 本人分) / 400))，K = 32，变化量四舍五入。CAS 竞争最多尝试八次，最近结果号可重放，旧号拒绝，重试必须使用原参数。多人结算由宿主协调。
+
+默认 MemoryRatings 仅在内存保存。启用 fjall、postgres、mysql 或 redis 后可传入共享 Database，按 rating:{region}:{realm}:{user} 键存 Postcard 数据。入队与结算在同步游戏 tick 之外执行。
+
+```sh
+cargo +stable test --locked -p liltwire-matchmaking --features fjall
+```
