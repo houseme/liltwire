@@ -89,6 +89,8 @@ Invalid plain payload lengths return `InvalidInput` before reserving a slot. Cal
 - [Legacy interoperability](src/legacy.rs) requires a host-supplied initial key and verified key exchange. Queue the server reply with `reply_and_switch` and apply the verified key with `adopt_key` on the client. Reserve this protocol for existing clients.
 - [Codec](src/codec.rs) requires agreement on both ends. `Compression::Auto` tries LZMA2 starting at 256 bytes and keeps it only when smaller. Budget 20 envelope bytes plus any transport prefix. CRC32C detects accidental corruption. Keep credentials separate from compressed user data and move large encodes and decodes to blocking workers.
 
+For compressed payloads, the decoder first checks the envelope and the configured length limit. It starts with at most 64 KiB of output and grows as decoded data arrives. Keep the configured limit within your memory budget even when using compression.
+
 ## Verify changes
 
 ```sh

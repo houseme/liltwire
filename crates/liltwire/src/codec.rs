@@ -51,7 +51,14 @@ impl Codec {
         }
         let compress =
             mode == Compression::Lzma2 || (mode == Compression::Auto && data.len() >= 256);
-        let mut output = vec![0; HEADER];
+        let mut output = Vec::new();
+        if !compress {
+            // Leave space for the trailing CRC as well as the payload.
+            output
+                .try_reserve_exact(data.len() + OVERHEAD)
+                .map_err(io::Error::other)?;
+        }
+        output.resize(HEADER, 0);
         if compress {
             let mut options = Lzma2Options::with_preset(0);
             options.lzma_options.dict_size = DICT;
@@ -99,9 +106,15 @@ impl Codec {
         } else {
             let mut reader = Lzma2Reader::new_mem_limit(body, DICT, 1024, None)?;
             let mut out = Vec::new();
-            out.try_reserve_exact(len).map_err(io::Error::other)?;
-            out.resize(len, 0);
-            reader.read_exact(&mut out)?;
+            // The CRC covers corruption, not the truth of the advertised size.
+            // Require actual output before growing past the first 64 KiB.
+            while out.len() < len {
+                let start = out.len();
+                let chunk = (len - start).min(start.max(64 * 1024));
+                out.try_reserve_exact(chunk).map_err(io::Error::other)?;
+                out.resize(start + chunk, 0);
+                reader.read_exact(&mut out[start..])?;
+            }
             if reader.read(&mut [0])? != 0 || !reader.into_inner().is_empty() {
                 return Err(ErrorKind::InvalidData.into());
             }

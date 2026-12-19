@@ -64,3 +64,22 @@ fn corrupt_truncated_oversized_and_trailing_payloads_fail() {
         assert!(codec.decode(&changed).is_err());
     }
 }
+
+#[test]
+fn compressed_growth_boundaries_and_inconsistent_header() -> std::io::Result<()> {
+    let codec = Codec::new(64 * 1024 * 1024)?;
+    for len in [65535, 65536, 65537, 131072, 131073, 1024 * 1024 + 1] {
+        let data = vec![0x5a; len];
+        let wire = codec.encode(&data, Compression::Auto)?;
+        assert_eq!(codec.decode(&wire)?.as_ref(), data);
+    }
+    let mut truncated = codec.encode(b"tiny", Compression::Lzma2)?;
+    truncated.truncate(truncated.len() - 4);
+    truncated[8..12].copy_from_slice(&(64u32 * 1024 * 1024).to_le_bytes());
+    truncated.extend_from_slice(&crc32c(&truncated).to_le_bytes());
+    assert_eq!(
+        codec.decode(&truncated).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    Ok(())
+}
