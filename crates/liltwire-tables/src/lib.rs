@@ -186,6 +186,30 @@ impl Table {
             .columns
             .get(column)
             .ok_or_else(|| invalid(format!("missing column {column}")))?;
+        // Excel game IDs are usually uniformly integral. Keep those inline
+        // rather than allocating a decimal string and an Arc per row.
+        if self
+            .rows()
+            .all(|cells| matches!(cells[col], Cell::Integer(_)))
+        {
+            let mut keys = HashMap::with_capacity(self.len());
+            for (row, cells) in self.rows().enumerate() {
+                let Cell::Integer(key) = cells[col] else {
+                    unreachable!()
+                };
+                if keys.insert(key, row).is_some() {
+                    return Err(invalid(format!(
+                        "{} row {}: duplicate key in {column}",
+                        self.name,
+                        row + 2
+                    )));
+                }
+            }
+            return Ok(RowIndex {
+                table: self.clone(),
+                keys: Keys::Integers(keys),
+            });
+        }
         let mut keys = HashMap::with_capacity(self.len());
         for (row, cells) in self.rows().enumerate() {
             let key = match &cells[col] {
@@ -213,7 +237,7 @@ impl Table {
         // Clone the shared handles so an index can pin only its selected sheet.
         Ok(RowIndex {
             table: self.clone(),
-            keys,
+            keys: Keys::Text(keys),
         })
     }
 }
@@ -221,12 +245,25 @@ impl Table {
 /// An owned index. It shares immutable sheet data and can outlive the workbook.
 pub struct RowIndex {
     table: Table,
-    keys: HashMap<Arc<str>, usize>,
+    keys: Keys,
+}
+enum Keys {
+    Integers(HashMap<i64, usize>),
+    Text(HashMap<Arc<str>, usize>),
 }
 impl RowIndex {
     /// Resolve an exact key to its zero-based data row.
     pub fn row_number(&self, key: &str) -> Option<usize> {
-        self.keys.get(key).copied()
+        match &self.keys {
+            Keys::Text(keys) => keys.get(key).copied(),
+            Keys::Integers(keys) => {
+                // Only accept spellings produced by i64::to_string.
+                match key.as_bytes() {
+                    [b'+', ..] | [b'0', _, ..] | [b'-', b'0', ..] => None,
+                    _ => keys.get(&key.parse::<i64>().ok()?).copied(),
+                }
+            }
+        }
     }
     /// Borrow a cell by key and column. Missing keys or columns return `None`.
     pub fn get(&self, key: &str, column: &str) -> Option<&Cell> {

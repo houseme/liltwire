@@ -172,3 +172,53 @@ fn stale_candidate_frees_the_pending_slot_without_replacing_the_live_value() -> 
     assert_eq!(*pinned, "live");
     Ok(())
 }
+
+#[test]
+fn integer_indexes_accept_only_canonical_decimal_spellings() -> io::Result<()> {
+    let numbers = [i64::MIN, -32, -1, 0, 1, 32, i64::MAX];
+    let sheet = Table::new("keys", vec!["id".into()], numbers.map(Cell::Integer).into())?;
+    let index = sheet.index_by("id")?;
+    for (row, id) in numbers.iter().enumerate() {
+        assert_eq!(index.row_number(&id.to_string()), Some(row));
+    }
+    for not_a_key in [
+        "",
+        " 1",
+        "1 ",
+        "-0",
+        "00",
+        "+1",
+        "01",
+        "-01",
+        "-032",
+        "1.0",
+        "9223372036854775808",
+        "-9223372036854775809",
+    ] {
+        assert_eq!(index.row_number(not_a_key), None, "{not_a_key}");
+    }
+    let duplicates = Table::new("keys", vec!["id".into()], vec![Cell::Integer(-32); 2])?;
+    assert!(duplicates.index_by("id").is_err());
+    Ok(())
+}
+
+#[test]
+fn mixed_indexes_preserve_noncanonical_number_strings() -> io::Result<()> {
+    let mut values = vec![Cell::Integer(0), Cell::Integer(-1)];
+    let spellings = ["00", "+0", "-0", "-01", "9223372036854775808", "0 ", "货币"];
+    values.extend(spellings.map(|s| Cell::Text(s.into())));
+    for i in 1..=1024 {
+        values.push(Cell::Text(format!("item-{i}").into()));
+        values.push(Cell::Text(i.to_string().into()));
+    }
+    let loaded = Table::new("inventory", vec!["id".into()], values)?.index_by("id")?;
+    for (i, key) in spellings.iter().enumerate() {
+        assert_eq!(loaded.row_number(key), Some(i + 2));
+    }
+    for i in 1..=1024 {
+        let row = spellings.len() + i * 2;
+        assert_eq!(loaded.row_number(&format!("item-{i}")), Some(row));
+        assert_eq!(loaded.row_number(&i.to_string()), Some(row + 1));
+    }
+    Ok(())
+}
