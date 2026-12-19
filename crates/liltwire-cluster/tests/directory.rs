@@ -166,6 +166,45 @@ async fn prepare_expiry_and_lease_expiry_release_reserved_capacity() -> io::Resu
 }
 
 #[tokio::test]
+async fn renewed_nodes_and_replaced_transfers_keep_their_own_deadlines() -> io::Result<()> {
+    let directory = Coordinator::new(Limits {
+        lease_duration: Duration::from_secs(30),
+        transfer_timeout: Duration::from_secs(20),
+        ..Limits::default()
+    })?;
+    let mut source = node(&directory, 1, 2).await?;
+    let first = source.assign(1).await?;
+    let second = source.assign(2).await?;
+    let mut target = node(&directory, 2, 2).await?;
+    let cancelled = source.prepare(first, 2).await?;
+    let committed = source.prepare(second, 2).await?;
+    target.ready(committed).await?;
+    source.commit(committed).await?;
+    source.abort(cancelled).await?;
+
+    advance_seconds(15).await;
+    source.heartbeat().await?;
+    target.heartbeat().await?;
+    let replacement = source.prepare(first, 2).await?;
+    advance_seconds(16).await;
+    // Both original reservations and both original node deadlines have passed.
+    target.ready(replacement).await?;
+    assert_eq!(source.lookup(1).await.unwrap_err().kind(), WouldBlock);
+    target.check(committed.to).await?;
+    advance_seconds(5).await;
+    assert_eq!(
+        source.commit(replacement).await.unwrap_err().kind(),
+        NotFound
+    );
+    source.check(first).await?;
+    let retry = source.prepare(first, 2).await?;
+    target.ready(retry).await?;
+    assert_eq!(source.commit(retry).await?, retry.to);
+    assert_eq!(target.assign(3).await?.node, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn per_epoch_mail_is_bounded_deduplicated_and_acknowledged_in_order() -> io::Result<()> {
     let directory = Coordinator::new(Limits {
         messages_per_room: 2,

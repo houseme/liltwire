@@ -2,7 +2,7 @@
 //! drives expiry and admission for each request, including a fresh registration.
 
 use super::{Delivery, Failure, Failure::*, Limits, Owner, Reply, Request, Transfer};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tokio::time::Instant;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -54,6 +54,10 @@ pub(super) struct Directory {
     nodes: BTreeMap<u64, Node>,
     rooms: BTreeMap<u64, Room>,
     pending: BTreeMap<u64, Reservation>,
+    // One deadline per live node and per pending transfer. No tombstones on
+    // renew, commit or abort, even if a node or room ID is reused immediately.
+    node_deadlines: BTreeSet<(Instant, u64)>,
+    transfer_deadlines: BTreeSet<(Instant, u64)>,
 }
 
 impl Directory {
@@ -66,6 +70,8 @@ impl Directory {
             nodes: BTreeMap::new(),
             rooms: BTreeMap::new(),
             pending: BTreeMap::new(),
+            node_deadlines: BTreeSet::new(),
+            transfer_deadlines: BTreeSet::new(),
         }
     }
 
@@ -85,18 +91,39 @@ impl Directory {
     // Live room slots remain occupied while the target reserves its slot.
     // Expiry invalidates the exact lease before a node ID can be reused.
     fn expire(&mut self, now: Instant) {
-        self.nodes.retain(|_, node| node.expires > now);
-        // Keep expired rooms and their mail for inspection. Only the pending
-        // destination charge is refundable while the source still owns the room.
-        self.pending.retain(|_, p| {
-            if !self.nodes.contains_key(&p.transfer.from.node) || now >= p.expires {
+        // Return timed-out reservations while both node records still exist.
+        while let Some(&(at, room)) = self.transfer_deadlines.first() {
+            if at > now {
+                break;
+            }
+            self.transfer_deadlines.pop_first();
+            let reservation = self.pending.remove(&room).expect("indexed reservation");
+            self.nodes.get_mut(&reservation.target.node).unwrap().used -= 1;
+        }
+        let before = self.nodes.len();
+        while let Some(&(at, node)) = self.node_deadlines.first() {
+            if at > now {
+                break;
+            }
+            self.node_deadlines.pop_first();
+            self.nodes.remove(&node);
+        }
+        // Only a lost lease can invalidate a reservation before its deadline.
+        // Keep expired rooms and their mail for inspection and recovery.
+        if self.nodes.len() != before {
+            self.pending.retain(|room, p| {
+                if self.nodes.contains_key(&p.transfer.from.node)
+                    && self.nodes.contains_key(&p.target.node)
+                {
+                    return true;
+                }
+                self.transfer_deadlines.remove(&(p.expires, *room));
                 if let Some(node) = self.nodes.get_mut(&p.target.node) {
                     node.used -= 1;
                 }
-                return false;
-            }
-            self.nodes.contains_key(&p.target.node)
-        });
+                false
+            });
+        }
     }
 
     fn active(&self, id: u64) -> Result<&Room, Failure> {
@@ -148,6 +175,7 @@ impl Directory {
                 id: self.serial()?,
             };
             *deadline = now + self.limits.lease_duration;
+            self.node_deadlines.insert((*deadline, node));
             self.nodes.insert(
                 node,
                 Node {
@@ -166,8 +194,11 @@ impl Directory {
         match request {
             Request::Register(..) => return Err(Duplicate),
             Request::Heartbeat => {
+                let node = self.nodes.get_mut(&caller.node).unwrap();
+                self.node_deadlines.remove(&(node.expires, caller.node));
                 *deadline = now + self.limits.lease_duration;
-                self.nodes.get_mut(&caller.node).unwrap().expires = *deadline;
+                node.expires = *deadline;
+                self.node_deadlines.insert((*deadline, caller.node));
             }
             Request::Assign(room) => {
                 if room == 0 {
@@ -233,12 +264,14 @@ impl Directory {
                 };
                 let transfer = Transfer { from, to };
                 self.nodes.get_mut(&target).unwrap().used += 1;
+                let expires = now + self.limits.transfer_timeout;
+                self.transfer_deadlines.insert((expires, from.room));
                 self.pending.insert(
                     from.room,
                     Reservation {
                         transfer,
                         target: lease,
-                        expires: now + self.limits.transfer_timeout,
+                        expires,
                         ready: false,
                     },
                 );
@@ -258,20 +291,22 @@ impl Directory {
                 if pending.transfer != t || caller != self.rooms[&t.from.room].holder {
                     return Err(Stale);
                 }
-                if matches!(request, Request::Commit(_)) {
-                    if !pending.ready {
-                        return Err(Busy);
-                    }
+                let commit = matches!(request, Request::Commit(_));
+                if commit && !pending.ready {
+                    return Err(Busy);
+                }
+                self.transfer_deadlines
+                    .remove(&(pending.expires, t.from.room));
+                let pending = self.pending.remove(&t.from.room).unwrap();
+                if commit {
                     // The destination already paid for its slot in prepare.
                     // Only a commit replaces the generation's deduplication state.
                     self.rooms
                         .insert(t.from.room, Room::new(t.to, pending.target));
                     self.nodes.get_mut(&caller.node).unwrap().used -= 1;
-                    self.pending.remove(&t.from.room);
                     return Ok(Reply::Owner(t.to));
                 }
                 self.nodes.get_mut(&t.to.node).unwrap().used -= 1;
-                self.pending.remove(&t.from.room);
             }
             Request::Recover(old) => {
                 let room = self.rooms.get(&old.room).ok_or(Missing)?;
@@ -326,7 +361,8 @@ impl Directory {
                 let room = self.rooms.get_mut(&owner.room).unwrap();
                 // Keep sequence history bounded under node churn without
                 // discarding previously accepted deliveries from expired senders.
-                if room.seen.len() >= self.limits.max_nodes {
+                if room.seen.len() >= self.limits.max_nodes && !room.seen.contains_key(&caller.node)
+                {
                     room.seen.retain(|node, (lease, _)| {
                         self.nodes.get(node).is_some_and(|n| n.lease.id == *lease)
                     });
