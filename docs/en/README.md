@@ -10,6 +10,48 @@ Two players join the same match. How can each see different targets and only the
 | Send a view to each player | [`authenticated::serve_with_view`](../../crates/liltwire-gateway/src/authenticated.rs) | One immutable room snapshot produces different visible entities and private fields for each player |
 | Inspect backend capacity | [`backends [NAME]`](../../crates/liltwire-gateway/src/main.rs) and [`Gateway::backend_stats`](../../crates/liltwire-gateway/src/discovery.rs) | Distinguish free slots, admission eligibility, circuit state and retirement |
 
+## Session routing and implementation scope
+
+These paths cover the tasks in Elura's [architecture](https://elura.rustyspottedcat.dev/zh/concepts/architecture), [sessions and routing](https://elura.rustyspottedcat.dev/zh/concepts/sessions-and-routing) and [guides](https://elura.rustyspottedcat.dev/zh/guides/). Liltwire uses its own framing, nonzero `u16` command IDs and Postcard payloads. Elura's ELR2, Protobuf commands and C++ and C# clients require protocol adaptation.
+
+| Goal | Implementation | Integration requirements and remaining work |
+| --- | --- | --- |
+| Login and reconnect | The [ticket registry](../../crates/liltwire-gateway/src/identity/tickets.rs) binds an account, region, realm, character and account generation. Login, resume and renewal have distinct validation rules | Opt in with `World::ticketed`. The issuer stores digests of random grants. After restart, restore account floors from trusted storage and require fresh login. The host supplies HTTP access and refresh tokens |
+| Presence, duplicate logins and pushes | [GatewayAdapters](../../crates/liltwire-app/src/infrastructure.rs) supports leases, capacity, replay protection, pushes and kicks. The [directory](../../crates/liltwire-adapters/src/online.rs) counts sessions and distinct characters separately | Share the directory, replay store and messaging across replicas. The directory can allow multiple sessions. One World keeps a single writer for each character. Reconcile close events with live generations |
+| Routing and room ownership | A [route table](../../crates/liltwire-gateway/src/routing.rs) checks the exact group, then route 0 in the same region and realm only if that group is absent. [Authority](../../crates/liltwire-app/src/authority.rs) checks the room lease before dispatch | Each connection uses one upstream. Explicitly empty groups, unavailable instances and failed placements cannot redirect a session. Fence external commits by room epoch |
+| Realtime simulation | Combine [input recovery](../../crates/liltwire-game/src/netcode/input.rs), [fixed steps](../../crates/liltwire-game/src/simulation.rs), [observer views](../../crates/liltwire-game/src/netcode.rs), [interpolation and predicted entities](../../crates/liltwire-game/src/netcode/presentation.rs) and [link simulation](../../crates/liltwire-game/src/net_sim.rs) | Input ACKs track receipt. Schedule by target tick and reconcile predictions against applied progress. Request a full view on a missing base. The replica does not buffer future patches across gaps |
+| Operations | [Probes and metrics](../../crates/liltwire-app/src/server.rs), [registration and discovery](../../crates/liltwire-adapters/src/discovery.rs) and [deployment templates](../../tools/liltwire-cli/templates/deploy/DEPLOY.md) | Development runners bind to loopback. Protect the private link, isolate admin listeners and rehearse cross-host failure. The host provides application HTTP endpoints and audited administrative writes |
+
+### Route the same character ID in two realms
+
+1. Verify the account, character and room membership before calling `World::issue_login`. When using the cluster directory, `Authority::ticketed_world` rejects a policy for a different realm.
+2. Enable `liltwire-app/adapters`. Bind a fixed snapshot, service route and verifier with `Server::gateway_with_routes`. The verifier can call the issuer's `World::verify_ticket` on the complete first frame. A separate process needs an authenticated lookup channel. Derive region and realm from the verified identity and keep backend names out of client input.
+3. The gateway checks the route before reserving a replay key and checks availability again at admission. The World validates and spends the original ticket. Route process-local tickets to their unique issuer. A shared replay store cannot replicate tickets or game state to a second World.
+4. Schedule client heartbeats and ticket renewals explicitly. The default ticketed World allows 90 seconds of inactivity. Login and reconnect tickets last 60 and 1,800 seconds respectively. Renewal preserves writer generation and input sequence. Resume requires the same player and room, a newer generation and a nondecreasing sequence. Changing rooms requires fresh login.
+
+The [two-realm test](../../crates/liltwire-app/tests/scoped_gateway.rs) routes character 5 to rooms 101 and 102 across login, renewal and reconnect. The [migration test](../../crates/liltwire-app/tests/realm_world.rs) exercises an existing connection whose original World lost its lease.
+
+```sh
+cargo +stable test --locked -p liltwire-app --features adapters --test scoped_gateway --test session_transport --test session_events --test realm_world
+cargo +stable test --locked -p liltwire-gateway --test tickets --test routing
+cargo +stable run --locked -p liltwire-game --example input_stream
+cargo +stable run --locked -p liltwire-game --example interpolation
+cargo +stable run --locked -p liltwire-game --example weak_link
+```
+
+## Trace a slow player command
+
+First run the [ticketed Gateway example](../../crates/liltwire-app/examples/adapter_gateway.rs). It checks login, typed push delivery and directory cleanup on logout. Then run the [dispatch isolation tests](../../crates/liltwire-app/tests/dispatch_isolation.rs) to distinguish a slow handler from shared capacity pressure.
+
+```sh
+cargo +stable run --locked -p liltwire-app --features adapters --example adapter_gateway
+cargo +stable test --locked -p liltwire-app --test dispatch_isolation
+```
+
+A reconnect waits for any previous command by the same player. Different players use independent locks and share 64 execution permits per World. The five-second command budget includes both waits. Compare `liltwire_world_timeouts_total` with `liltwire_world_panics_total` before retrying. An admitted command may have changed external state even if the client received no reply.
+
+To isolate other costs, measure [presence and outbox work](../../crates/liltwire-adapters/README.md#measure-local-performance), [directory checks during transfers](../../crates/liltwire-cluster/README.md#measure-local-performance) or [table indexing and decoding](../../crates/liltwire-tables/README.md#measure-local-performance). Compare repeated release runs on the same host with the same inputs. These local operations do not measure concurrent player capacity.
+
 ## From matchmaking to the client
 
 ```mermaid

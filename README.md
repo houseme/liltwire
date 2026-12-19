@@ -31,6 +31,16 @@ Stop the monolith with Ctrl+C before switching modes. In two terminals in the ga
 
 The project points to a local checkout of `liltwire-app`. Keep that path valid if you move either directory. The generated `config/players.key` contains two development credentials and is ignored by Git. After cloning a generated game, use `liltwire dev-keys --dir .` with the [installed CLI](tools/liltwire-cli/README.md) to recreate missing keys.
 
+## Follow a ticket through the Gateway
+
+Run the [standalone example](crates/liltwire-app/examples/adapter_gateway.rs) from the repository root. It starts a World and a Gateway on temporary loopback ports, using an in-memory directory and bus. No generated project or external service is needed.
+
+```sh
+cargo +stable run --locked -p liltwire-app --features adapters --example adapter_gateway
+```
+
+Expect `room=42 queued=1 players=1 sessions=1`. The client verifies the typed push and logs out. The example then checks that no session remains registered. For scoped placement and failure handling, see [session routing](docs/en/README.md#session-routing-and-implementation-scope).
+
 ## Workspace guide
 
 | Package | Start here to… |

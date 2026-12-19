@@ -31,6 +31,16 @@ cargo +stable run --bin play -- 2
 
 生成的项目以本地路径引用 `liltwire-app`。移动任一目录时请同步更新依赖路径。`config/players.key` 保存两个仅用于开发的凭据，已从 Git 排除。克隆生成项目后，可以用[已安装的 CLI](tools/liltwire-cli/README.zh-CN.md) 运行 `liltwire dev-keys --dir .` 补建缺失的凭据。
 
+## 验证票据登录与网关推送
+
+在仓库根目录运行[独立示例](crates/liltwire-app/examples/adapter_gateway.rs)。它在临时回环端口启动 World 和 Gateway，使用内存目录与消息总线，无需生成游戏项目或启动外部服务。
+
+```sh
+cargo +stable run --locked -p liltwire-app --features adapters --example adapter_gateway
+```
+
+预期输出为 `room=42 queued=1 players=1 sessions=1`。客户端校验类型化推送后登出，示例随后检查目录中的会话数是否归零。多区服归属与失败处理见[会话路由](docs/zh/README.md#会话路由与实现范围)。
+
 ## 工作区导航
 
 | 项目 | 用途 |

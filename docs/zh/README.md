@@ -10,6 +10,48 @@
 | 按玩家下发状态 | [`authenticated::serve_with_view`](../../crates/liltwire-gateway/src/authenticated.rs) | 同一份房间快照可以生成不同的视野和私有数据 |
 | 检查后端容量 | [`backends [NAME]`](../../crates/liltwire-gateway/src/main.rs) 和 [`Gateway::backend_stats`](../../crates/liltwire-gateway/src/discovery.rs) | 区分尚有空位、可接收新连接、正在熔断和已封停 |
 
+## 会话、路由与实现范围
+
+对照 Elura 的[架构](https://elura.rustyspottedcat.dev/zh/concepts/architecture)、[会话与路由](https://elura.rustyspottedcat.dev/zh/concepts/sessions-and-routing)和[开发指南](https://elura.rustyspottedcat.dev/zh/guides/)，以下按实际调用路径列出 Liltwire 的实现和接入条件。Liltwire 沿用自己的帧格式、非零 `u16` 命令号和 Postcard 消息。Elura 的 ELR2、Protobuf 命令和 C++、C# SDK 不能直接接入。
+
+| 目标 | 可用路径 | 接入条件与缺口 |
+| --- | --- | --- |
+| 登录与重连 | [票据注册表](../../crates/liltwire-gateway/src/identity/tickets.rs)绑定账户、区域、区服、角色和账户代次。登录、重连和在线续票分别校验用途与期限 | 通过 `World::ticketed` 启用。随机票据由签发方保存摘要。重启后须重新登录，并从可信存储恢复账户最低代次。尚无内置 HTTP Access/Refresh Token 服务 |
+| 在线人数、重复登录和推送 | [GatewayAdapters](../../crates/liltwire-app/src/infrastructure.rs) 可配置租约、容量、防重放、推送和踢出。[在线目录](../../crates/liltwire-adapters/src/online.rs)分别统计连接和去重角色 | 多网关需要共享目录、防重放存储和消息通道。目录可允许多连接，单个 World 仍只为每个角色保留一个写入者。关闭事件可能来自旧连接，需按代次对账 |
+| 分区选服与房间归属 | [路由表](../../crates/liltwire-gateway/src/routing.rs)先查同区域同区服的具体路由，缺项才查路由 0。[Authority](../../crates/liltwire-app/src/authority.rs) 在命令执行前核对房间租约 | 每条连接固定一个上游，不能按每条业务命令切换服务池。显式空组、不可用组和指定归属失败都拒绝准入。数据库提交仍须校验房间 epoch |
+| 实时模拟 | [输入流](../../crates/liltwire-game/src/netcode/input.rs)、[固定步长](../../crates/liltwire-game/src/simulation.rs)、[观测视图](../../crates/liltwire-game/src/netcode.rs)、[插值和预测实体](../../crates/liltwire-game/src/netcode/presentation.rs)、[弱网模拟](../../crates/liltwire-game/src/net_sim.rs) 可独立组合 | 输入 ACK 只确认收到。宿主按目标 tick 调度，按实际执行进度纠正预测。视图基线不符时请求全量，尚无连续乱序批次自动补齐 |
+| 运维与部署 | [探针和指标](../../crates/liltwire-app/src/server.rs)、[服务发现与注册](../../crates/liltwire-adapters/src/discovery.rs)、[部署模板](../../tools/liltwire-cli/templates/deploy/DEPLOY.md) | 开发入口仅监听回环。生产还需保护 Gateway 到 World 的链路、隔离管理端口并演练跨机故障。业务 HTTP 路由和可审计的管理写操作由宿主接入 |
+
+### 让同一角色号进入不同区服
+
+1. 登录服务验证身份、角色归属和房间成员资格。用 `World::issue_login` 签发短期授权。使用集群目录时，`Authority::ticketed_world` 会拒绝与房间区服不一致的策略。
+2. 启用 `liltwire-app/adapters`。通过 `Server::gateway_with_routes` 绑定固定路由快照、入口业务路由号和验证器。验证器可以调用签发方的 `World::verify_ticket` 检查完整首帧。跨进程时宿主需提供受保护的查询通道。只有验证成功的身份才能决定区域与区服，客户端不传后端名。
+3. 网关在预留防重放记录前检查路由，在真正接入时再次核对容量和健康状态。World 复核原票据并在准入时消费。进程内票据应指向唯一签发方。共享防重放记录不能把票据或游戏状态复制给另一台 World。
+4. 在客户端主动安排 `heartbeat` 和 `renew_ticket`。默认票据模式空闲期限为 90 秒，登录与重连票据分别有效 60 秒和 1,800 秒。续票不改变写入者代次或输入序号。重连要核对同一玩家和房间、更高的连接代次及不回退的接纳序号。换房需重新登录。
+
+[双区服测试](../../crates/liltwire-app/tests/scoped_gateway.rs)让角色 5 分别进入房间 101 和 102，验证具体路由、默认路由、在线续票和重连。[迁移测试](../../crates/liltwire-app/tests/realm_world.rs)验证原连接仍可到达旧 World 时，过期房主也不能执行命令。
+
+```sh
+cargo +stable test --locked -p liltwire-app --features adapters --test scoped_gateway --test session_transport --test session_events --test realm_world
+cargo +stable test --locked -p liltwire-gateway --test tickets --test routing
+cargo +stable run --locked -p liltwire-game --example input_stream
+cargo +stable run --locked -p liltwire-game --example interpolation
+cargo +stable run --locked -p liltwire-game --example weak_link
+```
+
+## 排查玩家命令延迟
+
+先运行[票据网关示例](../../crates/liltwire-app/examples/adapter_gateway.rs)，验证登录、类型化推送和登出后的目录清理。再运行[调度隔离测试](../../crates/liltwire-app/tests/dispatch_isolation.rs)，区分单个处理器阻塞和共享容量不足。
+
+```sh
+cargo +stable run --locked -p liltwire-app --features adapters --example adapter_gateway
+cargo +stable test --locked -p liltwire-app --test dispatch_isolation
+```
+
+重连后，同一玩家需要等待旧连接正在执行的命令结束。不同玩家分别加锁，共享每个 World 的 64 个执行名额。两次等待都计入 5 秒命令期限。重试前对照 `liltwire_world_timeouts_total` 和 `liltwire_world_panics_total`，并核对已接纳命令的外部写入结果，即使客户端没有收到回复。
+
+要进一步区分开销，可分别测量[在线目录与发件箱](../../crates/liltwire-adapters/README.zh-CN.md#测量本机性能)、[迁移期间的归属检查](../../crates/liltwire-cluster/README.zh-CN.md#测量本机性能)和[配置表索引与解码](../../crates/liltwire-tables/README.zh-CN.md#测量本机性能)。在同一主机上保持输入一致，重复运行 release 版本。以上局部耗时无法直接换算成在线玩家容量。
+
 ## 从匹配到下行
 
 ```mermaid
