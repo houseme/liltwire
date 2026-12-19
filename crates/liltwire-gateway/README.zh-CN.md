@@ -92,7 +92,7 @@ cargo +stable run --locked -p liltwire-gateway --example room_client
 除凭据回调外，宿主也可以通过 [票据注册表](src/identity/tickets.rs)登录。调用 `SessionRegistry::ticketed(max_players, grace, policy)` 为一个非零区域和区服创建注册表。此模式禁用凭据回调，签发方和接入方必须共享同一注册表。待使用的登录票据和已占用的玩家席位分别受 `max_players` 限制，断线宽限期内的席位也占用名额。
 
 1. 校验账号、角色归属、作用域和房间成员资格后，调用 `issue_login(identity, room, last_applied)`，经受保护的通道传送 `LoginTicket::as_bytes` 返回的 32 字节。`Identity.user_id` 标识本区服中的角色。
-2. 调用 `login_ticket(bytes, room)` 一次性兑换登录票据。准入被拒绝后，仍有效的票据可在原期限内重试。重复登录默认采用 `DuplicateLogin::RejectNew`。`KickExisting` 允许同一账号、同一房间、同一角色使用不低于原值的账号代次替换旧连接，并保留较高的输入序号。
+2. 调用 `login_ticket(bytes, room)` 一次性兑换登录票据。准入被拒绝后，仍有效的票据可在原期限内重试。默认 `DuplicateLogin::RejectNew` 拒绝替换在线连接，断线后允许同一账号凭新授权取回原房间内的角色席位。`KickExisting` 还允许替换在线连接。两种模式都拒绝账号代次回退，并保留较高的输入序号。
 3. 登录票据默认有效 60 秒，独立的重连凭据默认有效 1,800 秒。两项策略均要求 1 至 3,600 的整秒数。断线宽限期最迟在重连凭据过期时结束。在线会话可以在到期前调用 `renew_ticket`，将轮换后的 `ticket()` 返回客户端。重连凭据到期不会主动关闭在线会话。
 4. 使用 `revoke_before(account_id, generation)` 移除较旧的授权和席位，通过 `PlayerSession::revoked()` 等待会话被替换或撤销。宿主负责持久化账号最低有效代次，并在重启接入前恢复。该代次与玩家连接代次、网关绑定代次各自独立。参见[票据测试](tests/tickets.rs)。
 
@@ -107,6 +107,10 @@ cargo +stable run --locked -p liltwire-gateway --example room_client
 | 宿主提供 `Some(Placement)` | 必须匹配当前版本和选定组内的指定归属。版本过期或归属不在组内时返回 `InvalidInput`。 |
 
 宿主通过 `reload_routes` 一次提交更新版本的配置、健康名单和完整路由表。现有连接保留原绑定。未固定归属的会话在迁移提交时重新校验路由。批量迁移会在封停前拒绝固定归属或跨组的迁移。标记为 `eligible` 的后端可能属于其他组。网关仅在准入时选择上游流，业务命令不会携带网关注入的路由键。游戏服仍需验证成员资格、允许的命令和当前归属。参见[路由测试](tests/routing.rs)。
+
+### 使用票据前检查路由
+
+身份验证后，在分区网关调用 `Gateway::check_route(key)`。找不到路由组时返回 `NotFound`，组不可用或网关满载时返回 `WouldBlock`，未配置分区路由时返回 `InvalidInput`。这次[预检](src/routing.rs)不占用容量，也不触发熔断试探。[应用网关](../liltwire-app/src/infrastructure.rs) 在预留防重放键前执行预检。正式准入会再次检查实时策略，预检成功无法保证届时仍有空位。
 
 ## 交接和失败处理
 

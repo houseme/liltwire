@@ -92,7 +92,7 @@ A successful resume rotates the ticket and revokes the previous writer. Disconne
 The [ticketed registry](src/identity/tickets.rs) is an alternative to callback-based login. Create it with `SessionRegistry::ticketed(max_players, grace, policy)` for one nonzero region and realm. Its credential callbacks are disabled. The issuer and the admission service must share this registry. The player limit applies separately to pending grants and to active or disconnected seats.
 
 1. Verify account ownership, character, scope and membership. Call `issue_login(identity, room, last_applied)`, then pass the 32 bytes from `LoginTicket::as_bytes` over a protected channel. `Identity.user_id` identifies the character in this realm.
-2. Call `login_ticket(bytes, room)` to redeem the grant once. A rejected admission leaves a still-valid grant available until its original deadline. `DuplicateLogin::RejectNew` is the default. `KickExisting` can replace the same character in the same account and room with a non-older account generation. It preserves the higher input watermark.
+2. Call `login_ticket(bytes, room)` to redeem the grant once. A rejected admission leaves a still-valid grant available until its original deadline. The default `DuplicateLogin::RejectNew` protects an active writer. A fresh grant for the same account, character and room can reclaim a disconnected seat. `KickExisting` also allows replacement of a live writer. Both reject older account generations and preserve the higher input watermark.
 3. The default grant lifetime is 60 seconds. The separate reconnect credential lasts 1,800 seconds by default. Both policy lifetimes must be whole seconds from 1 to 3,600. Disconnect grace ends no later than credential expiry. A live session can use `renew_ticket` before expiry and return the rotated `ticket()` to the client. Expiry alone does not close a live session.
 4. Use `revoke_before(account_id, generation)` to remove older grants and seats. Monitor `PlayerSession::revoked()` for replacement or revocation. Persist account generation floors in the host and restore them before serving after restart. This generation is independent of the connection generation and gateway binding epoch. See [ticket tests](tests/tickets.rs).
 
@@ -107,6 +107,10 @@ The [scoped routing API](src/routing.rs) is available to library hosts. The loop
 | The host supplies `Some(Placement)` | Require a current revision and the exact owner within the selected group. A stale or out-of-group placement returns `InvalidInput`. |
 
 The host calls `reload_routes` with a newer configuration, health list and complete route table. Existing connections retain their bindings. An unpinned move rechecks its route at commit. A drain rejects pinned owners and out-of-group moves before sealing. A backend marked `eligible` may belong to a different group. The gateway selects one stream at admission and never sends the route key with application commands. The game server must still verify membership, allowed commands and ownership. See the [routing tests](tests/routing.rs).
+
+### Check availability before spending a ticket
+
+Call `Gateway::check_route(key)` on a scoped gateway after verifying identity. It returns `NotFound` for a missing group, `WouldBlock` for an unavailable group or a full gateway, and `InvalidInput` for an unscoped gateway. This [preflight](src/routing.rs) neither reserves capacity nor starts a circuit probe. The [application gateway](../liltwire-app/src/infrastructure.rs) performs it before reserving a replay key. Admission checks the live policy again, so a successful check cannot guarantee a slot.
 
 ## Handoff and failure handling
 

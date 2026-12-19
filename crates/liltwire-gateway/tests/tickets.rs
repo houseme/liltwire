@@ -233,3 +233,71 @@ fn account_floor_fences_active_disconnected_and_unredeemed_credentials() -> io::
     assert!(current.is_current());
     Ok(())
 }
+
+#[test]
+fn a_new_grant_reclaims_a_disconnected_seat_without_rewinding_progress() -> io::Result<()> {
+    let r = registry(1);
+    let original = r.issue_login(identity(1), ROOM, 3)?;
+    let writer = r.login_ticket(original.as_bytes(), ROOM)?;
+    assert!(writer.submit(15, || Ok(()))?);
+    let stale = *writer.ticket();
+    let grant = r.issue_login(identity(1), ROOM, 4)?;
+    assert!(
+        matches!(r.login_ticket(grant.as_bytes(), ROOM), Err(e) if e.kind() == ErrorKind::AlreadyExists)
+    );
+    drop(writer);
+    assert_eq!(r.online_generation(1), None);
+    let replacement = r.login_ticket(grant.as_bytes(), ROOM)?;
+    assert_eq!(replacement.last_sequence(), 15);
+    assert!(r.resume(1, &stale).is_err());
+    assert_eq!(r.online_generation(1), Some(replacement.generation()));
+    Ok(())
+}
+
+#[test]
+fn inspecting_reconnect_never_renews_or_accepts_a_rotated_ticket() -> io::Result<()> {
+    let r = registry(1);
+    let login = r.issue_login(identity(1), ROOM, 0)?;
+    let mut current = r.login_ticket(login.as_bytes(), ROOM)?;
+    let old = *current.ticket();
+    assert!(r.inspect_ticket(&old, ROOM, None).is_err());
+    assert!(r.inspect_ticket(&old, ROOM + 1, Some(1)).is_err());
+    assert!(r.inspect_ticket(&old, ROOM, Some(2)).is_err());
+    assert_eq!(r.inspect_ticket(&old, ROOM, Some(1))?.0, identity(1));
+    current.renew_ticket(&old)?;
+    assert!(r.inspect_ticket(&old, ROOM, Some(1)).is_err());
+    assert!(r.inspect_ticket(current.ticket(), ROOM, Some(1)).is_ok());
+    current.logout();
+    Ok(())
+}
+
+#[test]
+fn revocation_capacity_never_evicts_an_existing_floor() -> io::Result<()> {
+    let r = SessionRegistry::ticketed(
+        1,
+        GRACE,
+        TicketPolicy {
+            max_account_versions: 1,
+            ..Default::default()
+        },
+    )?;
+    r.revoke_before(1, 0)?;
+    r.revoke_before(4, 3)?;
+    assert_eq!(
+        r.revoke_before(7, 2).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    r.revoke_before(4, 4)?;
+    assert!(
+        r.issue_login(
+            Identity {
+                generation: 3,
+                ..identity(1)
+            },
+            ROOM,
+            0
+        )
+        .is_err()
+    );
+    Ok(())
+}

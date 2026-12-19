@@ -42,7 +42,8 @@ impl Identity {
 /// Decide how admission handles a second grant for an occupied character.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DuplicateLogin {
-    /// Refuse a new login until logout or release of the reserved seat.
+    /// Refuse a new login while a writer is connected. A fresh grant may
+    /// reclaim this account's disconnected seat during its grace period.
     RejectNew,
     /// Replace the same account's writer, retaining its input watermark.
     KickExisting,
@@ -272,11 +273,9 @@ impl SessionRegistry {
                 .get(&key)
                 .filter(|g| g.room == room)
                 .ok_or_else(denied)?;
-            let previous = state
-                .players
-                .get(&grant.identity.user_id)
-                .map(|r| r.lease.clone());
-            if let Some(old) = &previous {
+            let previous = state.players.get(&grant.identity.user_id);
+            if let Some(record) = previous {
+                let old = &record.lease;
                 let id = old.identity.ok_or_else(denied)?;
                 if old.room != room
                     || id.account_id != grant.identity.account_id
@@ -284,11 +283,11 @@ impl SessionRegistry {
                 {
                     return Err(denied());
                 }
-                if policy.duplicate == DuplicateLogin::RejectNew {
+                if record.expires.is_none() && policy.duplicate == DuplicateLogin::RejectNew {
                     return Err(ErrorKind::AlreadyExists.into());
                 }
             }
-            (grant, previous)
+            (grant, previous.map(|r| r.lease.clone()))
         };
         let next = issue_ticket()?;
         // Enqueue holds only the player's lock. Never wait for it while
