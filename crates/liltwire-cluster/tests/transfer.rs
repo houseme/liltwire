@@ -174,6 +174,40 @@ fn snapshot(owner: Owner, tick: u64) -> RoomSnapshot {
 }
 
 #[tokio::test]
+async fn target_checkpoint_conflict_blocks_ready_and_preserves_both_heads() -> io::Result<()> {
+    let directory = Coordinator::new(Limits::default())?;
+    let mut source = node(&directory, 1).await?;
+    let mut target = node(&directory, 2).await?;
+    let owner = source.assign(31).await?;
+    let dir = tempfile::tempdir()?;
+    let src = SnapshotStore::open(dir.path().join("src"), LIMIT)?;
+    let dst = SnapshotStore::open(dir.path().join("dst"), LIMIT)?;
+    let config = RoomConfig::default();
+    let (room, mut task) = Room::spawn(Match::new(), config)?;
+    let frozen = room.freeze(&mut task).await?;
+    let pending = source.prepare(owner, 2).await?;
+
+    // The incoming bytes fit and decode, but the store must reject rollback.
+    let newer = snapshot(pending.to, frozen.tick() + 1);
+    dst.save(&newer)?;
+    let (x, y) = wire().await?;
+    let (sent, received) = tokio::join!(
+        transfer::send(x, &src, pending, &frozen, Match::encode),
+        transfer::receive(y, &mut target, &dst, pending, config, Match::decode),
+    );
+    assert_eq!(received.err().unwrap().kind(), ErrorKind::InvalidInput);
+    assert!(sent.is_err());
+    assert_eq!(src.load(31)?, Some(snapshot(owner, frozen.tick())));
+    assert_eq!(dst.load(31)?, Some(newer));
+    assert_eq!(
+        source.commit(pending).await.unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    source.abort(pending).await?;
+    source.check(owner).await
+}
+
+#[tokio::test]
 async fn loss_of_node_requires_a_new_epoch_and_an_authoritative_head() -> io::Result<()> {
     let directory = Coordinator::new(Limits::default())?;
     let mut a = node(&directory, 1).await?;

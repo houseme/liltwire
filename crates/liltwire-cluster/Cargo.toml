@@ -7,15 +7,15 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-blake3 = "1.8"
-liltwire-game = { path = "../liltwire-game" }
 liltwire = { workspace = true, features = ["tcp"] }
-postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+liltwire-game.workspace = true
+blake3.workspace = true
+postcard.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "test-util", "signal", "process"] }
 
 [lints]

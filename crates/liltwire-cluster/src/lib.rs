@@ -11,6 +11,10 @@
 //! A coordinator restart requires quiescing the old authority and using a new
 //! non-overlapping epoch range from the host before restoring authoritative state.
 //! Never start a second independent coordinator for the same live rooms.
+//!
+//! Choose [realm::Realm] for isolated World rosters and gateway backend names.
+//! Use [transfer] to stage complete room state over a separate peer stream.
+//! The directory carries only control messages and bounded mailbox payloads.
 
 use liltwire::{Policy, TcpSession};
 use serde::{Deserialize, Serialize};
@@ -22,23 +26,36 @@ use std::{
 use tokio::time::{Instant, timeout};
 
 mod directory;
+pub mod realm;
 pub mod transfer;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const VERSION: u8 = 1;
+/// Maximum payload in one mailbox delivery. Protocol framing is accounted for separately.
 pub const MAX_PAYLOAD: usize = 16 * 1024;
 const MAX_PACKET: usize = MAX_PAYLOAD + 128;
 
+/// Bounds and lease policy shared by every link to one coordinator.
+///
+/// Node and room limits count entries. The byte budget counts only queued
+/// application payloads. Transport buffers and checkpoint storage have separate limits.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
+    /// Maximum registered nodes, including idle nodes with a live lease.
     pub max_nodes: usize,
+    /// Maximum directory entries, including expired rooms awaiting reconciliation.
     pub max_rooms: usize,
+    /// Validity period granted by registration or a successful heartbeat.
     pub lease_duration: Duration,
+    /// Lifetime of a pending destination reservation before automatic reclamation.
     pub transfer_timeout: Duration,
+    /// Maximum unacknowledged deliveries for one room.
     pub messages_per_room: usize,
+    /// Global budget for queued payload bytes, excluding delivery metadata.
     pub max_queued_bytes: usize,
     /// Inclusive epoch allocation range for this coordinator's lifetime.
     pub first_epoch: u64,
+    /// Inclusive upper bound. Allocate a disjoint range after replacing an authority.
     pub last_epoch: u64,
 }
 
@@ -57,10 +74,14 @@ impl Default for Limits {
     }
 }
 
+/// Exact room assignment. Revalidate the complete value before activating a writer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Owner {
+    /// Nonzero room identifier in this directory.
     pub room: u64,
+    /// Registered node currently named by the assignment.
     pub node: u64,
+    /// Generation used to reject stale assignments even when a node ID is reused.
     pub epoch: u64,
 }
 
@@ -68,19 +89,29 @@ pub struct Owner {
 /// destination may stage the snapshot but has no authority until commit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Transfer {
+    /// Existing assignment frozen by the reservation.
     pub from: Owner,
+    /// Proposed destination assignment. Only a successful commit authorizes activation.
     pub to: Owner,
 }
 
+/// Head of a room mailbox. Repeated polls can return the same delivery until acknowledged.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Delivery {
+    /// Node that submitted the message.
     pub sender: u64,
+    /// Source lease incarnation used to scope sequence deduplication.
     pub sender_lease: u64,
+    /// Monotonic sequence chosen by the sender for this destination generation.
     pub sequence: u64,
+    /// Coordinator-assigned token required to acknowledge this exact queue head.
     pub receipt: u64,
+    /// Application bytes to process idempotently before acknowledgement.
     pub payload: Vec<u8>,
 }
 
+// Postcard encodes enum variants by position. Keep the order stable for every
+// request, reply and failure in this wire version.
 #[derive(Serialize, Deserialize)]
 enum Request {
     Register(u64, u32),
@@ -164,6 +195,11 @@ async fn recv<T: serde::de::DeserializeOwned>(stream: &mut TcpSession) -> io::Re
 pub struct Coordinator(Arc<Mutex<directory::Directory>>);
 
 impl Coordinator {
+    /// Create an independent in-memory authority after validating capacities and deadline ranges.
+    ///
+    /// # Errors
+    /// Returns [ErrorKind::InvalidInput] for zero limits, unrepresentable deadlines,
+    /// or an empty epoch range. Clone this coordinator for subsequent connections.
     pub fn new(limits: Limits) -> io::Result<Self> {
         if limits.max_nodes == 0
             || limits.max_rooms == 0
@@ -184,15 +220,22 @@ impl Coordinator {
 
     /// Trusted test networks only. The connection declares its own node ID.
     pub async fn serve(&self, stream: TcpSession) -> io::Result<()> {
-        self.run(stream, None).await
+        self.run_filtered(stream, None, |_| true).await
     }
 
     /// Bind registration to a host-verified node identity.
+    /// The caller still declares its capacity. Use [realm::Realm::serve_as]
+    /// to enforce a configured capacity as well as identity.
     pub async fn serve_as(&self, stream: TcpSession, node: u64) -> io::Result<()> {
-        self.run(stream, Some(node)).await
+        self.run_filtered(stream, Some(node), |_| true).await
     }
 
-    async fn run(&self, mut stream: TcpSession, expected: Option<u64>) -> io::Result<()> {
+    async fn run_filtered(
+        &self,
+        mut stream: TcpSession,
+        expected: Option<u64>,
+        allow: impl Fn(&Request) -> bool,
+    ) -> io::Result<()> {
         let mut lease = None;
         let mut deadline = Instant::now() + RPC_TIMEOUT;
         loop {
@@ -200,13 +243,18 @@ impl Coordinator {
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(()),
                 other => other?,
             };
-            let result = self
-                .0
-                .lock()
-                .map_err(|_| io::Error::other("directory poisoned"))?
-                .apply(expected, &mut lease, &mut deadline, request);
+            let result = if allow(&request) {
+                self.0
+                    .lock()
+                    .map_err(|_| io::Error::other("directory poisoned"))?
+                    .apply(expected, &mut lease, &mut deadline, request)
+            } else {
+                Err(Failure::Stale)
+            };
             send(&mut stream, result)?;
             if lease.is_none() {
+                // A rejected first request closes the link. Flush its error
+                // response before releasing the session's queued writer.
                 return stream.drain_until(Instant::now() + RPC_TIMEOUT).await;
             }
         }
@@ -219,6 +267,7 @@ impl Coordinator {
 pub struct Client(Option<TcpSession>);
 
 impl Client {
+    /// Bind this connection to a nonzero node ID and its number of room slots.
     pub async fn register(stream: TcpSession, node: u64, capacity: u32) -> io::Result<Self> {
         let mut this = Self(Some(stream));
         this.done(Request::Register(node, capacity)).await?;
@@ -226,6 +275,8 @@ impl Client {
     }
 
     async fn call(&mut self, request: Request) -> io::Result<Reply> {
+        // Take the session before sending. Cancellation drops this local handle,
+        // so a delayed reply cannot satisfy a subsequent, unrelated request.
         let mut stream = self.0.take().ok_or(ErrorKind::NotConnected)?;
         send(&mut stream, request)?;
         let reply: Result<Reply, Failure> = timeout(RPC_TIMEOUT, recv(&mut stream)).await??;
@@ -258,7 +309,9 @@ impl Client {
         self.owner(Request::Assign(room)).await
     }
 
-    /// WouldBlock during migration, NotConnected after lease expiry.
+    /// Resolve the current routable assignment for any registered caller.
+    /// Returns [ErrorKind::WouldBlock] during migration and
+    /// [ErrorKind::NotConnected] after the holder's lease expires.
     pub async fn lookup(&mut self, room: u64) -> io::Result<Owner> {
         self.owner(Request::Lookup(room)).await
     }
@@ -278,6 +331,7 @@ impl Client {
         self.done(Request::Release(owner)).await
     }
 
+    /// Reserve target capacity and suspend normal access to the source assignment until resolution.
     pub async fn prepare(&mut self, owner: Owner, target: u64) -> io::Result<Transfer> {
         match self.call(Request::Prepare(owner, target)).await? {
             Reply::Transfer(t) => Ok(t),
@@ -296,10 +350,12 @@ impl Client {
         self.done(Request::Ready(transfer)).await
     }
 
+    /// Publish the ready destination. Reconcile through a separate link if the reply is lost.
     pub async fn commit(&mut self, transfer: Transfer) -> io::Result<Owner> {
         self.owner(Request::Commit(transfer)).await
     }
 
+    /// Cancel an uncommitted transfer. Verify the original lease before resuming local processing.
     pub async fn abort(&mut self, transfer: Transfer) -> io::Result<()> {
         self.done(Request::Abort(transfer)).await
     }
@@ -312,6 +368,8 @@ impl Client {
 
     /// Monotonically increasing positive sequence per sending lease and
     /// destination epoch. Returns false for repeats or older sequences.
+    /// A successful enqueue confirms admission only. On [ErrorKind::WouldBlock]
+    /// the sequence remains available if no later message supersedes it.
     pub async fn send(&mut self, owner: Owner, sequence: u64, payload: &[u8]) -> io::Result<bool> {
         if payload.is_empty() || payload.len() > MAX_PAYLOAD || sequence == 0 {
             return Err(ErrorKind::InvalidInput.into());
@@ -333,6 +391,7 @@ impl Client {
         }
     }
 
+    /// Remove only the matching head after handling it successfully under the current assignment.
     pub async fn ack(&mut self, owner: Owner, receipt: u64) -> io::Result<()> {
         self.done(Request::Ack(owner, receipt)).await
     }

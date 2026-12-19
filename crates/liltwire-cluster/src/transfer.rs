@@ -2,8 +2,8 @@
 //!
 //! 1. Stop room inputs and freeze the source. Prepare the directory reservation.
 //! 2. Run [send] on the source and [receive] on the target, each with its own
-//!    local store. The payload must contain *all* members, input watermarks,
-//!    RNG and pending game state. The codec belongs to the game.
+//!    checkpoint directory or database namespace. The game codec must include
+//!    every member, input watermark, pending action and random generator state.
 //! 3. After send succeeds, commit through the directory. Only then call
 //!    [Staged::start] on the target. Rebind every member to the new handle.
 //! 4. Abort and check the old lease before resuming on pre-commit failure.
@@ -18,7 +18,7 @@ use crate::{Client, Owner, Transfer};
 use liltwire::{FrameReader, FrameWriter};
 use liltwire_game::{
     FrozenRoom, Game, Room, RoomConfig,
-    storage::{RoomSnapshot, SnapshotStore},
+    storage::{CheckpointStore, RoomSnapshot},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -27,7 +27,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    task::{JoinHandle, spawn_blocking},
+    task::JoinHandle,
     time::timeout,
 };
 
@@ -44,6 +44,8 @@ struct Manifest {
     checksum: [u8; 32],
 }
 
+// Bind the receipt to both assignments and the exact simulation boundary.
+// The digest detects corruption. The host authenticates the peer transport.
 fn digest(t: Transfer, tick: u64, payload: &[u8]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     for field in [
@@ -60,35 +62,25 @@ fn digest(t: Transfer, tick: u64, payload: &[u8]) -> [u8; 32] {
     hash.update(payload).finalize().into()
 }
 
-async fn store_state(store: &SnapshotStore, snapshot: RoomSnapshot) -> io::Result<RoomSnapshot> {
-    let store = store.clone();
-    spawn_blocking(move || {
-        store.save(&snapshot)?;
-        io::Result::Ok(snapshot)
-    })
-    .await
-    .map_err(io::Error::other)?
-}
-
 /// Keep the frozen owner until the commit result has been reconciled. The
 /// receipt means the target saved, decoded and marked the reservation ready.
+/// The source saves its own checkpoint before starting the stream timeout.
+/// Allow enough lease and reservation time for both nodes' storage operations.
 pub async fn send<G: Game>(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
-    store: &SnapshotStore,
+    store: &impl CheckpointStore,
     transfer: Transfer,
     frozen: &FrozenRoom<G>,
     encode: impl FnOnce(&G) -> io::Result<Vec<u8>>,
 ) -> io::Result<()> {
-    let snapshot = store_state(
-        store,
-        RoomSnapshot {
+    let snapshot = store
+        .save_checkpoint(RoomSnapshot {
             room_id: transfer.from.room,
             epoch: transfer.from.epoch,
             tick: frozen.tick(),
             payload: encode(frozen.game())?,
-        },
-    )
-    .await?;
+        })
+        .await?;
     let manifest = Manifest {
         version: VERSION,
         transfer,
@@ -122,26 +114,32 @@ pub struct Staged<G: Game> {
 }
 
 impl<G: Game> Staged<G> {
+    /// Assignment the destination must prove before starting this staged room.
     pub fn owner(&self) -> Owner {
         self.owner
     }
+    /// Completed source tick from which the destination would resume simulation.
     pub fn tick(&self) -> u64 {
         self.tick
     }
 
     /// Consumes the staged state. An error leaves the checkpoint on disk.
+    /// After a failed check, reconcile the assignment before calling [restore]
+    /// to reconstruct the stage. A successful check covers the current instant.
     pub async fn start(self, node: &mut Client) -> io::Result<(Room<G>, JoinHandle<G>)> {
         node.check(self.owner).await?;
         Room::spawn_at(self.game, self.tick, self.config)
     }
 }
 
-/// A target uses its own node-local store. A cancelled transfer can leave an
-/// orphan file. A future reservation uses a strictly higher epoch.
+/// Validate a reservation, decode the complete payload and persist it before
+/// reporting readiness. Keep destination storage separate from the source.
+/// A cancelled transfer can leave an orphan checkpoint at the proposed epoch.
+/// A future reservation uses a strictly higher epoch.
 pub async fn receive<G: Game>(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     node: &mut Client,
-    store: &SnapshotStore,
+    store: &impl CheckpointStore,
     expected: Transfer,
     config: RoomConfig,
     decode: impl FnOnce(&[u8]) -> io::Result<G>,
@@ -178,16 +176,16 @@ pub async fn receive<G: Game>(
     let game = decode(&payload)?;
     let owner = expected.to;
     let tick = header.tick;
-    store_state(
-        store,
-        RoomSnapshot {
+    store
+        .save_checkpoint(RoomSnapshot {
             room_id: owner.room,
             epoch: owner.epoch,
             tick,
             payload,
-        },
-    )
-    .await?;
+        })
+        .await?;
+    // The reservation may have expired during decoding or I/O. A durable
+    // checkpoint alone cannot authorize a receipt or start the room.
     node.ready(expected).await?;
     FrameWriter::new(stream, 36, TIMEOUT)?
         .send(&header.checksum)
@@ -201,14 +199,13 @@ pub async fn receive<G: Game>(
 }
 
 async fn read_head(
-    store: &SnapshotStore,
+    store: &impl CheckpointStore,
     owner: Owner,
     minimum_tick: u64,
 ) -> io::Result<RoomSnapshot> {
-    let store = store.clone();
-    let recovery = spawn_blocking(move || store.restore(owner.room))
-        .await
-        .map_err(io::Error::other)??
+    let recovery = store
+        .load_checkpoint(owner.room)
+        .await?
         .ok_or(ErrorKind::NotFound)?;
     let snapshot = recovery.snapshot;
     if recovery.used_previous || snapshot.epoch != owner.epoch || snapshot.tick < minimum_tick {
@@ -223,7 +220,7 @@ async fn read_head(
 /// Rebuild a stopped owner from a verified head. Supply the minimum acceptable
 /// tick from trusted game progress. Never silently roll back to a backup.
 pub async fn restore<G: Game>(
-    store: &SnapshotStore,
+    store: &impl CheckpointStore,
     owner: Owner,
     minimum_tick: u64,
     config: RoomConfig,
@@ -245,7 +242,7 @@ pub async fn restore<G: Game>(
 /// inspect the directory and disk before attempting another activation.
 pub async fn recover_expired<G: Game>(
     node: &mut Client,
-    store: &SnapshotStore,
+    store: &impl CheckpointStore,
     expired: Owner,
     minimum_tick: u64,
     config: RoomConfig,
@@ -257,7 +254,7 @@ pub async fn recover_expired<G: Game>(
     let game = decode(&snapshot.payload)?;
     let owner = node.recover(expired).await?;
     snapshot.epoch = owner.epoch;
-    store_state(store, snapshot).await?;
+    store.save_checkpoint(snapshot).await?;
     Ok(Staged {
         owner,
         tick,

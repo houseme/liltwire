@@ -1,3 +1,4 @@
+//! Loopback RPC tests. Expiry tests advance only Tokio's monotonic clock.
 use liltwire::{Tcp, TcpConfig, TcpSession};
 use liltwire_cluster::{Client, Coordinator, Limits, MAX_PAYLOAD};
 use std::{
@@ -205,6 +206,72 @@ async fn per_epoch_mail_is_bounded_deduplicated_and_acknowledged_in_order() -> i
     assert!(a.poll(r).await?.is_none());
     assert!(b.send(r, 3, b"f").await?);
     Ok(())
+}
+
+#[tokio::test]
+async fn reused_sender_id_starts_a_new_sequence_without_losing_older_mail() -> io::Result<()> {
+    let directory = Coordinator::new(Limits::default())?;
+    let mut receiver = node(&directory, 1, 1).await?;
+    let mut sender = node(&directory, 2, 1).await?;
+    let owner = receiver.assign(10).await?;
+    assert!(sender.send(owner, 99, b"old").await?);
+    let original = receiver.poll(owner).await?.unwrap();
+    drop(sender);
+
+    // Keep the room alive while the old sender's registration expires.
+    advance_seconds(20).await;
+    receiver.heartbeat().await?;
+    advance_seconds(11).await;
+    let mut replacement = node(&directory, 2, 1).await?;
+    assert!(replacement.send(owner, 1, b"new").await?);
+    assert!(!replacement.send(owner, 1, b"duplicate").await?);
+    assert_eq!(receiver.poll(owner).await?.unwrap(), original);
+    receiver.ack(owner, original.receipt).await?;
+    let next = receiver.poll(owner).await?.unwrap();
+    assert_eq!(next.sender, original.sender);
+    assert_ne!(next.sender_lease, original.sender_lease);
+    assert_eq!(next.payload, b"new");
+    assert_eq!(
+        receiver
+            .ack(owner, original.receipt)
+            .await
+            .unwrap_err()
+            .kind(),
+        PermissionDenied
+    );
+    receiver.ack(owner, next.receipt).await?;
+    receiver.release(owner).await
+}
+
+#[tokio::test]
+async fn abort_preserves_the_sequence_watermark_but_commit_starts_a_new_epoch() -> io::Result<()> {
+    let directory = Coordinator::new(Limits::default())?;
+    let mut source = node(&directory, 1, 1).await?;
+    let mut target = node(&directory, 2, 1).await?;
+    let mut sender = node(&directory, 3, 1).await?;
+    let owner = source.assign(42).await?;
+    assert!(sender.send(owner, 7, b"complete").await?);
+    let delivery = source.poll(owner).await?.unwrap();
+    source.ack(owner, delivery.receipt).await?;
+
+    let cancelled = source.prepare(owner, 2).await?;
+    target.ready(cancelled).await?;
+    source.abort(cancelled).await?;
+    assert!(!sender.send(owner, 7, b"replayed").await?);
+    assert!(source.poll(owner).await?.is_none());
+
+    let retry = source.prepare(owner, 2).await?;
+    target.ready(retry).await?;
+    let moved = source.commit(retry).await?;
+    assert_eq!(
+        sender.send(owner, 8, b"stale").await.unwrap_err().kind(),
+        PermissionDenied
+    );
+    assert!(sender.send(moved, 1, b"fresh").await?);
+    let fresh = target.poll(moved).await?.unwrap();
+    assert_eq!(fresh.sender_lease, delivery.sender_lease);
+    assert_eq!(fresh.payload, b"fresh");
+    target.ack(moved, fresh.receipt).await
 }
 
 #[tokio::test]

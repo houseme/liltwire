@@ -1,3 +1,6 @@
+//! Synchronous transitions under the coordinator lock. One monotonic timestamp
+//! drives expiry and admission for each request, including a fresh registration.
+
 use super::{Delivery, Failure, Failure::*, Limits, Owner, Reply, Request, Transfer};
 use std::collections::{BTreeMap, VecDeque};
 use tokio::time::Instant;
@@ -17,6 +20,8 @@ struct Node {
 
 struct Room {
     owner: Owner,
+    // The public Owner survives expiry. A new registration with the same
+    // numeric node ID must still obtain a fresh epoch through recovery.
     holder: Lease,
     inbox: VecDeque<Delivery>,
     // Last accepted sequence for each active source lease.
@@ -81,6 +86,8 @@ impl Directory {
     // Expiry invalidates the exact lease before a node ID can be reused.
     fn expire(&mut self, now: Instant) {
         self.nodes.retain(|_, node| node.expires > now);
+        // Keep expired rooms and their mail for inspection. Only the pending
+        // destination charge is refundable while the source still owns the room.
         self.pending.retain(|_, p| {
             if !self.nodes.contains_key(&p.transfer.from.node) || now >= p.expires {
                 if let Some(node) = self.nodes.get_mut(&p.target.node) {
@@ -172,6 +179,8 @@ impl Directory {
                 if self.rooms.len() >= self.limits.max_rooms {
                     return Err(Busy);
                 }
+                // Cross-multiply in u64 to compare u32 fractions exactly.
+                // BTreeMap iteration gives the first minimum to the lowest node ID.
                 let lease = self
                     .nodes
                     .values()
@@ -253,6 +262,8 @@ impl Directory {
                     if !pending.ready {
                         return Err(Busy);
                     }
+                    // The destination already paid for its slot in prepare.
+                    // Only a commit replaces the generation's deduplication state.
                     self.rooms
                         .insert(t.from.room, Room::new(t.to, pending.target));
                     self.nodes.get_mut(&caller.node).unwrap().used -= 1;
@@ -313,6 +324,8 @@ impl Directory {
                 }
                 let receipt = self.serial()?;
                 let room = self.rooms.get_mut(&owner.room).unwrap();
+                // Keep sequence history bounded under node churn without
+                // discarding previously accepted deliveries from expired senders.
                 if room.seen.len() >= self.limits.max_nodes {
                     room.seen.retain(|node, (lease, _)| {
                         self.nodes.get(node).is_some_and(|n| n.lease.id == *lease)
