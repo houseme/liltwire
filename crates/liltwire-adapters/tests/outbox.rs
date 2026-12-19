@@ -1,0 +1,216 @@
+use liltwire_adapters::outbox::{
+    Delivery, DispatcherConfig, IdempotencyStore, MemoryOutbox, OutboxDispatcher, OutboxEvent,
+    OutboxStore,
+};
+use std::{
+    io::{self, ErrorKind},
+    sync::Arc,
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+
+const TTL: Duration = Duration::from_secs(3);
+
+fn event() -> OutboxEvent {
+    OutboxEvent::new("player.created", vec![255, 0]).unwrap()
+}
+
+async fn lifecycle(queue: &dyn OutboxStore, receipts: &dyn IdempotencyStore) -> io::Result<()> {
+    let first = event();
+    queue.append(first.clone()).await?;
+    assert_eq!(
+        queue.append(first.clone()).await.unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+    let (a, b) = tokio::join!(queue.claim("a", TTL), queue.claim("b", TTL));
+    let mut leases = a?.into_iter().chain(b?).collect::<Vec<_>>();
+    assert_eq!(leases.len(), 1);
+    let lease = leases.pop().unwrap();
+    assert_eq!(lease.event, first);
+    assert_eq!(lease.attempt, 1);
+    let mut wrong = lease.clone();
+    wrong.worker.push('x');
+    assert!(!queue.renew(&wrong, TTL).await?);
+    assert!(!queue.ack(&wrong).await?);
+    assert!(queue.renew(&lease, TTL).await?);
+    assert!(queue.retry(&lease, Duration::ZERO).await?);
+    assert!(!queue.ack(&lease).await?);
+    let new = queue.claim(&lease.worker, TTL).await?.unwrap();
+    assert_eq!(new.attempt, 2);
+    assert_ne!(new.token, lease.token);
+    assert!(!queue.dead_letter(&lease).await?);
+    assert!(queue.dead_letter(&new).await?);
+    assert!(queue.claim("worker", TTL).await?.is_none());
+    assert_eq!(queue.dead_letters(1).await?, std::slice::from_ref(&first));
+    assert_eq!(queue.stats().await?.dead, 1);
+    assert!(queue.replay(first.id).await?);
+    assert!(!queue.replay(first.id).await?);
+    assert!(queue.dead_letters(1).await?.is_empty());
+    let replayed = queue.claim("worker", TTL).await?.unwrap();
+    assert_eq!(replayed.event, first);
+    assert_eq!(replayed.attempt, 1);
+    assert_eq!(queue.stats().await?.pending, 1);
+    assert!(!receipts.contains(first.id).await?);
+    let (a, b) = tokio::join!(
+        receipts.record(first.id, TTL),
+        receipts.record(first.id, TTL)
+    );
+    assert_ne!(a?, b?);
+    assert!(receipts.contains(first.id).await?);
+    assert!(!receipts.record(first.id, TTL).await?);
+    assert!(queue.ack(&replayed).await?);
+    assert!(!queue.ack(&replayed).await?);
+    assert_eq!(queue.stats().await?.pending, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_lifecycle() -> io::Result<()> {
+    let queue = MemoryOutbox::new();
+    lifecycle(&queue, &queue).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_fences_even_the_same_worker() -> io::Result<()> {
+    let queue = MemoryOutbox::new();
+    queue.append(event()).await?;
+    let old = queue.claim("worker", TTL).await?.unwrap();
+    queue.record(old.event.id, TTL).await?;
+    tokio::time::advance(TTL).await;
+    assert!(!queue.contains(old.event.id).await?);
+    assert!(!queue.renew(&old, TTL).await?);
+    assert!(!queue.ack(&old).await?);
+    let current = queue.claim("worker", TTL).await?.unwrap();
+    assert!(!queue.retry(&old, Duration::ZERO).await?);
+    assert!(queue.retry(&current, TTL).await?);
+    assert!(queue.claim("worker", TTL).await?.is_none());
+    tokio::time::advance(TTL + TTL).await;
+    assert_eq!(queue.stats().await?.oldest_lag, TTL);
+    assert_eq!(queue.claim("worker", TTL).await?.unwrap().attempt, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_input_does_not_mutate_the_queue() -> io::Result<()> {
+    assert!(OutboxEvent::new(" ", vec![]).is_err());
+    assert!(OutboxEvent::new("x", vec![0; 256 * 1024 + 1]).is_err());
+    let queue = MemoryOutbox::with_capacity(1)?;
+    let mut invalid = event();
+    invalid.topic.clear();
+    assert!(queue.append(invalid).await.is_err());
+    queue.append(event()).await?;
+    assert_eq!(
+        queue.append(event()).await.unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert!(queue.claim("", TTL).await.is_err());
+    assert!(queue.claim("worker", Duration::ZERO).await.is_err());
+    assert!(queue.claim("worker", Duration::MAX).await.is_err());
+    assert!(queue.dead_letters(0).await.is_err());
+    assert_eq!(queue.claim("worker", TTL).await?.unwrap().attempt, 1);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatcher_renews_retries_and_drains_before_exit() -> io::Result<()> {
+    let queue = Arc::new(MemoryOutbox::new());
+    queue.append(event()).await?;
+    let stop = CancellationToken::new();
+    let dispatcher = OutboxDispatcher::new(
+        queue.clone(),
+        "worker",
+        DispatcherConfig {
+            lease_ttl: TTL,
+            max_attempts: 2,
+            ..Default::default()
+        },
+    )?;
+    dispatcher
+        .run(stop.clone(), |lease| {
+            let stop = &stop;
+            let queue = &queue;
+            async move {
+                tokio::time::sleep(TTL + TTL).await;
+                assert!(queue.claim("peer", TTL).await.unwrap().is_none());
+                if lease.attempt == 2 {
+                    stop.cancel();
+                }
+                Delivery::Retry
+            }
+        })
+        .await?;
+    assert_eq!(queue.dead_letters(1).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_stops_claims_and_lost_leases_stop_the_dispatcher() -> io::Result<()> {
+    let queue = Arc::new(MemoryOutbox::new());
+    queue.append(event()).await?;
+    let stop = CancellationToken::new();
+    let dispatcher = OutboxDispatcher::new(queue.clone(), "worker", DispatcherConfig::default())?;
+    stop.cancel();
+    dispatcher
+        .run(stop, async |_| panic!("cancelled worker claimed an event"))
+        .await?;
+    let peer = queue.clone();
+    let failed = tokio::spawn(async move {
+        dispatcher
+            .run(CancellationToken::new(), |lease| {
+                let peer = &peer;
+                async move {
+                    assert_eq!(lease.attempt, 1);
+                    assert!(peer.retry(&lease, Duration::ZERO).await.unwrap());
+                    Delivery::Ack
+                }
+            })
+            .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(failed.unwrap_err().kind(), ErrorKind::TimedOut);
+    assert_eq!(queue.claim("peer", TTL).await?.unwrap().attempt, 2);
+    Ok(())
+}
+
+#[cfg(feature = "redis")]
+#[tokio::test]
+#[ignore = "requires a disposable LILTWIRE_TEST_REDIS database"]
+async fn redis_lifecycle() -> io::Result<()> {
+    use liltwire_adapters::{outbox::RedisOutbox, redis::RedisBackend};
+    let url = std::env::var("LILTWIRE_TEST_REDIS").expect("set LILTWIRE_TEST_REDIS");
+    let namespace = format!("tests-{}", uuid::Uuid::new_v4());
+    let queue = RedisOutbox::with_capacity(RedisBackend::connect(&url, &namespace).await?, 1)?;
+    queue.append(event()).await?;
+    assert_eq!(
+        queue.append(event()).await.unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    let old = queue
+        .claim("worker", Duration::from_millis(2))
+        .await?
+        .unwrap();
+    let replacement = tokio::time::timeout(TTL, async {
+        loop {
+            if let Some(next) = queue.claim("worker", TTL).await? {
+                return Ok::<_, io::Error>(next);
+            }
+        }
+    })
+    .await??;
+    assert!(!queue.ack(&old).await?);
+    assert!(queue.ack(&replacement).await?);
+    lifecycle(&queue, &queue).await
+}
+
+#[cfg(feature = "redis")]
+#[tokio::test]
+#[ignore = "requires a disposable comma-separated LILTWIRE_TEST_REDIS_CLUSTER"]
+async fn cluster_lifecycle() -> io::Result<()> {
+    use liltwire_adapters::{outbox::RedisOutbox, redis::RedisBackend};
+    let nodes =
+        std::env::var("LILTWIRE_TEST_REDIS_CLUSTER").expect("set LILTWIRE_TEST_REDIS_CLUSTER");
+    let prefix = format!("test:{{{}}}:outbox", uuid::Uuid::new_v4());
+    let queue = RedisOutbox::new(RedisBackend::connect_cluster(nodes.split(','), &prefix).await?);
+    lifecycle(&queue, &queue).await
+}

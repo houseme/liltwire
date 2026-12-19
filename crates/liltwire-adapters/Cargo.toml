@@ -1,0 +1,41 @@
+[package]
+name = "liltwire-adapters"
+description = "Composable service discovery, sessions, messaging and delivery for Liltwire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+redis = ["dep:redis", "dep:rustls", "dep:futures-util", "dep:serde_json", "dep:postcard"]
+postgres = ["dep:sqlx", "sqlx/postgres"]
+mysql = ["dep:sqlx", "sqlx/mysql"]
+sql = ["postgres", "mysql"]
+kubernetes = ["dep:reqwest", "dep:serde_json", "dep:jiff"]
+
+[dependencies]
+liltwire-gateway.workspace = true
+liltwire-providers.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+futures-util = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
+postcard = { workspace = true, optional = true }
+redis = { workspace = true, optional = true, features = ["cluster-async", "streams"] }
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+serde.workspace = true
+serde_json = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true }
+subtle.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "fs", "io-util", "net", "sync", "time"] }
+tokio-util.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

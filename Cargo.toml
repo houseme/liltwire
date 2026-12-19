@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/liltwire",
+    "crates/liltwire-adapters",
     "crates/liltwire-cluster",
     "crates/liltwire-game",
     "crates/liltwire-gateway",
