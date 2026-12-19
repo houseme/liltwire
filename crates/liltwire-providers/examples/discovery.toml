@@ -1,0 +1,20 @@
+[routes]
+service = "counter"
+revision = 1
+target = "blue"
+window_ms = 10000
+max_pause_ms = 500
+parallelism = 4
+
+[routes.backends.blue]
+addr = "127.0.0.1:7001"
+capacity = 64
+
+[routes.backends.green]
+addr = "127.0.0.1:7002"
+capacity = 64
+
+[discovery]
+healthy = ["blue"]
+failure_threshold = 3
+cooldown_ms = 5000
