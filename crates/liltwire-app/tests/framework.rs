@@ -1,0 +1,413 @@
+use liltwire_app::{
+    network::{Tcp, TcpConfig},
+    prelude::*,
+};
+use serde::{Deserialize, Serialize};
+use std::{io, net::SocketAddr, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::oneshot,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+
+struct Greet;
+impl Route for Greet {
+    const ID: u16 = 7;
+    const NAME: &'static str = "friend.greet";
+    type Request = u64;
+    type Response = (u64, u64);
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
+struct Greeting(u64);
+impl Event for Greeting {
+    const ID: u16 = 4;
+}
+
+struct Unknown;
+impl Route for Unknown {
+    const ID: u16 = 9;
+    const NAME: &'static str = "not.registered";
+    type Request = ();
+    type Response = ();
+}
+
+struct Mismatched;
+impl Route for Mismatched {
+    const ID: u16 = 7;
+    const NAME: &'static str = "wrong.codec";
+    type Request = (u64, u64);
+    type Response = ();
+}
+
+struct Friends;
+impl Module for Friends {
+    fn register(self, routes: &mut Routes) -> io::Result<()> {
+        routes.register::<Greet, _, _>(|ctx, recipient| async move {
+            ctx.push(recipient, &Greeting(ctx.player))?;
+            Ok((ctx.room, ctx.sequence))
+        })
+    }
+}
+
+fn verify(data: &[u8]) -> io::Result<VerifiedPlayer> {
+    let id = match data {
+        b"one" => 1,
+        b"two" => 2,
+        _ => return Err(io::ErrorKind::PermissionDenied.into()),
+    };
+    Ok(VerifiedPlayer {
+        player: id,
+        last_sequence: 0,
+    })
+}
+
+fn world() -> World {
+    World::builder(12, verify)
+        .mount(Friends)
+        .unwrap()
+        .guard(|ctx| {
+            if ctx.player == 2 {
+                Err(Failure::Denied)
+            } else {
+                Ok(())
+            }
+        })
+        .build(8, Duration::from_secs(5))
+        .unwrap()
+}
+
+fn failure(err: io::Error) -> Failure {
+    *err.get_ref().unwrap().downcast_ref::<Failure>().unwrap()
+}
+
+#[test]
+fn invalid_world_and_listener_settings_are_rejected() {
+    assert!(
+        World::builder(12, verify)
+            .build(1, Duration::from_secs(5))
+            .is_err()
+    );
+    assert!(
+        World::builder(12, verify)
+            .mount(Friends)
+            .unwrap()
+            .mount(Friends)
+            .is_err()
+    );
+    let mut config = config();
+    config.listen = "0.0.0.0:1000".parse().unwrap();
+    assert!(config.validate().is_err());
+    config.listen = "127.0.0.1:1000".parse().unwrap();
+    config.world = config.listen;
+    assert!(config.validate().is_err());
+}
+
+#[tokio::test]
+async fn local_client_runs_the_full_protocol_and_fences_old_generations() -> io::Result<()> {
+    let world = world();
+    assert_eq!(world.routes().collect::<Vec<_>>(), [(7, "friend.greet")]);
+    assert!(world.local_client(b"bad").await.is_err());
+    let mut a = world.local_client(b"one").await?;
+    let mut b = world.local_client(b"two").await?;
+    assert_eq!(world.stats().online, 2);
+    assert_eq!(a.call::<Greet>(2).await?, (12, 1));
+    assert_eq!(
+        timeout(Duration::from_secs(1), b.next_event())
+            .await??
+            .decode::<Greeting>()
+            .unwrap(),
+        Greeting(1)
+    );
+    assert_eq!(
+        failure(b.call::<Greet>(1).await.unwrap_err()),
+        Failure::Denied
+    );
+    assert_eq!(
+        failure(a.call::<Unknown>(()).await.unwrap_err()),
+        Failure::UnknownRoute
+    );
+    assert_eq!(
+        failure(a.call::<Mismatched>((2, 42)).await.unwrap_err()),
+        Failure::Invalid
+    );
+    let old = a.generation();
+    let mut resumed = Client::resume(world.local_stream()?, a.disconnect()).await?;
+    assert!(resumed.generation() > old);
+    assert_eq!(resumed.sequence(), 3);
+    assert_eq!(resumed.call::<Greet>(1).await?, (12, 4));
+    assert_eq!(
+        resumed.next_event().await?.decode::<Greeting>().unwrap(),
+        Greeting(1)
+    );
+    resumed.logout().await?;
+    b.logout().await?;
+    assert_eq!(world.stats().calls, 5);
+    assert_eq!(world.stats().failures, 3);
+    assert_eq!(world.stats().online, 0);
+    world.local_client(b"one").await?.logout().await
+}
+
+#[tokio::test]
+async fn local_encoding_limit_preserves_the_connection_and_input_watermark() -> io::Result<()> {
+    struct EchoBytes;
+    impl Route for EchoBytes {
+        const ID: u16 = 42;
+        const NAME: &'static str = "echo.bytes";
+        type Request = Vec<u8>;
+        type Response = Vec<u8>;
+    }
+    impl Module for EchoBytes {
+        fn register(self, routes: &mut Routes) -> io::Result<()> {
+            routes.register::<EchoBytes, _, _>(|_, bytes| async { Ok(bytes) })
+        }
+    }
+    let world = World::builder(12, verify)
+        .mount(EchoBytes)?
+        .build(1, Duration::from_secs(5))?;
+    let mut client = world.local_client(b"one").await?;
+    // The Postcard vector length occupies three bytes at this payload size.
+    let exact = vec![42; 32 * 1024 - 3];
+    let oversized = vec![42; exact.len() + 1];
+    assert_eq!(
+        failure(client.call::<EchoBytes>(oversized).await.unwrap_err()),
+        Failure::Invalid
+    );
+    assert_eq!(client.sequence(), 0);
+    assert_eq!(world.stats().calls, 0);
+    assert_eq!(client.call::<EchoBytes>(exact.clone()).await?, exact);
+    assert_eq!(client.sequence(), 1);
+    assert_eq!(world.stats().calls, 1);
+    client.logout().await
+}
+
+fn config() -> AppConfig {
+    let addr = "127.0.0.1:0".parse().unwrap();
+    AppConfig {
+        listen: addr,
+        world: addr,
+        gateway_admin: addr,
+        world_admin: addr,
+        capacity: 8,
+    }
+}
+
+fn run(server: Server) -> (oneshot::Sender<()>, JoinHandle<io::Result<()>>) {
+    let (stop, rx) = oneshot::channel();
+    let task = tokio::spawn(server.run_until(async move { rx.await.map_err(io::Error::other) }));
+    (stop, task)
+}
+
+async fn http(addr: SocketAddr, path: &str) -> io::Result<String> {
+    let mut stream = TcpStream::connect(addr).await?;
+    stream
+        .write_all(format!("GET /{path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+        .await?;
+    let mut result = String::new();
+    stream.read_to_string(&mut result).await?;
+    Ok(result)
+}
+
+async fn expect_ready(addr: SocketAddr, status: u16) -> io::Result<()> {
+    timeout(Duration::from_secs(4), async {
+        loop {
+            if http(addr, "readyz")
+                .await?
+                .starts_with(&format!("HTTP/1.1 {status} "))
+            {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await?
+}
+
+async fn play(addr: SocketAddr) -> io::Result<()> {
+    let link = Tcp::connect(addr, TcpConfig::plain()).await?;
+    let mut a = Client::login(link, b"one").await?;
+    assert_eq!(a.call::<Greet>(1).await?, (12, 1));
+    assert_eq!(
+        timeout(Duration::from_secs(2), a.next_event())
+            .await??
+            .decode::<Greeting>()
+            .unwrap(),
+        Greeting(1)
+    );
+    a.logout().await
+}
+
+#[tokio::test]
+async fn monolith_uses_no_world_socket() -> io::Result<()> {
+    let mut settings = config();
+    let occupied = tokio::net::TcpListener::bind(settings.world).await?;
+    settings.world = occupied.local_addr()?;
+    let mono = Server::monolith(&settings, world()).await?;
+    let addr = mono.local_addr()?;
+    let admin = mono.admin_addr()?;
+    let (stop, task) = run(mono);
+    expect_ready(admin, 204).await?;
+    play(addr).await?;
+    assert!(
+        http(admin, "metrics")
+            .await?
+            .contains("liltwire_world_commands_total 1")
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap()
+}
+
+#[tokio::test]
+async fn gateway_probes_the_world_protocol_and_tracks_shutdown() -> io::Result<()> {
+    let mut settings = config();
+    let backend = Server::world(&settings, world()).await?;
+    settings.world = backend.local_addr()?;
+    let gateway = Server::gateway(&settings).await?;
+    let addr = gateway.local_addr()?;
+    let admin = gateway.admin_addr()?;
+    let (stop, task) = run(gateway);
+    // The World socket is bound, but no handler is serving yet.
+    expect_ready(admin, 503).await?;
+    assert!(http(admin, "healthz").await?.starts_with("HTTP/1.1 204"));
+    let (world_stop, world_task) = run(backend);
+    expect_ready(admin, 204).await?;
+    play(addr).await?;
+    assert!(
+        http(admin, "metrics")
+            .await?
+            .contains("liltwire_gateway_admitted_sessions_total 1")
+    );
+    world_stop.send(()).unwrap();
+    world_task.await.unwrap()?;
+    expect_ready(admin, 503).await?;
+    stop.send(()).unwrap();
+    task.await.unwrap()
+}
+
+struct Slow;
+impl Module for Slow {
+    fn register(self, routes: &mut Routes) -> io::Result<()> {
+        routes.register::<Greet, _, _>(|_, _| std::future::pending())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_call_consumes_its_sequence_and_cancellation_fences_the_socket() -> io::Result<()>
+{
+    let w = World::builder(12, verify)
+        .mount(Slow)?
+        .build(1, Duration::from_secs(30))?;
+    let mut a = w.local_client(b"one").await?;
+    assert_eq!(
+        failure(a.call::<Greet>(1).await.unwrap_err()),
+        Failure::Timeout
+    );
+    assert_eq!(a.sequence(), 1);
+    assert!(
+        timeout(Duration::from_millis(100), a.call::<Greet>(1))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        a.call::<Greet>(1).await.unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn server_owns_module_lifetime_on_stop_error() -> io::Result<()> {
+    use std::sync::{Arc, Mutex};
+    struct Audit(Arc<Mutex<Vec<&'static str>>>);
+    impl Lifecycle for Audit {
+        async fn start(&self) -> io::Result<()> {
+            self.0.lock().unwrap().push("start");
+            Ok(())
+        }
+        async fn stop(&self) -> io::Result<()> {
+            self.0.lock().unwrap().push("stop");
+            Ok(())
+        }
+        fn connected(&self, _: PlayerInfo) {
+            self.0.lock().unwrap().push("in")
+        }
+        fn disconnected(&self, _: PlayerInfo) {
+            self.0.lock().unwrap().push("out")
+        }
+    }
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let world = World::builder(1, verify)
+        .lifecycle(Audit(events.clone()))
+        .mount(Friends)?
+        .build(3, Duration::from_secs(30))?;
+    assert!(!world.is_running());
+    let service = Server::monolith(&config(), world.clone()).await?;
+    let addr = service.local_addr()?;
+    let (tx, rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async { rx.await.unwrap() }));
+    let link = Tcp::connect(addr, TcpConfig::plain()).await?;
+    let _client = Client::login(link, b"one").await?;
+    tx.send(Err(io::Error::other("simulated owner exit")))
+        .unwrap();
+    assert_eq!(
+        task.await.unwrap().unwrap_err().to_string(),
+        "simulated owner exit"
+    );
+    assert!(!world.is_running());
+    assert_eq!(*events.lock().unwrap(), ["start", "in", "out", "stop"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_refresh_changes_readiness_without_rebinding_clients() -> io::Result<()> {
+    use liltwire_app::providers::Source;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("routes.toml");
+    let mut settings = config();
+    let backend = Server::world(&settings, world()).await?;
+    settings.world = backend.local_addr()?;
+    let (end_world, world_task) = run(backend);
+    let publish = |revision, addr, healthy: &str| {
+        let doc = format!(
+            r#"[routes]
+service = "match"
+revision = {revision}
+target = "one"
+window_ms = 5000
+max_pause_ms = 1000
+parallelism = 1
+[routes.backends.one]
+addr = "{addr}"
+capacity = 8
+[discovery]
+healthy = [{healthy}]
+"#
+        );
+        std::fs::write(&file, doc)
+    };
+    publish(1, "192.0.2.1:9090".parse().unwrap(), "")?;
+    assert!(
+        Server::gateway_with_source(&settings, Source::file(&file))
+            .await
+            .is_err()
+    );
+    publish(1, settings.world, "\"one\"")?;
+    let gateway = Server::gateway_with_source(&settings, Source::file(&file)).await?;
+    let addr = gateway.local_addr()?;
+    let admin = gateway.admin_addr()?;
+    let (end_gateway, gateway_task) = run(gateway);
+    expect_ready(admin, 204).await?;
+    let mut active = Client::login(Tcp::connect(addr, TcpConfig::plain()).await?, b"one").await?;
+    publish(2, settings.world, "")?;
+    expect_ready(admin, 503).await?;
+    assert_eq!(active.call::<Greet>(1).await?, (12, 1));
+    publish(3, settings.world, "\"one\"")?;
+    expect_ready(admin, 204).await?;
+    active.logout().await?;
+    end_gateway.send(()).unwrap();
+    gateway_task.await.unwrap()?;
+    end_world.send(()).unwrap();
+    world_task.await.unwrap()
+}

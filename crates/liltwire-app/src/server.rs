@@ -1,0 +1,703 @@
+//! Local development runners. Bind the library entry points to protected
+//! sessions for deployment outside a trusted host.
+use crate::{
+    DEADLINE, LOGOUT, World,
+    client::{HEARTBEAT, HEARTBEAT_ACK, RENEW, RENEW_DENIED, RENEWED, ROOM_FULL},
+    invalid,
+    providers::Source,
+};
+#[cfg(feature = "adapters")]
+use crate::{
+    adapters::discovery::{WorldDiscovery, WorldRegistrar, WorldSource, WorldTarget},
+    infrastructure::{GatewayAdapters, Registration},
+};
+use bytes::{BufMut, Bytes, BytesMut};
+use liltwire::{Policy, Tcp, TcpConfig, TcpLimits, TcpListener, TcpSession};
+use liltwire_gateway::{Backend, Config, Gateway, GatewayLimits, admin, wire::Message};
+use serde::Deserialize;
+use std::{
+    io::{self, ErrorKind},
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+use tokio::{
+    task::JoinSet,
+    time::{Instant, timeout},
+};
+
+const PROBE: &[u8] = b"LWA1/ready";
+const READY: &[u8] = b"LWA1/available";
+
+/// Loopback listener addresses and capacity for the development runners.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppConfig {
+    /// Client-facing address shared by the monolith and split gateway.
+    pub listen: SocketAddr,
+    /// Trusted upstream address used for gateway traffic to a standalone World.
+    pub world: SocketAddr,
+    /// Read-only diagnostics listener for the gateway or monolith.
+    pub gateway_admin: SocketAddr,
+    /// Read-only diagnostics listener for a standalone World.
+    pub world_admin: SocketAddr,
+    /// Maximum concurrent service connections, between 1 and 65,535.
+    pub capacity: usize,
+}
+
+impl AppConfig {
+    /// Parse TOML and validate all endpoints before binding any sockets.
+    pub fn load(path: impl AsRef<std::path::Path>) -> io::Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let config: Self =
+            toml::from_str(&text).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Reject invalid capacity, non-loopback addresses and duplicate fixed endpoints.
+    pub fn validate(&self) -> io::Result<()> {
+        if !(1..=65535).contains(&self.capacity) {
+            return Err(invalid("capacity must be in 1..=65535"));
+        }
+        let endpoints = [
+            self.listen,
+            self.world,
+            self.gateway_admin,
+            self.world_admin,
+        ];
+        for (i, addr) in endpoints.iter().enumerate() {
+            if !addr.ip().is_loopback() || (addr.port() != 0 && endpoints[..i].contains(addr)) {
+                return Err(invalid(
+                    "development servers require separate loopback addresses",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+enum Service {
+    Monolith(World),
+    World(World),
+    Gateway(Gateway),
+}
+
+enum Discovery {
+    Snapshot(Source),
+    #[cfg(feature = "adapters")]
+    Worlds(WorldSource),
+}
+
+impl Discovery {
+    async fn load(
+        &self,
+        listen: SocketAddr,
+        admin: SocketAddr,
+    ) -> io::Result<crate::providers::DiscoverySnapshot> {
+        match self {
+            Self::Snapshot(source) => {
+                let next = source.load(DEADLINE).await?;
+                check_backends(&next.routes, listen, admin)?;
+                Ok(next)
+            }
+            #[cfg(feature = "adapters")]
+            Self::Worlds(source) => {
+                source
+                    .load_checked(DEADLINE, |routes| check_backends(routes, listen, admin))
+                    .await
+            }
+        }
+    }
+}
+
+/// A bound service and its diagnostics listener. Call `run_until` to begin serving.
+pub struct Server {
+    listener: TcpListener,
+    admin: tokio::net::TcpListener,
+    service: Service,
+    discovery: Option<Discovery>,
+    #[cfg(feature = "adapters")]
+    adapters: Option<Arc<GatewayAdapters>>,
+    #[cfg(feature = "adapters")]
+    registration: Option<Registration>,
+    readiness: Vec<Box<dyn Fn() -> bool + Send + Sync>>,
+    capacity: usize,
+}
+
+impl Server {
+    /// The same World serves the client directly with no backend socket.
+    pub async fn monolith(config: &AppConfig, world: World) -> io::Result<Self> {
+        Self::bind(config, Service::Monolith(world)).await
+    }
+
+    /// Start a standalone World accepting gateway control frames on a trusted link.
+    pub async fn world(config: &AppConfig, world: World) -> io::Result<Self> {
+        Self::bind(config, Service::World(world)).await
+    }
+
+    /// Bind a gateway that routes new clients to the single configured World.
+    pub async fn gateway(config: &AppConfig) -> io::Result<Self> {
+        config.validate()?;
+        let gateway = Gateway::with_limits(
+            Config {
+                service: "game".into(),
+                revision: 1,
+                target: "world".into(),
+                backends: [(
+                    "world".into(),
+                    Backend {
+                        addr: config.world,
+                        capacity: config.capacity,
+                    },
+                )]
+                .into(),
+                window_ms: 10000,
+                max_pause_ms: 1000,
+                parallelism: 1,
+            },
+            GatewayLimits {
+                max_sessions: config.capacity,
+                ..Default::default()
+            },
+        )?;
+        Self::bind(config, Service::Gateway(gateway)).await
+    }
+
+    /// Read a full, versioned snapshot before serving. Only interchangeable
+    /// backends may be load balanced. Stateful placements use serve_session_on.
+    pub async fn gateway_with_source(config: &AppConfig, source: Source) -> io::Result<Self> {
+        Self::discovered(config, Discovery::Snapshot(source)).await
+    }
+
+    /// Bind a scoped gateway for a trusted service route. Each connection's
+    /// region and realm come from the verified login or reconnect identity.
+    /// Keep a single target per scope for a process-local ticket issuer.
+    /// This runner uses a fixed snapshot. Hosts with live control planes
+    /// can apply [Gateway::reload_routes] directly on their own gateway.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid routes, adapter policies and non-loopback backends.
+    #[cfg(feature = "adapters")]
+    pub async fn gateway_with_routes(
+        config: &AppConfig,
+        snapshot: crate::providers::DiscoverySnapshot,
+        routes: liltwire_gateway::routing::WorldRoutes,
+        route: u16,
+        mut adapters: GatewayAdapters,
+    ) -> io::Result<Self> {
+        config.validate()?;
+        check_backends(&snapshot.routes, config.listen, config.gateway_admin)?;
+        let gateway = Gateway::with_routes(
+            snapshot.routes,
+            GatewayLimits {
+                max_sessions: config.capacity,
+                ..Default::default()
+            },
+            snapshot.discovery,
+            routes,
+        )?;
+        let server = Self::bind(config, Service::Gateway(gateway.clone())).await?;
+        check_backends(
+            &gateway.config(),
+            server.local_addr()?,
+            server.admin_addr()?,
+        )?;
+        adapters.route = Some(route);
+        server.with_gateway_adapters(adapters)
+    }
+
+    /// Refresh a pool of interchangeable Worlds from a custom directory.
+    /// Development runners only accept loopback addresses.
+    #[cfg(feature = "adapters")]
+    pub async fn gateway_with_discovery(
+        config: &AppConfig,
+        discovery: Arc<dyn WorldDiscovery>,
+    ) -> io::Result<Self> {
+        Self::discovered(
+            config,
+            Discovery::Worlds(WorldSource::new("game", discovery)?),
+        )
+        .await
+    }
+
+    async fn discovered(config: &AppConfig, source: Discovery) -> io::Result<Self> {
+        config.validate()?;
+        let snapshot = source.load(config.listen, config.gateway_admin).await?;
+        let gateway = snapshot.gateway(GatewayLimits {
+            max_sessions: config.capacity,
+            ..Default::default()
+        })?;
+        let mut server = Self::bind(config, Service::Gateway(gateway.clone())).await?;
+        check_backends(
+            &gateway.config(),
+            server.local_addr()?,
+            server.admin_addr()?,
+        )?;
+        server.discovery = Some(source);
+        Ok(server)
+    }
+
+    /// Require a fast dependency probe for readiness. This leaves liveness unchanged.
+    pub fn readiness_probe(mut self, ready: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.readiness.push(Box::new(ready));
+        self
+    }
+
+    /// Verify each login at the gateway before forwarding it to the World.
+    #[cfg(feature = "adapters")]
+    pub fn with_gateway_adapters(mut self, adapters: GatewayAdapters) -> io::Result<Self> {
+        if !matches!(self.service, Service::Gateway(_)) || self.adapters.is_some() {
+            return Err(invalid("a gateway accepts one adapter configuration"));
+        }
+        adapters.validate()?;
+        self.adapters = Some(Arc::new(adapters));
+        Ok(self)
+    }
+
+    /// Register a standalone World after startup. Loss of its lease stops the service.
+    #[cfg(feature = "adapters")]
+    pub fn with_registrar(
+        mut self,
+        registrar: Arc<dyn WorldRegistrar>,
+        world_id: &str,
+        ttl: Duration,
+        renew_interval: Duration,
+    ) -> io::Result<Self> {
+        if !matches!(self.service, Service::World(_)) || self.registration.is_some() {
+            return Err(invalid("only one registrar per standalone World"));
+        }
+        let target = WorldTarget {
+            world_id: world_id.into(),
+            addr: self.local_addr()?,
+            capacity: self.capacity,
+        };
+        target.validate()?;
+        self.registration = Some(Registration {
+            registrar,
+            target,
+            ttl,
+            renew_interval,
+        });
+        Ok(self)
+    }
+
+    async fn bind(config: &AppConfig, service: Service) -> io::Result<Self> {
+        config.validate()?;
+        let (addr, admin) = if matches!(service, Service::World(_)) {
+            (config.world, config.world_admin)
+        } else {
+            (config.listen, config.gateway_admin)
+        };
+        let limits = TcpLimits {
+            connections: config.capacity + 1,
+            ..Default::default()
+        };
+        let listener = Tcp::bind(addr, TcpConfig::plain().with_limits(limits)?).await?;
+        let admin = tokio::net::TcpListener::bind(admin).await?;
+        Ok(Self {
+            listener,
+            admin,
+            service,
+            discovery: None,
+            #[cfg(feature = "adapters")]
+            adapters: None,
+            #[cfg(feature = "adapters")]
+            registration: None,
+            readiness: Vec::new(),
+            capacity: config.capacity,
+        })
+    }
+
+    /// Return the actual bound address, including the port selected for a port-zero bind.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+    /// Return the diagnostics address for readiness, health and metrics queries.
+    pub fn admin_addr(&self) -> io::Result<SocketAddr> {
+        self.admin.local_addr()
+    }
+
+    /// Run service hooks and listeners until the stop future resolves.
+    /// Signal a clean stop with `Ok(())` to allow up to five seconds for peers
+    /// to finish. A stop error cancels connections immediately. Await this
+    /// method to completion so module cleanup runs after the sessions exit.
+    pub async fn run_until(self, stop: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+        let world = match &self.service {
+            Service::World(world) | Service::Monolith(world) => {
+                world.start().await?;
+                Some(world.clone())
+            }
+            Service::Gateway(_) => None,
+        };
+        let result = self.run(stop).await;
+        // Finish all admitted sessions before unwinding modules, even if the
+        // listener failed or the drain deadline forced task cancellation.
+        let Some(world) = world else { return result };
+        match (result, world.stop().await) {
+            (Err(run), Err(cleanup)) => Err(io::Error::new(
+                run.kind(),
+                format!("server failed ({run}), module shutdown failed ({cleanup})"),
+            )),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    async fn run(self, stop: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+        let mut connections = JoinSet::new();
+        let remote = match &self.service {
+            Service::Gateway(gateway) => Some(gateway.clone()),
+            _ => None,
+        };
+        let listen = self.local_addr()?;
+        let admin_addr = self.admin_addr()?;
+        let ready = Arc::new(AtomicBool::new(remote.is_none()));
+        let check = ready.clone();
+        let stats = self.service.clone();
+        let readiness = Arc::new(self.readiness);
+        let admin = admin::serve(
+            self.admin,
+            move || check.load(Relaxed) && readiness.iter().all(|probe| probe()),
+            move || match &stats {
+                Service::Gateway(gateway) => gateway.prometheus(),
+                Service::Monolith(w) | Service::World(w) => {
+                    let s = w.stats();
+                    format!(
+                        "liltwire_world_online {}\nliltwire_world_commands_total {}\nliltwire_world_failures_total {}\n\
+                         liltwire_world_panics_total {}\nliltwire_world_timeouts_total {}\n",
+                        s.online, s.calls, s.failures, s.panics, s.timeouts
+                    )
+                }
+            },
+        );
+        let refresh = async {
+            if let (Some(source), Some(gateway)) = (self.discovery, &remote) {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let update = source.load(listen, admin_addr).await.and_then(|next| {
+                        let current = gateway.config();
+                        if next.routes.service == current.service
+                            && next.routes.revision == current.revision
+                        {
+                            return Ok(());
+                        }
+                        gateway.reload_discovery(next.routes, next.discovery)
+                    });
+                    if let Err(e) = update {
+                        tracing::warn!(kind=?e.kind(),"discovery unchanged");
+                    }
+                }
+            }
+            std::future::pending::<()>().await
+        };
+        let probe = async {
+            if let Some(gateway) = &remote {
+                loop {
+                    ready.store(probe_pool(gateway).await, Relaxed);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            }
+            std::future::pending::<()>().await
+        };
+        #[cfg(feature = "adapters")]
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        #[cfg(feature = "adapters")]
+        let worker = crate::infrastructure::supervise(
+            self.registration,
+            self.adapters.clone(),
+            shutdown.clone(),
+        );
+        #[cfg(not(feature = "adapters"))]
+        let worker = std::future::pending::<io::Result<()>>();
+        tokio::pin!(stop, admin, probe, refresh, worker);
+        let outcome = loop {
+            tokio::select! {
+                result=&mut stop=>break result,
+                result=&mut worker=>break result.and(Err(io::Error::other("adapter stopped unexpectedly"))),
+                result=&mut admin=>break result,
+                ()=&mut probe=>unreachable!(),
+                ()=&mut refresh=>unreachable!(),
+                Some(result)=connections.join_next()=>{if let Err(e)=result { tracing::warn!("session task failed: {e}") }}
+                accepted=self.listener.accept_with_addr(), if connections.len()<self.capacity=>{
+                    let (stream, _peer)=match accepted {
+                        Ok(stream)=>stream,
+                        Err(e)=>break Err(e),
+                    };
+                    let service=self.service.clone();
+                    #[cfg(feature = "adapters")]
+                    let adapters=self.adapters.clone();
+                    #[cfg(feature = "adapters")]
+                    let cancel=shutdown.child_token();
+                    connections.spawn(async move{
+                        match service {
+                            #[cfg(feature = "adapters")]
+                            Service::Gateway(gateway) if let Some(options) = adapters => options.serve(&gateway,stream,_peer.ip(),cancel).await,
+                            Service::Gateway(gateway)=>gateway.serve_session(stream).await,
+                            Service::World(world)=>world.serve_backend(stream).await,
+                            Service::Monolith(world)=>world.serve(stream).await,
+                        }
+                    });
+                }
+            }
+        };
+        ready.store(false, Relaxed);
+        if let Service::Gateway(gateway) = self.service {
+            gateway.close_admissions();
+        }
+        drop(self.listener);
+        #[cfg(feature = "adapters")]
+        shutdown.cancel();
+        if let Err(err) = outcome {
+            connections.shutdown().await;
+            return Err(err);
+        }
+        let drain = async {
+            let sessions = async { while connections.join_next().await.is_some() {} };
+            #[cfg(feature = "adapters")]
+            {
+                let ((), result) = tokio::join!(sessions, worker);
+                result
+            }
+            #[cfg(not(feature = "adapters"))]
+            {
+                sessions.await;
+                io::Result::Ok(())
+            }
+        };
+        let result = tokio::select! {
+            result=&mut admin=>result,
+            result=timeout(DEADLINE,drain)=>result.map_err(io::Error::from).flatten(),
+        };
+        connections.shutdown().await;
+        result
+    }
+}
+
+fn check_backends(config: &Config, listen: SocketAddr, admin: SocketAddr) -> io::Result<()> {
+    if config.backends.len() > 64
+        || config
+            .backends
+            .values()
+            .any(|b| !b.addr.ip().is_loopback() || b.addr == listen || b.addr == admin)
+    {
+        return Err(invalid(
+            "development discovery requires at most 64 separate loopback backends",
+        ));
+    }
+    Ok(())
+}
+
+async fn probe_pool(gateway: &Gateway) -> bool {
+    let config = gateway.config();
+    let mut probes = JoinSet::new();
+    for backend in gateway.backend_stats(None) {
+        if backend.eligible && backend.revision == config.revision {
+            probes.spawn(timeout(
+                Duration::from_millis(500),
+                probe_world(config.backends[&backend.name].addr),
+            ));
+        }
+    }
+    while let Some(probe) = probes.join_next().await {
+        if matches!(probe, Ok(Ok(Ok(())))) {
+            // A healthy reply from an obsolete address cannot establish
+            // readiness for a newer configuration.
+            return gateway.config().revision == config.revision;
+        }
+    }
+    false
+}
+
+async fn probe_world(addr: SocketAddr) -> io::Result<()> {
+    let mut link = Tcp::connect(addr, TcpConfig::plain()).await?;
+    link.try_send(Bytes::from_static(PROBE), Policy::Required)?;
+    if link.recv().await?.as_deref() != Some(READY) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+struct Peer {
+    link: TcpSession,
+    upstream: bool,
+}
+
+impl Peer {
+    async fn finish(mut self, reply: Bytes) -> io::Result<()> {
+        self.send(reply)?;
+        // Let the gateway forward the final reply before backend EOF.
+        if self.upstream {
+            let _ = timeout(DEADLINE, self.link.recv()).await;
+            return Ok(());
+        }
+        self.link.drain_until(Instant::now() + DEADLINE).await
+    }
+
+    fn send(&mut self, body: Bytes) -> io::Result<()> {
+        let wire = if self.upstream {
+            Message::Data(body).encode()?
+        } else {
+            body
+        };
+        self.link.try_send(wire, Policy::Required)?;
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> io::Result<Option<Message>> {
+        let Some(body) = self.link.recv().await? else {
+            return Ok(None);
+        };
+        if !self.upstream {
+            return Ok(Some(Message::Data(body)));
+        }
+        Message::decode(body).map(Some)
+    }
+
+    // World state may belong to multiple players. The gateway must resume
+    // this connection instead of trying to move just one player's state.
+    async fn reject_freeze(&mut self) -> io::Result<()> {
+        self.link
+            .try_send(Message::Rejected.encode()?, Policy::Required)?;
+        if timeout(DEADLINE, self.recv()).await?? != Some(Message::Resume) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        self.link
+            .try_send(Message::Resumed.encode()?, Policy::Required)?;
+        Ok(())
+    }
+}
+
+impl World {
+    /// Serve one already protected or trusted, length-framed client session.
+    pub async fn serve(&self, link: TcpSession) -> io::Result<()> {
+        liltwire_observability::observe(
+            liltwire_observability::Operation::Session,
+            self.session(Peer {
+                link,
+                upstream: false,
+            }),
+        )
+        .await
+    }
+
+    /// The existing Gateway connects with its versioned Attach/Data protocol.
+    pub async fn serve_backend(&self, mut link: TcpSession) -> io::Result<()> {
+        let first = timeout(DEADLINE, link.recv())
+            .await??
+            .ok_or(ErrorKind::UnexpectedEof)?;
+        let reply = if first.as_ref() == PROBE {
+            Bytes::from_static(READY)
+        } else if matches!(Message::decode(first)?, Message::Attach { .. }) {
+            link.try_send(Message::Attached.encode()?, Policy::Required)?;
+            return liltwire_observability::observe(
+                liltwire_observability::Operation::Session,
+                self.session(Peer {
+                    link,
+                    upstream: true,
+                }),
+            )
+            .await;
+        } else {
+            Message::Rejected.encode()?
+        };
+        link.try_send(reply, Policy::Required)?;
+        link.drain_until(Instant::now() + DEADLINE).await
+    }
+
+    async fn session(&self, mut peer: Peer) -> io::Result<()> {
+        let mut connection = self.connected()?;
+        let login = timeout(DEADLINE, async {
+            loop {
+                match peer.recv().await? {
+                    Some(Message::Data(login)) => return io::Result::Ok(login),
+                    Some(Message::Freeze) => peer.reject_freeze().await?,
+                    _ => return Err(ErrorKind::InvalidData.into()),
+                }
+            }
+        })
+        .await??;
+        let (mut player, reply) = match self.authenticate(login, &mut connection) {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                // The retry delay is a hint in milliseconds. It grants no seat
+                // and does not extend a pending login ticket.
+                let mut reply = BytesMut::with_capacity(5);
+                reply.put_u8(ROOM_FULL);
+                reply.put_u32_le(1000);
+                return peer.finish(reply.freeze()).await;
+            }
+            result => result?,
+        };
+        peer.send(reply)?;
+        let revoked = player.revoked();
+        let idle = self.idle_timeout();
+        let timer = tokio::time::sleep(idle.unwrap_or_default());
+        tokio::pin!(revoked, timer);
+        loop {
+            let packet = tokio::select! {
+                () = &mut revoked => return Ok(()),
+                () = &mut timer, if idle.is_some() => return Err(ErrorKind::TimedOut.into()),
+                packet = peer.recv() => match packet? {
+                    None => return Ok(()),
+                    Some(Message::Data(packet)) => packet,
+                    Some(Message::Freeze) => {
+                        peer.reject_freeze().await?;
+                        continue;
+                    }
+                    _ => return Err(ErrorKind::InvalidData.into()),
+                },
+                event = player.events.recv() => {
+                    let Some(event) = event else { return Ok(()) };
+                    if !player.current() { return Ok(()) }
+                    peer.send(event)?;
+                    continue;
+                }
+            };
+            // A scheduled heartbeat cannot revive an expired connection when
+            // both the timer and the packet become ready on the same poll.
+            if idle.is_some() && Instant::now() >= timer.deadline() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            if packet.as_ref() == [LOGOUT] {
+                player.logout();
+                return peer.finish(Bytes::from_static(&[0x83])).await;
+            }
+            let (response, active) = if packet.as_ref() == HEARTBEAT {
+                (Bytes::from_static(HEARTBEAT_ACK), true)
+            } else if let Some(ticket) = packet.strip_prefix(RENEW) {
+                if ticket.len() != 32 {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                match player.renew_ticket(ticket) {
+                    Ok((next, ttl)) => {
+                        let mut response = BytesMut::with_capacity(37);
+                        response.put_u8(RENEWED);
+                        response.put_u32_le(ttl);
+                        response.extend_from_slice(&next);
+                        (response.freeze(), true)
+                    }
+                    Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                        (Bytes::from_static(RENEW_DENIED), false)
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                self.dispatch(&player, packet).await?
+            };
+            if !player.current() {
+                return Ok(());
+            }
+            // Only qualifying inbound activity extends this deadline. Pushes
+            // bypass this branch so a chatty server cannot keep an idle player alive.
+            if active && let Some(idle) = idle {
+                timer.as_mut().reset(Instant::now() + idle);
+            }
+            peer.send(response)?;
+        }
+    }
+}

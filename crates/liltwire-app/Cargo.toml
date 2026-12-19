@@ -1,0 +1,66 @@
+[package]
+name = "liltwire-app"
+description = "Typed game services and single-process or split World/Gateway runners"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+adapters = ["dep:liltwire-adapters", "dep:tokio-util"]
+kubernetes = ["adapters", "liltwire-adapters/kubernetes"]
+sql = ["postgres", "mysql"]
+providers = ["liltwire-providers/providers"]
+identity = ["providers", "liltwire-providers/identity"]
+otp = ["identity", "liltwire-providers/otp"]
+notification-alisms = ["identity", "liltwire-providers/notification-alisms"]
+payment-alipay = ["providers", "liltwire-providers/payment-alipay"]
+payment-apple = ["providers", "liltwire-providers/payment-apple"]
+payment-douyin = ["providers", "liltwire-providers/payment-douyin"]
+payment-quicksdk = ["providers", "liltwire-providers/payment-quicksdk"]
+payment-wechat-mini = ["providers", "liltwire-providers/payment-wechat-mini"]
+payment-wechat-pay = ["providers", "liltwire-providers/payment-wechat-pay"]
+full = [
+    "identity", "otp", "notification-alisms", "payment-alipay", "payment-apple",
+    "payment-douyin", "payment-quicksdk", "payment-wechat-mini", "payment-wechat-pay",
+]
+otlp = ["liltwire-observability/otlp"]
+profiling = ["liltwire-observability/profiling"]
+postgres = ["adapters", "liltwire-adapters/postgres", "dep:liltwire-storage", "liltwire-storage/postgres", "liltwire-providers/postgres"]
+mysql = ["adapters", "liltwire-adapters/mysql", "dep:liltwire-storage", "liltwire-storage/mysql", "liltwire-providers/mysql"]
+redis = ["adapters", "liltwire-adapters/redis", "dep:liltwire-storage", "liltwire-storage/redis", "liltwire-providers/redis"]
+fjall = ["dep:liltwire-storage", "liltwire-storage/fjall", "liltwire-providers/fjall"]
+sqlite = ["liltwire-providers/sqlite"]
+
+[dependencies]
+liltwire = { workspace = true, features = ["tcp"] }
+liltwire-adapters = { workspace = true, optional = true }
+liltwire-cluster.workspace = true
+liltwire-game.workspace = true
+liltwire-gateway.workspace = true
+liltwire-observability.workspace = true
+liltwire-providers.workspace = true
+liltwire-tables.workspace = true
+liltwire-storage = { workspace = true, optional = true }
+bytes.workspace = true
+futures-util.workspace = true
+postcard.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "net", "io-util", "fs"] }
+toml.workspace = true
+tokio-util = { workspace = true, optional = true }
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
+
+[[example]]
+name = "phone_login"
+required-features = ["otp"]

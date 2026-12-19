@@ -1960,6 +1960,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "liltwire-app"
+version = "0.1.0-beta.1"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "liltwire",
+ "liltwire-adapters",
+ "liltwire-cluster",
+ "liltwire-game",
+ "liltwire-gateway",
+ "liltwire-observability",
+ "liltwire-providers",
+ "liltwire-storage",
+ "liltwire-tables",
+ "postcard",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "liltwire-cluster"
 version = "0.1.0-beta.1"
 dependencies = [

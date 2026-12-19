@@ -1,0 +1,179 @@
+#![cfg(feature = "adapters")]
+
+use liltwire_app::{
+    adapters::state::MemoryReplayStore,
+    gateway::{Backend, Config, discovery::Discovery, routing::RouteKey},
+    infrastructure::GatewayAdapters,
+    network::{Tcp, TcpConfig},
+    prelude::*,
+    providers::DiscoverySnapshot,
+};
+use std::{io, sync::Arc, time::Duration};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+struct Profile;
+impl Route for Profile {
+    const ID: u16 = 25;
+    const NAME: &'static str = "profile";
+    type Request = ();
+    type Response = (u64, Identity);
+}
+impl Module for Profile {
+    fn register(self, routes: &mut Routes) -> io::Result<()> {
+        routes.register::<Self, _, _>(|ctx, ()| async move {
+            Ok((ctx.room, ctx.identity.ok_or(Failure::Denied)?))
+        })
+    }
+}
+
+const WAIT: Duration = Duration::from_secs(5);
+fn id(realm_id: u32) -> Identity {
+    Identity {
+        region_id: 7,
+        realm_id,
+        user_id: 5,
+        account_id: 6,
+        generation: 2,
+    }
+}
+fn world(realm_id: u32) -> io::Result<World> {
+    World::ticketed(
+        100 + u64::from(realm_id),
+        TicketPolicy {
+            region_id: 7,
+            realm_id,
+            ..Default::default()
+        },
+    )
+    .mount(Profile)?
+    .build(2, WAIT)
+}
+
+#[tokio::test(start_paused = true)]
+async fn ticket_inspection_cannot_consume_extend_or_repurpose_a_grant() -> io::Result<()> {
+    let world = world(1)?;
+    let ticket = world.issue_login(id(1), 4)?;
+    let mut login = vec![1];
+    login.extend_from_slice(ticket.as_bytes());
+    let a = world.verify_ticket(&login)?;
+    assert_eq!(a.identity, id(1));
+    assert_eq!(
+        a.ticket.as_ref().unwrap().0,
+        world.verify_ticket(&login)?.ticket.unwrap().0
+    );
+    assert_eq!(world.online_generation(id(1).user_id), None);
+    let mut resume = vec![2];
+    resume.extend_from_slice(&id(1).user_id.to_le_bytes());
+    resume.extend_from_slice(ticket.as_bytes());
+    assert!(world.verify_ticket(&resume).is_err());
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(world.verify_ticket(&login).is_err());
+    let grant = world.issue_login(id(1), 4)?;
+    login[1..].copy_from_slice(grant.as_bytes());
+    let a = world.local_client(grant.as_bytes()).await?;
+    assert!(world.verify_ticket(&login).is_err());
+    a.logout().await
+}
+
+#[tokio::test]
+async fn gateway_derives_realm_from_the_grant_before_selecting_the_issuer() -> io::Result<()> {
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let settings = AppConfig {
+        listen: addr,
+        world: addr,
+        gateway_admin: addr,
+        world_admin: addr,
+        capacity: 8,
+    };
+    let a = world(1)?;
+    let b = world(2)?;
+    let primary = Server::world(&settings, a.clone()).await?;
+    let secondary = Server::world(&settings, b.clone()).await?;
+    let snapshot = DiscoverySnapshot {
+        routes: Config {
+            service: "profiles".into(),
+            revision: 1,
+            target: "a".into(),
+            window_ms: 5000,
+            max_pause_ms: 500,
+            parallelism: 1,
+            backends: [
+                (
+                    "a".into(),
+                    Backend {
+                        addr: primary.local_addr()?,
+                        capacity: 4,
+                    },
+                ),
+                (
+                    "b".into(),
+                    Backend {
+                        addr: secondary.local_addr()?,
+                        capacity: 4,
+                    },
+                ),
+            ]
+            .into(),
+        },
+        discovery: Discovery {
+            healthy: ["a".into(), "b".into()].into(),
+            failure_threshold: 3,
+            cooldown_ms: 5000,
+        },
+    };
+    let key = |realm_id, route| RouteKey {
+        region_id: 7,
+        realm_id,
+        route,
+    };
+    let groups = [
+        (key(1, 0), ["a".into()].into()),
+        (key(2, 0), ["a".into()].into()),
+        (key(2, Profile::ID), ["b".into()].into()),
+    ]
+    .into();
+    let issuers = [a.clone(), b.clone()];
+    let mut adapters = GatewayAdapters::new("profiles", move |frame| {
+        std::future::ready(
+            issuers[0]
+                .verify_ticket(&frame)
+                .or_else(|_| issuers[1].verify_ticket(&frame)),
+        )
+    });
+    adapters.replay = Some(Arc::new(MemoryReplayStore::new()));
+    let gateway =
+        Server::gateway_with_routes(&settings, snapshot, groups, Profile::ID, adapters).await?;
+    let listen = gateway.local_addr()?;
+    let stop = CancellationToken::new();
+    let tasks = [primary, secondary, gateway].map(|service| {
+        let quit = stop.clone();
+        tokio::spawn(service.run_until(async move {
+            quit.cancelled().await;
+            Ok(())
+        }))
+    });
+    let connect = || Tcp::connect(listen, TcpConfig::plain());
+    let grant = b.issue_login(id(2), 4)?;
+    let mut player = Client::login(connect().await?, grant.as_bytes()).await?;
+    assert_eq!(player.call::<Profile>(()).await?, (102, id(2)));
+    assert!(
+        Client::login(connect().await?, grant.as_bytes())
+            .await
+            .is_err()
+    );
+    assert_eq!(a.stats().online, 0);
+    player.renew_ticket().await?;
+    let mut resumed = Client::resume(connect().await?, player.disconnect()).await?;
+    assert_eq!(resumed.sequence(), 5);
+    assert_eq!(resumed.call::<Profile>(()).await?, (102, id(2)));
+    let mut other = Client::login(connect().await?, a.issue_login(id(1), 1)?.as_bytes()).await?;
+    assert_eq!(other.call::<Profile>(()).await?, (101, id(1)));
+    resumed.logout().await?;
+    other.logout().await?;
+    stop.cancel();
+    for task in tasks {
+        timeout(WAIT, task).await???;
+    }
+    Ok(())
+}
