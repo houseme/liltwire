@@ -136,3 +136,32 @@ async fn replay_checks_all_rating_inputs() -> io::Result<()> {
     assert_eq!(store.load(user(1)).await?, initial);
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn shorter_deadlines_and_sparse_selection_keep_indexes_consistent() -> io::Result<()> {
+    let mut q = Matchmaker::new((1, 1), MemoryRatings::default(), policy(), 2, 8)?;
+    q.enqueue(request(1, 1)).await?;
+    let mut next = policy();
+    next.revision = 2;
+    next.relax_seconds = 1;
+    next.expire_seconds = 2;
+    q.publish(next)?;
+    q.enqueue(request(2, 2)).await?;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    q.enqueue(request(2, 1)).await?;
+    assert!(q.cancel(user(1)));
+    q.enqueue(request(3, 1)).await?;
+    q.enqueue(request(4, 2)).await?;
+    let a = q.poll(1, 91)?.unwrap();
+    assert_eq!(a.members, [user(2), user(4)]);
+    assert_eq!(q.status(user(3)), Status::Waiting);
+    q.enqueue(request(5, 2)).await?;
+    assert!(q.poll(1, 91).is_err());
+    assert_eq!(q.poll(1, 42)?.unwrap().members, [user(3), user(5)]);
+    q.close(91)?;
+    assert_eq!(q.status(user(3)), Status::Matched(42));
+    assert_eq!(q.status(user(4)), Status::Absent);
+    assert!(q.close(91).is_err());
+    q.close(42)?;
+    Ok(())
+}

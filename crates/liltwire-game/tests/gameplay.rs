@@ -302,3 +302,36 @@ fn sparse_aoi_matches_brute_force_across_world_boundaries() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn selected_groups_preserve_other_tickets_and_expiry_on_failure() -> io::Result<()> {
+    let mut lobby = Lobby::new(1, 6, 2)?;
+    for player in 1..=4 {
+        lobby.enqueue(player, 1)?;
+    }
+    lobby.enqueue(5, 2)?;
+    lobby.enqueue_with_timeout(6, 1, Duration::from_secs(1))?;
+    for invalid in [vec![1, 1], vec![2, 5], vec![6], vec![9, 1]] {
+        assert_eq!(
+            lobby.match_selected(1, invalid).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(lobby.waiting_count(), 6);
+    }
+    let room = lobby.match_selected(1, vec![4, 2])?;
+    assert_eq!(lobby.members(room), Some([4, 2].as_slice()));
+    assert_eq!(
+        lobby.match_selected(1, vec![1, 6]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    advance(Duration::from_secs(1)).await;
+    lobby.close(room)?;
+    assert_eq!(
+        lobby.match_selected(1, vec![1, 6]).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    let next = lobby.match_room(1)?.unwrap();
+    assert_eq!(lobby.members(next), Some([1, 3].as_slice()));
+    assert_eq!(lobby.waiting_count(), 1);
+    Ok(())
+}

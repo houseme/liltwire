@@ -56,7 +56,8 @@ pub struct Matchmaker<R> {
     lobby: Lobby,
     parties: Vec<Party>,
     active: BTreeMap<u64, u64>,
-    max_rooms: usize,
+    global_to_local: BTreeMap<u64, u64>,
+    next_expiry: Option<Instant>,
 }
 
 impl<R: RatingStore> Matchmaker<R> {
@@ -78,7 +79,8 @@ impl<R: RatingStore> Matchmaker<R> {
             policy,
             parties: Vec::new(),
             active: BTreeMap::new(),
-            max_rooms,
+            global_to_local: BTreeMap::new(),
+            next_expiry: None,
         })
     }
     /// Access the authoritative store to settle a completed game.
@@ -117,8 +119,16 @@ impl<R: RatingStore> Matchmaker<R> {
     }
     fn purge(&mut self) {
         let now = Instant::now();
+        // Cancellation may leave an earlier bound. Changing the policy can
+        // also give a newly arrived party the earliest deadline.
+        if self.next_expiry.is_none_or(|expiry| now < expiry) {
+            return;
+        }
+        self.next_expiry = None;
         self.parties.retain(|p| {
             if now < p.expires {
+                self.next_expiry =
+                    Some(self.next_expiry.map_or(p.expires, |old| old.min(p.expires)));
                 return true;
             }
             for &(id, _) in &p.request.members {
@@ -169,6 +179,7 @@ impl<R: RatingStore> Matchmaker<R> {
             }
         }
         let elo = (sum / request.members.len() as u64) as u32;
+        self.next_expiry = Some(self.next_expiry.map_or(expires, |old| old.min(expires)));
         self.parties.push(Party {
             request,
             joined,
@@ -179,7 +190,7 @@ impl<R: RatingStore> Matchmaker<R> {
     }
     /// Greedy oldest-first selection. A relaxed anchor drops role and score limits.
     pub fn poll(&mut self, mode: u32, global_room: u64) -> io::Result<Option<MatchResult>> {
-        if global_room == 0 || mode == 0 || self.active.values().any(|&id| id == global_room) {
+        if global_room == 0 || mode == 0 || self.global_to_local.contains_key(&global_room) {
             return Err(ErrorKind::InvalidInput.into());
         }
         self.purge();
@@ -219,46 +230,33 @@ impl<R: RatingStore> Matchmaker<R> {
         if !slots.is_empty() {
             return Ok(None);
         }
-        if self.lobby.room_count() >= self.max_rooms {
-            return Err(ErrorKind::WouldBlock.into());
-        }
-        // No await here. Reserve only after checking capacity. Selected players
-        // become a private group in mode zero, leaving other tickets untouched.
-        for &(_, _, user) in &players {
-            self.lobby.cancel(user);
-        }
-        for &i in selected.iter().rev() {
-            self.parties.remove(i);
-        }
-        let local = self.bind(&players).inspect_err(|_| {
-            for &(_, _, id) in &players {
-                self.lobby.cancel(id);
-            }
-        })?;
+        let local = self
+            .lobby
+            .match_selected(mode, players.iter().map(|p| p.2).collect())?;
+        let mut selected = selected.into_iter().peekable();
+        let mut index = 0;
+        self.parties.retain(|_| {
+            let keep = selected.next_if_eq(&index).is_none();
+            index += 1;
+            keep
+        });
         self.active.insert(local, global_room);
+        self.global_to_local.insert(global_room, local);
         Ok(Some(MatchResult {
             room: global_room,
             members: players,
             revision: self.policy.revision,
         }))
     }
-    fn bind(&mut self, players: &[Player]) -> io::Result<u64> {
-        for &(_, _, user) in players {
-            self.lobby.enqueue(user, 0)?;
-        }
-        self.lobby
-            .match_room(0)?
-            .ok_or(ErrorKind::InvalidData.into())
-    }
     /// Close after the authoritative owner has released the global room.
     pub fn close(&mut self, global_room: u64) -> io::Result<()> {
-        let (&local, _) = self
-            .active
-            .iter()
-            .find(|&(_, id)| *id == global_room)
+        let &local = self
+            .global_to_local
+            .get(&global_room)
             .ok_or(ErrorKind::NotFound)?;
         self.lobby.close(local)?;
         self.active.remove(&local);
+        self.global_to_local.remove(&global_room);
         Ok(())
     }
 }

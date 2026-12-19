@@ -236,19 +236,45 @@ impl Lobby {
         {
             return Ok(None);
         }
-        // Reserve the room before consuming tickets so a full lobby preserves FIFO.
         let room = self.allocate_room()?;
         let members: Vec<_> = self.queues[&mode]
             .values()
             .take(self.room_capacity)
             .copied()
             .collect();
+        self.seat(room, members);
+        Ok(Some(room))
+    }
+
+    /// Commit a full group chosen by an external matching policy. The player
+    /// order becomes the roster order. Every player must still hold a live
+    /// ticket in this mode. Invalid groups and capacity failures preserve
+    /// all unexpired tickets and their original deadlines.
+    pub fn match_selected(&mut self, mode: u32, members: Vec<u64>) -> io::Result<u64> {
+        self.purge_expired();
+        let mut seen = BTreeSet::new();
+        if members.len() != self.room_capacity
+            || members.iter().any(|player| {
+                !seen.insert(*player)
+                    || self
+                        .waiting
+                        .get(player)
+                        .is_none_or(|ticket| ticket.mode != mode)
+            })
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let room = self.allocate_room()?;
+        self.seat(room, members);
+        Ok(room)
+    }
+
+    fn seat(&mut self, room: u64, members: Vec<u64>) {
         for &player in &members {
             self.remove_waiter(player);
             self.assigned.insert(player, room);
         }
         self.rooms.insert(room, members);
-        Ok(Some(room))
     }
 
     /// Require the original room ID to protect newer assignments from a stale
