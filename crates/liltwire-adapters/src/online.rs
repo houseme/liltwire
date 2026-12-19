@@ -7,7 +7,7 @@ use crate::{Identity, SessionId, valid_name};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     io::{self, ErrorKind},
     sync::Mutex,
     time::{Duration, SystemTime},
@@ -177,12 +177,36 @@ struct Entry {
     groups: HashSet<String>,
 }
 
-impl Entry {
-    fn live_in(&self, region_id: u32, realm_id: u32, now: SystemTime) -> bool {
-        let identity = &self.lease.identity;
-        identity.region_id == region_id
-            && identity.realm_id == realm_id
-            && self.lease.expires_at > now
+#[derive(Debug, Default)]
+struct Realm {
+    users: HashMap<u64, HashSet<SessionId>>,
+    deadlines: BTreeSet<(SystemTime, SessionId)>,
+}
+
+#[derive(Debug, Default)]
+struct Directory {
+    entries: HashMap<SessionId, Entry>,
+    realms: HashMap<(u32, u32), Realm>,
+    // Reclaim idle realms even when subsequent traffic is elsewhere.
+    deadlines: BTreeSet<(SystemTime, SessionId)>,
+}
+
+impl Directory {
+    fn remove(&mut self, sid: SessionId) {
+        let lease = self.entries.remove(&sid).expect("indexed session").lease;
+        let id = lease.identity;
+        let key = (id.region_id, id.realm_id);
+        let realm = self.realms.get_mut(&key).expect("indexed realm");
+        let user = realm.users.get_mut(&id.user_id).expect("indexed player");
+        user.remove(&sid);
+        if user.is_empty() {
+            realm.users.remove(&id.user_id);
+        }
+        realm.deadlines.remove(&(lease.expires_at, sid));
+        self.deadlines.remove(&(lease.expires_at, sid));
+        if realm.users.is_empty() {
+            self.realms.remove(&key);
+        }
     }
 }
 
@@ -190,7 +214,7 @@ impl Entry {
 /// Expired entries are filtered on reads and reclaimed during login.
 #[derive(Debug)]
 pub struct MemoryOnlineDirectory {
-    entries: Mutex<HashMap<SessionId, Entry>>,
+    state: Mutex<Directory>,
     origin: Instant,
     wall: SystemTime,
 }
@@ -205,7 +229,7 @@ impl MemoryOnlineDirectory {
     /// Start empty, measuring elapsed time with the monotonic clock.
     pub fn new() -> Self {
         Self {
-            entries: Mutex::default(),
+            state: Mutex::default(),
             origin: Instant::now(),
             wall: SystemTime::now(),
         }
@@ -225,20 +249,16 @@ impl MemoryOnlineDirectory {
             .filter(|entry| entry.lease == *lease && lease.expires_at > now)
     }
 
-    fn select(
-        &self,
-        region_id: u32,
-        realm_id: u32,
-        matches: impl Fn(&Entry) -> bool,
-    ) -> io::Result<Vec<SessionLease>> {
-        validate_realm(region_id, realm_id)?;
-        let entries = self.entries.lock().expect("online directory poisoned");
+    fn live(&self) -> std::sync::MutexGuard<'_, Directory> {
+        let mut state = self.state.lock().expect("online directory poisoned");
         let now = self.now();
-        Ok(entries
-            .values()
-            .filter(|e| e.live_in(region_id, realm_id, now) && matches(e))
-            .map(|e| e.lease.clone())
-            .collect())
+        while let Some(&(at, sid)) = state.deadlines.first() {
+            if at > now {
+                break;
+            }
+            state.remove(sid);
+        }
+        state
     }
 }
 
@@ -254,58 +274,63 @@ impl OnlineDirectory for MemoryOnlineDirectory {
     ) -> io::Result<OnlineAdmission> {
         validate_login(session_id, gateway_id, &identity, policy)?;
         let ttl = Duration::from_millis(ttl_ms(ttl)?);
-        let mut entries = self.entries.lock().expect("online directory poisoned");
-        let now = self.now();
-        entries.retain(|_, e| e.lease.expires_at > now);
-        if entries.contains_key(&session_id) {
+        let mut state = self.live();
+        if state.entries.contains_key(&session_id) {
             return Err(ErrorKind::AlreadyExists.into());
         }
+        let key = (identity.region_id, identity.realm_id);
         let mut displaced = Vec::new();
-        let mut count = 0;
-        let mut earliest = None;
-        for e in entries
-            .values()
-            .filter(|e| e.live_in(identity.region_id, identity.realm_id, now))
-        {
-            let old = &e.lease;
-            if old.identity.user_id == identity.user_id {
+        if let Some(realm) = state.realms.get(&key) {
+            if let Some(ids) = realm.users.get(&identity.user_id) {
                 match policy.duplicate {
                     DuplicateLoginMode::RejectNew => return Ok(OnlineAdmission::Duplicate),
-                    DuplicateLoginMode::KickExisting => {
-                        if old.identity.account_id != identity.account_id
-                            || old.identity.generation > identity.generation
-                        {
-                            return Ok(OnlineAdmission::Duplicate);
-                        }
-                        displaced.push(old.clone());
-                    }
                     DuplicateLoginMode::AllowMultiple => (),
+                    DuplicateLoginMode::KickExisting => {
+                        for sid in ids {
+                            let old = &state.entries[sid].lease;
+                            if old.identity.account_id != identity.account_id
+                                || old.identity.generation > identity.generation
+                            {
+                                return Ok(OnlineAdmission::Duplicate);
+                            }
+                            displaced.push(old.clone());
+                        }
+                    }
                 }
             }
-            count += 1;
-            earliest = Some(old.expires_at.min(earliest.unwrap_or(old.expires_at)));
-        }
-        // Replacement frees the displaced slots in the admission calculation.
-        // Do not remove any live entry until the entire decision succeeds.
-        if policy
-            .realm_capacity
-            .is_some_and(|cap| count - displaced.len() >= cap)
-        {
-            let expiry = earliest.expect("a full realm has at least one live session");
-            return Ok(OnlineAdmission::RealmFull {
-                retry_after: expiry.duration_since(now).expect("live session"),
-            });
+            if policy
+                .realm_capacity
+                .is_some_and(|cap| realm.deadlines.len() - displaced.len() >= cap)
+            {
+                let expiry = realm.deadlines.first().expect("full realm").0;
+                return Ok(OnlineAdmission::RealmFull {
+                    retry_after: expiry
+                        .duration_since(self.now())
+                        .unwrap_or_default()
+                        .max(Duration::from_millis(1)),
+                });
+            }
         }
         for old in &displaced {
-            entries.remove(&old.session_id);
+            state.remove(old.session_id);
         }
+        let now = self.now();
         let lease = SessionLease {
             session_id,
             gateway_id: gateway_id.into(),
             identity,
             expires_at: now + ttl,
         };
-        entries.insert(
+        let deadline = (lease.expires_at, session_id);
+        state.deadlines.insert(deadline);
+        let realm = state.realms.entry(key).or_default();
+        realm.deadlines.insert(deadline);
+        realm
+            .users
+            .entry(identity.user_id)
+            .or_default()
+            .insert(session_id);
+        state.entries.insert(
             session_id,
             Entry {
                 lease: lease.clone(),
@@ -317,27 +342,38 @@ impl OnlineDirectory for MemoryOnlineDirectory {
 
     async fn renew(&self, lease: &SessionLease, ttl: Duration) -> io::Result<Option<SessionLease>> {
         let ttl = Duration::from_millis(ttl_ms(ttl)?);
-        let mut entries = self.entries.lock().expect("online directory poisoned");
+        let mut state = self.live();
         let now = self.now();
-        Ok(Self::owned(&mut entries, lease, now).map(|e| {
-            e.lease.expires_at = now + ttl;
-            e.lease.clone()
-        }))
+        let Some(entry) = Self::owned(&mut state.entries, lease, now) else {
+            return Ok(None);
+        };
+        entry.lease.expires_at = now + ttl;
+        let renewed = entry.lease.clone();
+        let old = (lease.expires_at, lease.session_id);
+        let next = (renewed.expires_at, lease.session_id);
+        state.deadlines.remove(&old);
+        state.deadlines.insert(next);
+        let key = (lease.identity.region_id, lease.identity.realm_id);
+        let realm = state.realms.get_mut(&key).expect("indexed realm");
+        realm.deadlines.remove(&old);
+        realm.deadlines.insert(next);
+        Ok(Some(renewed))
     }
 
     async fn unregister(&self, lease: &SessionLease) -> io::Result<bool> {
-        let mut entries = self.entries.lock().expect("online directory poisoned");
-        if Self::owned(&mut entries, lease, self.now()).is_none() {
+        let mut state = self.live();
+        if Self::owned(&mut state.entries, lease, self.now()).is_none() {
             return Ok(false);
         }
-        entries.remove(&lease.session_id);
+        state.remove(lease.session_id);
         Ok(true)
     }
 
     async fn session(&self, session_id: SessionId) -> io::Result<Option<SessionLease>> {
         require(!session_id.is_nil())?;
-        let entries = self.entries.lock().expect("online directory poisoned");
-        Ok(entries
+        Ok(self
+            .live()
+            .entries
             .get(&session_id)
             .filter(|e| e.lease.expires_at > self.now())
             .map(|e| e.lease.clone()))
@@ -350,13 +386,22 @@ impl OnlineDirectory for MemoryOnlineDirectory {
         user_id: u64,
     ) -> io::Result<Vec<SessionLease>> {
         require(user_id != 0)?;
-        self.select(region_id, realm_id, |e| e.lease.identity.user_id == user_id)
+        validate_realm(region_id, realm_id)?;
+        let state = self.live();
+        Ok(state
+            .realms
+            .get(&(region_id, realm_id))
+            .and_then(|r| r.users.get(&user_id))
+            .into_iter()
+            .flatten()
+            .map(|sid| state.entries[sid].lease.clone())
+            .collect())
     }
 
     async fn track_group(&self, lease: &SessionLease, group: &str) -> io::Result<bool> {
         validate_group(group)?;
-        let mut entries = self.entries.lock().expect("online directory poisoned");
-        let Some(e) = Self::owned(&mut entries, lease, self.now()) else {
+        let mut state = self.live();
+        let Some(e) = Self::owned(&mut state.entries, lease, self.now()) else {
             return Ok(false);
         };
         if e.groups.len() >= MAX_GROUPS && !e.groups.contains(group) {
@@ -368,8 +413,8 @@ impl OnlineDirectory for MemoryOnlineDirectory {
 
     async fn untrack_group(&self, lease: &SessionLease, group: &str) -> io::Result<bool> {
         validate_group(group)?;
-        let mut entries = self.entries.lock().expect("online directory poisoned");
-        let Some(e) = Self::owned(&mut entries, lease, self.now()) else {
+        let mut state = self.live();
+        let Some(e) = Self::owned(&mut state.entries, lease, self.now()) else {
             return Ok(false);
         };
         e.groups.remove(group);
@@ -383,7 +428,17 @@ impl OnlineDirectory for MemoryOnlineDirectory {
         group: &str,
     ) -> io::Result<Vec<SessionLease>> {
         validate_group(group)?;
-        self.select(region_id, realm_id, |e| e.groups.contains(group))
+        validate_realm(region_id, realm_id)?;
+        let state = self.live();
+        Ok(state
+            .realms
+            .get(&(region_id, realm_id))
+            .into_iter()
+            .flat_map(|r| &r.deadlines)
+            .map(|(_, sid)| &state.entries[sid])
+            .filter(|e| e.groups.contains(group))
+            .map(|e| e.lease.clone())
+            .collect())
     }
 }
 
@@ -391,18 +446,13 @@ impl OnlineDirectory for MemoryOnlineDirectory {
 impl OnlineStatsReader for MemoryOnlineDirectory {
     async fn stats(&self, region_id: u32, realm_id: u32) -> io::Result<OnlineStats> {
         validate_realm(region_id, realm_id)?;
-        let entries = self.entries.lock().expect("online directory poisoned");
-        let now = self.now();
-        let mut users = HashSet::new();
-        let mut stats = OnlineStats::default();
-        for entry in entries
-            .values()
-            .filter(|e| e.live_in(region_id, realm_id, now))
-        {
-            users.insert(entry.lease.identity.user_id);
-            stats.session_count += 1;
-        }
-        stats.user_count = users.len() as u64;
-        Ok(stats)
+        let state = self.live();
+        Ok(state
+            .realms
+            .get(&(region_id, realm_id))
+            .map_or_else(OnlineStats::default, |r| OnlineStats {
+                session_count: r.deadlines.len() as u64,
+                user_count: r.users.len() as u64,
+            }))
     }
 }

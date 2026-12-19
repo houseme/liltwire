@@ -271,3 +271,29 @@ async fn redis_contract() -> io::Result<()> {
     assert!(directory.unregister(&live).await?);
     race(directory).await
 }
+
+#[tokio::test(start_paused = true)]
+async fn renewal_moves_indexes_and_expiry_reclaims_only_the_old_realm() -> io::Result<()> {
+    let dir = MemoryOnlineDirectory::new();
+    let first = login(&dir, player(1)).await?;
+    let second = login(
+        &dir,
+        Identity {
+            realm_id: 3,
+            ..player(1)
+        },
+    )
+    .await?;
+    tokio::time::advance(TTL / 2).await;
+    let renewed = dir.renew(&first, TTL).await?.unwrap();
+    tokio::time::advance(TTL / 2).await;
+    assert_eq!(dir.stats(1, 3).await?, OnlineStats::default());
+    assert_eq!(
+        dir.user_sessions(1, 2, 1).await?,
+        std::slice::from_ref(&renewed)
+    );
+    assert!(!dir.unregister(&second).await?);
+    assert!(dir.unregister(&renewed).await?);
+    assert_eq!(dir.stats(1, 2).await?, OnlineStats::default());
+    Ok(())
+}
