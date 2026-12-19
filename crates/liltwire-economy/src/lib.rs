@@ -188,11 +188,12 @@ impl Bank {
     /// insufficient funds. A timeout requires retry with that very same ID.
     pub async fn apply(&self, request: Request) -> io::Result<Receipt> {
         request.validate()?;
+        let key = request.key();
         for _ in 0..64 {
             let Some((head, raw)) = self.idle().await? else {
                 continue;
             };
-            if let Some(bytes) = self.0.get(&request.key()).await? {
+            if let Some(bytes) = self.0.get(&key).await? {
                 let id = storage::decode(&bytes)?;
                 let order = self.order(id).await?.ok_or(ErrorKind::InvalidData)?;
                 if request != order.request {
@@ -219,11 +220,7 @@ impl Bank {
                 .compare_exchange(storage::HEAD, raw.as_deref(), &data)
                 .await?
             {
-                self.finish(&next, &data).await?;
-                return self
-                    .reconcile(id)
-                    .await?
-                    .ok_or(ErrorKind::InvalidData.into());
+                return self.finish(next, &data).await?.receipt();
             }
         }
         Err(ErrorKind::WouldBlock.into())

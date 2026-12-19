@@ -87,8 +87,8 @@ impl Bank {
 
     /// The head fences concurrent writers. Replaying a partially posted order
     /// is safe because each account remembers its highest (operation, leg).
-    pub(super) async fn finish(&self, head: &Head, raw: &[u8]) -> io::Result<()> {
-        let mut order = head.pending.clone().ok_or(ErrorKind::InvalidData)?;
+    pub(super) async fn finish(&self, head: Head, raw: &[u8]) -> io::Result<TransferOrder> {
+        let mut order = head.pending.ok_or(ErrorKind::InvalidData)?;
         if !order.entries.is_empty() {
             self.post(&order, 0).await?;
         }
@@ -107,7 +107,9 @@ impl Bank {
         self.0
             .compare_exchange(HEAD, Some(raw), &encode(&next)?)
             .await?;
-        Ok(())
+        // A competing helper can only advance this immutable plan after
+        // publishing the same journal and index. Later writes are unrelated.
+        Ok(order)
     }
 
     pub(super) async fn idle(&self) -> io::Result<Option<(Head, Option<Vec<u8>>)>> {
@@ -121,7 +123,7 @@ impl Bank {
             if head.last.checked_add(1) != Some(order.operation_id) {
                 return Err(ErrorKind::InvalidData.into());
             }
-            self.finish(&head, raw.as_deref().ok_or(ErrorKind::InvalidData)?)
+            self.finish(head, raw.as_deref().ok_or(ErrorKind::InvalidData)?)
                 .await?;
             return Ok(None);
         }
@@ -184,7 +186,7 @@ mod tests {
         db.post(&order, 0).await?;
         assert_eq!(Bank::new(db.0.clone()).recover().await?, 2);
         db.credit(p, 1, 3, "c", "refund").await?;
-        db.finish(&head, &data).await?;
+        db.finish(head, &data).await?;
         assert_eq!(db.balance(p, 1).await?, 5);
         assert_eq!(db.balance(q, 1).await?, 5);
         Ok(())

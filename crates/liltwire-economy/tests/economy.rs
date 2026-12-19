@@ -126,3 +126,26 @@ async fn entitlement_and_item_keys_are_separate() -> io::Result<()> {
     assert_eq!(b.asset_balance(P, AssetKind::Entitlement(1)).await?, 1);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_retries_return_the_committed_receipt() -> io::Result<()> {
+    let bank = Bank::memory();
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(16));
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..16 {
+        let bank = bank.clone();
+        let start = start.clone();
+        tasks.spawn(async move {
+            start.wait().await;
+            bank.credit(P, 1, 5, "duplicate", "award").await
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        let receipt = result??;
+        assert_eq!((receipt.operation_id, receipt.balance), (1, 5));
+        assert_eq!(bank.reconcile(receipt.operation_id).await?, Some(receipt));
+    }
+    assert_eq!(bank.balance(P, 1).await?, 5);
+    assert!(bank.order(2).await?.is_none());
+    Ok(())
+}
