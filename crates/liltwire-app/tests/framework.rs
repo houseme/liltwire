@@ -240,6 +240,29 @@ async fn play(addr: SocketAddr) -> io::Result<()> {
 }
 
 #[tokio::test]
+async fn dependency_outage_only_changes_readiness() -> io::Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    };
+    let dependency = Arc::new(AtomicBool::new(false));
+    let probe = dependency.clone();
+    let server = Server::monolith(&config(), world())
+        .await?
+        .readiness_probe(move || probe.load(Relaxed));
+    let admin = server.admin_addr()?;
+    let (stop, task) = run(server);
+    expect_ready(admin, 503).await?;
+    assert!(http(admin, "healthz").await?.starts_with("HTTP/1.1 204"));
+    dependency.store(true, Relaxed);
+    expect_ready(admin, 204).await?;
+    dependency.store(false, Relaxed);
+    expect_ready(admin, 503).await?;
+    stop.send(()).unwrap();
+    task.await?
+}
+
+#[tokio::test]
 async fn monolith_uses_no_world_socket() -> io::Result<()> {
     let mut settings = config();
     let occupied = tokio::net::TcpListener::bind(settings.world).await?;

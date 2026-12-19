@@ -418,6 +418,7 @@ impl Server {
         tokio::pin!(stop, admin, probe, refresh, worker);
         let outcome = loop {
             tokio::select! {
+                biased;
                 result=&mut stop=>break result,
                 result=&mut worker=>break result.and(Err(io::Error::other("adapter stopped unexpectedly"))),
                 result=&mut admin=>break result,
@@ -431,13 +432,11 @@ impl Server {
                     };
                     let service=self.service.clone();
                     #[cfg(feature = "adapters")]
-                    let adapters=self.adapters.clone();
-                    #[cfg(feature = "adapters")]
-                    let cancel=shutdown.child_token();
+                    let adapters=self.adapters.clone().map(|options| (options,shutdown.child_token()));
                     connections.spawn(async move{
                         match service {
                             #[cfg(feature = "adapters")]
-                            Service::Gateway(gateway) if let Some(options) = adapters => options.serve(&gateway,stream,_peer.ip(),cancel).await,
+                            Service::Gateway(gateway) if let Some((options,cancel)) = adapters => options.serve(&gateway,stream,_peer.ip(),cancel).await,
                             Service::Gateway(gateway)=>gateway.serve_session(stream).await,
                             Service::World(world)=>world.serve_backend(stream).await,
                             Service::Monolith(world)=>world.serve(stream).await,

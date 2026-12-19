@@ -343,7 +343,8 @@ async fn replacement(
 #[tokio::test]
 async fn rejects_unsafe_gateway_compositions() -> io::Result<()> {
     let mut config = config();
-    config.world = "127.0.0.1:18000".parse().unwrap();
+    let backend = Server::world(&config, world()?).await?;
+    config.world = backend.local_addr()?;
     let mut opts = adapters("gateway");
     opts.duplicate = DuplicateLoginMode::KickExisting;
     opts.directory = Some(Arc::new(MemoryOnlineDirectory::new()));
@@ -361,12 +362,7 @@ async fn rejects_unsafe_gateway_compositions() -> io::Result<()> {
             .with_gateway_adapters(opts)
             .is_err()
     );
-    assert!(
-        Server::world(&config, world()?)
-            .await?
-            .with_gateway_adapters(adapters("a"))
-            .is_err()
-    );
+    assert!(backend.with_gateway_adapters(adapters("a")).is_err());
     Ok(())
 }
 
