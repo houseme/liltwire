@@ -209,6 +209,7 @@ async fn shared_store_consumes_only_once() -> ProviderResult<()> {
 
 #[derive(Default)]
 struct SlowSender {
+    succeed: bool,
     started: Notify,
     release: Notify,
     sender: Sender,
@@ -221,30 +222,75 @@ impl OtpSender for SlowSender {
         if self.sender.0.lock().unwrap().len() == 1 {
             self.started.notify_one();
             self.release.notified().await;
-            return Err(ProviderError::Unavailable);
+            if !self.succeed {
+                return Err(ProviderError::Unavailable);
+            }
         }
         Ok(())
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn delayed_delivery_error_cannot_delete_newer_challenge() -> ProviderResult<()> {
-    let sender = Arc::new(SlowSender::default());
-    let config = OtpConfig::default();
+async fn delayed_delivery_cannot_return_or_cancel_a_replaced_challenge() -> ProviderResult<()> {
+    for succeed in [false, true] {
+        let sender = Arc::new(SlowSender {
+            succeed,
+            ..Default::default()
+        });
+        let config = OtpConfig::default();
+        let service = OtpService::with_memory(config, vec![7; 32], sender.clone())?;
+        let first = service.clone();
+        let pending = tokio::spawn(async move { first.issue(PHONE, "login").await });
+        sender.started.notified().await;
+        advance(config.cooldown).await;
+        let current = service.issue(PHONE, "login").await?;
+        sender.release.notify_one();
+        assert!(matches!(
+            pending.await.unwrap(),
+            Err(ProviderError::Unavailable)
+        ));
+        service
+            .verify(&current.id, PHONE, &sender.sender.code(), "login")
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_confirmation_preserves_the_only_attempt() -> ProviderResult<()> {
+    let sender = Arc::new(SlowSender {
+        succeed: true,
+        ..Default::default()
+    });
+    let config = OtpConfig {
+        max_attempts: 1,
+        ..Default::default()
+    };
     let service = OtpService::with_memory(config, vec![7; 32], sender.clone())?;
     let first = service.clone();
     let pending = tokio::spawn(async move { first.issue(PHONE, "login").await });
     sender.started.notified().await;
     advance(config.cooldown).await;
-    let current = service.issue(PHONE, "login").await?;
     sender.release.notify_one();
-    assert!(matches!(
-        pending.await.unwrap(),
-        Err(ProviderError::Unavailable)
-    ));
+    let current = pending.await.unwrap()?;
+    assert_eq!(current.expires_in, config.ttl - config.cooldown);
     service
         .verify(&current.id, PHONE, &sender.sender.code(), "login")
         .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_delivery_stops_at_challenge_expiry() -> ProviderResult<()> {
+    let sender = Arc::new(SlowSender::default());
+    let config = OtpConfig::default();
+    let service = OtpService::with_memory(config, vec![7; 32], sender)?;
+    let result = tokio::time::timeout(
+        config.ttl + Duration::from_secs(1),
+        service.issue(PHONE, "login"),
+    )
+    .await;
+    assert!(matches!(result, Ok(Err(ProviderError::Unavailable))));
+    Ok(())
 }
 
 const ACCOUNT: Principal = Principal {

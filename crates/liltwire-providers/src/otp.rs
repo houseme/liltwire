@@ -88,6 +88,7 @@ pub struct OtpOperation {
 
 enum Action {
     Issue(OtpConfig, [u8; 32]),
+    Confirm,
     Verify([u8; 32]),
     Cancel,
 }
@@ -116,6 +117,11 @@ impl OtpOperation {
                         .checked_add(config.cooldown)
                         .ok_or(ProviderError::Unavailable)?,
                 });
+            }
+            Action::Confirm => {
+                if !slot.is_some_and(|r| r.id == self.id && r.remaining > 0 && now < r.expires_at) {
+                    return Err(ProviderError::Unavailable);
+                }
             }
             Action::Verify(digest) => {
                 let record = slot
@@ -179,7 +185,8 @@ impl OtpStore for MemoryOtpStore {
             .lock()
             .map_err(|_| ProviderError::Unavailable)?;
         let now = self.epoch.elapsed();
-        let mut slot = records.get(&key).copied();
+        let old = records.get(&key).copied();
+        let mut slot = old;
         if slot.is_none()
             && matches!(operation.action, Action::Issue(..))
             && records.len() == self.capacity
@@ -190,7 +197,9 @@ impl OtpStore for MemoryOtpStore {
             }
         }
         let result = operation.apply(&mut slot, now);
-        if let Some(record) = slot {
+        if let Some(record) = slot
+            && slot != old
+        {
             records.insert(key, record);
         }
         result
@@ -275,6 +284,7 @@ impl OtpService {
 
     /// Reserve a challenge before sending to a canonical E.164 phone number.
     /// Delivery failures invalidate the challenge and retain its cooldown.
+    /// Requires a Tokio timer. Delivery shares the challenge's lifetime.
     pub async fn issue(&self, phone: &str, purpose: &str) -> ProviderResult<OtpChallenge> {
         let key = self.key(phone, purpose)?;
         let mut id = [0; 16];
@@ -299,7 +309,16 @@ impl OtpService {
                 },
             )
             .await?;
-        if let Err(error) = self.sender.send_code(phone, &code, purpose).await {
+        let deadline = started + self.config.ttl;
+        if Instant::now() >= deadline {
+            return Err(ProviderError::Unavailable);
+        }
+        let delivery =
+            tokio::time::timeout_at(deadline, self.sender.send_code(phone, &code, purpose))
+                .await
+                .unwrap_or(Err(ProviderError::Unavailable));
+        drop(code);
+        if let Err(error) = delivery {
             self.store
                 .apply(
                     key,
@@ -310,6 +329,19 @@ impl OtpService {
                 )
                 .await?;
             return Err(error);
+        }
+        // Only a slow delivery can overlap a replacement. Keep the normal path
+        // to one store operation and never consume a guess during confirmation.
+        if started.elapsed() >= self.config.cooldown {
+            self.store
+                .apply(
+                    key,
+                    OtpOperation {
+                        id,
+                        action: Action::Confirm,
+                    },
+                )
+                .await?;
         }
         let expires_in = self.config.ttl.saturating_sub(started.elapsed());
         if expires_in.is_zero() {
