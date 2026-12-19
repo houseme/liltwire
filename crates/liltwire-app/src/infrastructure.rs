@@ -7,7 +7,7 @@ use crate::{
     adapters::{
         Identity, SessionId,
         admission::{AdmissionController, AdmissionDecision, AdmissionStage},
-        discovery::{WorldRegistrar, WorldTarget, run_registration},
+        discovery::{WorldRegistrar, WorldTarget, run_registration_with_ready},
         messaging::{PushRequest, PushTransport, SessionControl, SessionControlTransport},
         online::{
             DuplicateLoginMode, OnlineAdmission, OnlineAdmissionPolicy, OnlineDirectory,
@@ -30,7 +30,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::{
-    sync::{broadcast, mpsc},
+    sync::{broadcast, mpsc, oneshot},
     time::{Instant, sleep_until, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
@@ -270,9 +270,7 @@ impl GatewayAdapters {
             realm_id: login.identity.realm_id,
             route,
         });
-        if let Some(key) = key {
-            gateway.check_route(key)?;
-        }
+        gateway.check_admission(key)?;
         if let Some(store) = &self.replay {
             let (id, expiry) = login.ticket.as_ref().ok_or(ErrorKind::PermissionDenied)?;
             if !store.reserve_for(id, *expiry, owner).await? {
@@ -325,7 +323,7 @@ impl GatewayAdapters {
         let session_id = SessionId::new_v4();
         let mut connection = Connection {
             gateway: self,
-            upstream: gateway,
+            login_deadline: Instant::now() + DEADLINE,
             event: GatewayEvent {
                 session_id,
                 phase: SessionPhase::Connected,
@@ -336,9 +334,33 @@ impl GatewayAdapters {
         let (frame, login, route) = tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(()),
-            login = timeout(DEADLINE, self.verify_login(gateway, &mut front, peer, session_id)) => login??,
+            login = timeout_at(connection.login_deadline, self.verify_login(gateway, &mut front, peer, session_id)) => login??,
         };
         let id = login.identity;
+        // A preflight cannot reserve the last slot or prove reachability.
+        // Wait for Attach before displacing any writer. No login bytes have
+        // entered the relay yet, so a failed attach can release this attempt.
+        let (incoming, rx) = mpsc::channel(16);
+        let (tx, outgoing) = mpsc::channel(16);
+        let (signal, attached) = oneshot::channel();
+        let mut upstream = Box::pin(gateway.serve_messages_with_attach(
+            rx,
+            tx,
+            route,
+            connection.login_deadline,
+            signal,
+        ));
+        let admission = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(ErrorKind::Interrupted.into()),
+            result = &mut upstream => result.and(Err(ErrorKind::UnexpectedEof.into())),
+            result = attached => result.map_err(|_| io::Error::from(ErrorKind::UnexpectedEof)),
+        };
+        if let Err(error) = admission {
+            drop(upstream);
+            timeout(DEADLINE, self.release(&login, session_id)).await??;
+            return Err(error);
+        }
         let (pushes, events) = mpsc::channel(16);
         self.peers.lock().expect("gateway peers poisoned").insert(
             session_id,
@@ -361,17 +383,19 @@ impl GatewayAdapters {
                     .get(&(id.region_id, id.realm_id))
                     .copied(),
             };
-            let result = timeout(
-                self.lease_ttl.min(DEADLINE),
+            let result = timeout_at(
+                (sent + self.lease_ttl).min(connection.login_deadline),
                 directory.acquire(session_id, &self.gateway_id, id, self.lease_ttl, policy),
             )
             .await??;
             match result {
                 OnlineAdmission::Duplicate => {
+                    drop(upstream);
                     timeout(DEADLINE, self.release(&login, session_id)).await??;
                     return Err(ErrorKind::AlreadyExists.into());
                 }
                 OnlineAdmission::RealmFull { retry_after } => {
+                    drop(upstream);
                     timeout(DEADLINE, self.release(&login, session_id)).await??;
                     let mut reply = BytesMut::with_capacity(5);
                     reply.put_u8(ROOM_FULL);
@@ -392,7 +416,9 @@ impl GatewayAdapters {
             biased;
             () = cancel.cancelled() => Ok(()),
             result = self.maintain(id, &mut lease, sent) => result,
-            result = connection.relay(front, frame, login, route, displaced, events) => result,
+            // Drop the backend slot before waiting on directory cleanup.
+            result = upstream => result,
+            result = connection.relay(front, frame, login, (incoming, outgoing), displaced, events) => result,
         };
         if let (Some(directory), Some(lease)) = (&self.directory, lease) {
             timeout(DEADLINE, directory.unregister(&lease)).await??;
@@ -403,7 +429,7 @@ impl GatewayAdapters {
 
 struct Connection<'a> {
     gateway: &'a GatewayAdapters,
-    upstream: &'a Gateway,
+    login_deadline: Instant,
     event: GatewayEvent,
 }
 
@@ -415,89 +441,77 @@ impl Connection<'_> {
         mut front: TcpSession,
         frame: Bytes,
         login: VerifiedLogin,
-        route: Option<RouteKey>,
+        (incoming, mut outgoing): (mpsc::Sender<Bytes>, mpsc::Receiver<Bytes>),
         displaced: Vec<SessionLease>,
         mut events: mpsc::Receiver<PushRequest>,
     ) -> io::Result<()> {
-        let gateway = self.upstream;
         let session_id = self.event.session_id;
         let id = login.identity;
-        let (incoming, rx) = mpsc::channel(16);
-        let (tx, mut outgoing) = mpsc::channel(16);
-        let forward = async {
-            let welcome = timeout(DEADLINE, async {
-                if let Some(bus) = &self.gateway.control {
-                    for old in displaced {
-                        bus.send_control(
-                            &old.gateway_id,
-                            SessionControl::Kick {
-                                session_id: old.session_id,
-                            },
-                        )
-                        .await?;
-                    }
-                }
-                incoming
-                    .try_send(frame)
-                    .map_err(|_| ErrorKind::BrokenPipe)?;
-                let reply: Bytes = outgoing.recv().await.ok_or(ErrorKind::UnexpectedEof)?;
-                if reply.len() == 5 && reply[0] == ROOM_FULL {
-                    self.gateway.release(&login, session_id).await?;
-                    return Ok(reply);
-                }
-                if !matches!(reply.len(), 65 | 69)
-                    || reply[0] != 0x81
-                    || reply[1..9] != id.user_id.to_le_bytes()
-                {
-                    return Err(io::Error::from(ErrorKind::PermissionDenied));
-                }
-                self.gateway.current(id).await?;
-                if let Some(directory) = &self.gateway.directory
-                    && !directory.session(session_id).await?.is_some_and(|lease| {
-                        lease.identity == id && lease.gateway_id == self.gateway.gateway_id
-                    })
-                {
-                    return Err(ErrorKind::PermissionDenied.into());
-                }
-                self.event.identity = Some(id);
-                self.event.phase = SessionPhase::Authenticated;
-                self.publish();
-                Ok(reply)
-            })
-            .await??;
-            let refused = welcome[0] == ROOM_FULL;
-            front.try_send(welcome, Policy::Required)?;
-            if refused {
-                return front.drain_until(Instant::now() + DEADLINE).await;
+        let welcome = timeout_at(self.login_deadline, async {
+            if Instant::now() >= self.login_deadline {
+                return Err(ErrorKind::TimedOut.into());
             }
-            loop {
-                tokio::select! {
-                    frame=front.recv()=>match frame? {
-                        Some(body)=>incoming.try_send(body).map_err(|_|ErrorKind::WouldBlock)?,
-                        None=>return Ok(()),
-                    },
-                    reply=outgoing.recv()=>{
-                        front.try_send(reply.ok_or(ErrorKind::UnexpectedEof)?,Policy::Required)?;
-                    }
-                    Some(push)=events.recv()=>{
-                        let mut packet=BytesMut::with_capacity(3+push.payload.len());
-                        packet.put_u8(PUSH);
-                        packet.put_u16_le(push.event_id);
-                        packet.extend_from_slice(&push.payload);
-                        front.try_send(packet.freeze(),Policy::Required)?;
-                    }
+            if let Some(bus) = &self.gateway.control {
+                for old in displaced {
+                    bus.send_control(
+                        &old.gateway_id,
+                        SessionControl::Kick {
+                            session_id: old.session_id,
+                        },
+                    )
+                    .await?;
                 }
             }
-        };
-        let upstream = async {
-            match route {
-                None => gateway.serve_messages(rx, tx).await,
-                Some(key) => gateway.serve_messages_for(rx, tx, key, None).await,
+            incoming
+                .try_send(frame)
+                .map_err(|_| ErrorKind::BrokenPipe)?;
+            let reply: Bytes = outgoing.recv().await.ok_or(ErrorKind::UnexpectedEof)?;
+            if reply.len() == 5 && reply[0] == ROOM_FULL {
+                self.gateway.release(&login, session_id).await?;
+                return Ok(reply);
             }
-        };
-        tokio::select! {
-            result=upstream=>result,
-            result=forward=>result,
+            if !matches!(reply.len(), 65 | 69)
+                || reply[0] != 0x81
+                || reply[1..9] != id.user_id.to_le_bytes()
+            {
+                return Err(io::Error::from(ErrorKind::PermissionDenied));
+            }
+            self.gateway.current(id).await?;
+            if let Some(directory) = &self.gateway.directory
+                && !directory.session(session_id).await?.is_some_and(|lease| {
+                    lease.identity == id && lease.gateway_id == self.gateway.gateway_id
+                })
+            {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            self.event.identity = Some(id);
+            self.event.phase = SessionPhase::Authenticated;
+            self.publish();
+            Ok(reply)
+        })
+        .await??;
+        let refused = welcome[0] == ROOM_FULL;
+        front.try_send(welcome, Policy::Required)?;
+        if refused {
+            return front.drain_until(Instant::now() + DEADLINE).await;
+        }
+        loop {
+            tokio::select! {
+                frame=front.recv()=>match frame? {
+                    Some(body)=>incoming.try_send(body).map_err(|_|ErrorKind::WouldBlock)?,
+                    None=>return Ok(()),
+                },
+                reply=outgoing.recv()=>{
+                    front.try_send(reply.ok_or(ErrorKind::UnexpectedEof)?,Policy::Required)?;
+                }
+                Some(push)=events.recv()=>{
+                    let mut packet=BytesMut::with_capacity(3+push.payload.len());
+                    packet.put_u8(PUSH);
+                    packet.put_u16_le(push.event_id);
+                    packet.extend_from_slice(&push.payload);
+                    front.try_send(packet.freeze(),Policy::Required)?;
+                }
+            }
         }
     }
 
@@ -531,14 +545,16 @@ pub(crate) async fn supervise(
     registration: Option<Registration>,
     adapters: Option<Arc<GatewayAdapters>>,
     shutdown: CancellationToken,
+    registered: &tokio::sync::Notify,
 ) -> io::Result<()> {
     if let Some(r) = registration {
-        run_registration(
+        run_registration_with_ready(
             r.registrar.as_ref(),
             r.target,
             r.ttl,
             r.renew_interval,
             shutdown,
+            || registered.notify_one(),
         )
         .await
     } else if let Some(options) = adapters {

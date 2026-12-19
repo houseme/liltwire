@@ -5,7 +5,7 @@ use liltwire_app::{
     adapters::{
         Identity,
         admission::{AdmissionAdmin, AdmissionConfig, MemoryAdmissionController, RealmAdmission},
-        discovery::{MemoryWorldRegistry, WorldDiscovery},
+        discovery::{MemoryWorldRegistry, WorldDiscovery, WorldRegistrar},
         messaging::{
             MemoryBus, OnlineDirectoryTargetResolver, PushTarget, PushTransport, SessionControl,
             SessionControlTransport,
@@ -14,7 +14,9 @@ use liltwire_app::{
             DuplicateLoginMode, MemoryOnlineDirectory, OnlineBackend, OnlineDirectory,
             OnlineStatsReader,
         },
-        state::{MemoryAccountVersionStore, MemoryReplayStore, MutableAccountVersionStore},
+        state::{
+            MemoryAccountVersionStore, MemoryReplayStore, MutableAccountVersionStore, ReplayStore,
+        },
     },
     infrastructure::{GatewayAdapters, VerifiedLogin},
     network::{Tcp, TcpConfig},
@@ -132,10 +134,48 @@ async fn login(addr: SocketAddr, token: &[u8]) -> io::Result<Client> {
 
 #[tokio::test]
 async fn registry_drives_split_routing_admission_push_and_cleanup() -> io::Result<()> {
+    registry_flow(
+        Arc::new(MemoryWorldRegistry::default()),
+        Arc::new(MemoryOnlineDirectory::new()),
+        Arc::new(MemoryBus::new(8)?),
+        Arc::new(MemoryReplayStore::new()),
+    )
+    .await
+}
+
+#[cfg(feature = "redis")]
+#[tokio::test]
+#[ignore = "requires LILTWIRE_TEST_REDIS pointing at a disposable Redis instance"]
+async fn redis_registration_admission_push_and_cleanup() -> io::Result<()> {
+    use liltwire_app::adapters::{
+        SessionId,
+        discovery::RedisWorldRegistry,
+        messaging::{RedisBus, StreamConfig},
+        online::RedisOnlineDirectory,
+        redis::RedisBackend,
+        state::RedisReplayStore,
+    };
+    let backend = RedisBackend::connect(
+        &std::env::var("LILTWIRE_TEST_REDIS").unwrap(),
+        &format!("world:{}", SessionId::new_v4()),
+    )
+    .await?;
+    registry_flow(
+        Arc::new(RedisWorldRegistry::new(backend.clone())),
+        Arc::new(RedisOnlineDirectory::new(backend.clone())),
+        Arc::new(RedisBus::new(backend.clone(), StreamConfig::default())?),
+        Arc::new(RedisReplayStore::new(backend)),
+    )
+    .await
+}
+
+async fn registry_flow(
+    registry: Arc<impl WorldRegistrar + WorldDiscovery + 'static>,
+    directory: Arc<dyn OnlineBackend>,
+    bus: Arc<impl PushTransport + SessionControlTransport + 'static>,
+    replay: Arc<dyn ReplayStore>,
+) -> io::Result<()> {
     let stop = CancellationToken::new();
-    let registry = Arc::new(MemoryWorldRegistry::default());
-    let directory = Arc::new(MemoryOnlineDirectory::new());
-    let bus = Arc::new(MemoryBus::new(8)?);
     let resolver = Arc::new(OnlineDirectoryTargetResolver::new(directory.clone()));
     let service = builder()?
         .push_transport(bus.clone(), resolver)
@@ -158,7 +198,7 @@ async fn registry_drives_split_routing_admission_push_and_cleanup() -> io::Resul
     let versions = Arc::new(MemoryAccountVersionStore::new());
     let mut options = adapters("gateway-a");
     options.directory = Some(directory.clone());
-    options.replay = Some(Arc::new(MemoryReplayStore::new()));
+    options.replay = Some(replay);
     options.versions = Some(versions.clone());
     options.admission = vec![Arc::new(RealmAdmission::new([(1, 3)])?), admission.clone()];
     options.realm_capacity.insert((1, 3), 1);
@@ -206,10 +246,19 @@ async fn registry_drives_split_routing_admission_push_and_cleanup() -> io::Resul
     .await?;
     assert!(timeout(LIMIT, a.next_event()).await?.is_err());
     wait_empty(directory.as_ref()).await?;
-    let events = std::iter::from_fn(|| changes.try_recv().ok())
-        .filter(|event| event.session_id == lease.session_id)
-        .map(|event| (event.phase, event.identity))
-        .collect::<Vec<_>>();
+    let events = timeout(LIMIT, async {
+        let mut events = Vec::new();
+        loop {
+            let event = changes.recv().await.unwrap();
+            if event.session_id == lease.session_id {
+                events.push((event.phase, event.identity));
+                if event.phase == SessionPhase::Closed {
+                    return events;
+                }
+            }
+        }
+    })
+    .await?;
     assert_eq!(
         events,
         [
@@ -238,6 +287,84 @@ async fn wait_empty(directory: &dyn OnlineStatsReader) -> io::Result<()> {
         io::Result::Ok(())
     })
     .await?
+}
+
+#[tokio::test]
+async fn full_discovery_pool_preserves_the_existing_player_and_retry_ticket() -> io::Result<()> {
+    let stop = CancellationToken::new();
+    let backend = Server::world(&config(), world()?).await?;
+    let source =
+        liltwire_app::providers::Source::dns("game", "127.0.0.1", backend.local_addr()?.port(), 1)?;
+    let directory = Arc::new(MemoryOnlineDirectory::new());
+    let mut opts = adapters("only-gateway");
+    opts.directory = Some(directory.clone());
+    opts.duplicate = DuplicateLoginMode::KickExisting;
+    opts.control = Some(Arc::new(MemoryBus::new(8)?));
+    opts.replay = Some(Arc::new(MemoryReplayStore::new()));
+    let mut events = opts.subscribe_sessions();
+    let server = Server::gateway_with_source(&config(), source)
+        .await?
+        .with_gateway_adapters(opts)?;
+    let addr = server.local_addr()?;
+    let backend = run(backend, &stop);
+    let gateway = run(server, &stop);
+    let mut original = login(addr, b"one").await?;
+    let lease = directory.user_sessions(1, 3, 1).await?.pop().unwrap();
+    assert!(login(addr, b"again").await.is_err());
+    assert_eq!(
+        directory.session(lease.session_id).await?,
+        Some(lease.clone())
+    );
+    original.heartbeat().await?;
+    original.logout().await?;
+    timeout(LIMIT, async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.session_id == lease.session_id && event.phase == SessionPhase::Closed {
+                break;
+            }
+        }
+    })
+    .await?;
+    login(addr, b"again").await?.logout().await?;
+    stop.cancel();
+    timeout(LIMIT, gateway).await???;
+    timeout(LIMIT, backend).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_attach_releases_only_the_unforwarded_login() -> io::Result<()> {
+    use liltwire_app::{gateway::wire::Message, network::Policy};
+    let mut cfg = config();
+    let listener = Tcp::bind(cfg.world, TcpConfig::plain()).await?;
+    cfg.world = listener.local_addr()?;
+    let replay = Arc::new(MemoryReplayStore::new());
+    let mut opts = adapters("retry");
+    opts.replay = Some(replay.clone());
+    let server = Server::gateway(&cfg).await?.with_gateway_adapters(opts)?;
+    let addr = server.local_addr()?;
+    let stop = CancellationToken::new();
+    let gateway = run(server, &stop);
+    let reject = async {
+        loop {
+            let mut link = listener.accept().await?;
+            let packet = link.recv().await?.ok_or(io::ErrorKind::UnexpectedEof)?;
+            if packet.as_ref() == b"LWA1/ready" {
+                continue;
+            }
+            assert!(matches!(Message::decode(packet)?, Message::Attach { .. }));
+            link.try_send(Message::Rejected.encode()?, Policy::Required)?;
+            return link.drain_until(tokio::time::Instant::now() + LIMIT).await;
+        }
+    };
+    let (attempt, rejection) =
+        timeout(LIMIT, async { tokio::join!(login(addr, b"one"), reject) }).await?;
+    rejection?;
+    assert!(attempt.is_err());
+    assert!(replay.reserve("a", SystemTime::now() + LIMIT).await?);
+    stop.cancel();
+    timeout(LIMIT, gateway).await??
 }
 
 #[tokio::test]
@@ -278,7 +405,7 @@ async fn redis_cluster_kicks_and_pushes_across_gateways() -> io::Result<()> {
 async fn replacement(
     directory: Arc<dyn OnlineBackend>,
     bus: Arc<impl PushTransport + SessionControlTransport + 'static>,
-    replay: Arc<dyn liltwire_app::adapters::state::ReplayStore>,
+    replay: Arc<dyn ReplayStore>,
 ) -> io::Result<()> {
     let stop = CancellationToken::new();
     let mut tasks = Vec::new();

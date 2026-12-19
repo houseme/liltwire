@@ -282,6 +282,92 @@ async fn monolith_uses_no_world_socket() -> io::Result<()> {
     task.await.unwrap()
 }
 
+#[cfg(feature = "adapters")]
+#[tokio::test]
+async fn world_is_live_but_not_routable_until_registration_succeeds() -> io::Result<()> {
+    use liltwire_app::{
+        adapters::discovery::{
+            MemoryWorldRegistry, WorldDiscovery, WorldLease, WorldRegistrar, WorldTarget,
+        },
+        network::Policy,
+    };
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Delayed {
+        registry: MemoryWorldRegistry,
+        release: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl WorldRegistrar for Delayed {
+        async fn register(&self, target: WorldTarget, ttl: Duration) -> io::Result<WorldLease> {
+            self.release.notified().await;
+            self.registry.register(target, ttl).await
+        }
+        async fn renew(&self, lease: &WorldLease) -> io::Result<()> {
+            self.registry.renew(lease).await
+        }
+        async fn unregister(&self, lease: &WorldLease) -> io::Result<()> {
+            self.registry.unregister(lease).await
+        }
+    }
+
+    let registrar = Arc::new(Delayed::default());
+    let backend = Server::world(&config(), world()).await?.with_registrar(
+        registrar.clone(),
+        "world-a",
+        Duration::from_secs(30),
+        Duration::from_secs(10),
+    )?;
+    let admin = backend.admin_addr()?;
+    let addr = backend.local_addr()?;
+    let (stop, task) = run(backend);
+    let mut probe = Tcp::connect(addr, TcpConfig::plain()).await?;
+    probe.try_send(b"LWA1/ready".as_slice().into(), Policy::Required)?;
+    assert!(http(admin, "healthz").await?.starts_with("HTTP/1.1 204"));
+    assert!(http(admin, "readyz").await?.starts_with("HTTP/1.1 503"));
+    assert!(
+        timeout(Duration::from_millis(50), probe.recv())
+            .await
+            .is_err()
+    );
+    registrar.release.notify_one();
+    expect_ready(admin, 204).await?;
+    assert_eq!(
+        timeout(Duration::from_secs(2), probe.recv())
+            .await??
+            .as_deref(),
+        Some(b"LWA1/available".as_slice())
+    );
+    stop.send(()).unwrap();
+    task.await??;
+    assert!(registrar.registry.discover().await?.is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "adapters")]
+#[tokio::test]
+async fn rejects_invalid_registration_timing_before_starting_modules() -> io::Result<()> {
+    use liltwire_app::adapters::discovery::MemoryWorldRegistry;
+    let registrar = std::sync::Arc::new(MemoryWorldRegistry::default());
+    for (ttl, interval) in [
+        (Duration::from_secs(1), Duration::ZERO),
+        (Duration::from_secs(3), Duration::from_secs(2)),
+        (Duration::from_micros(2500), Duration::from_millis(1)),
+        (Duration::from_secs(86401), Duration::from_secs(1)),
+    ] {
+        assert!(matches!(
+            Server::world(&config(), world()).await?.with_registrar(
+                registrar.clone(), "world-a", ttl, interval
+            ),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn gateway_probes_the_world_protocol_and_tracks_shutdown() -> io::Result<()> {
     let mut settings = config();

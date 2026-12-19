@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use liltwire_adapters::discovery::{
     DnsWorldDiscovery, MemoryWorldRegistry, WorldDiscovery, WorldLease, WorldRegistrar,
-    WorldSource, WorldTarget, run_registration,
+    WorldSource, WorldTarget, run_registration, run_registration_with_ready,
 };
 use liltwire_gateway::GatewayLimits;
 use std::{
@@ -99,6 +99,39 @@ async fn supervisor_renews_and_unregisters_on_cancellation() -> io::Result<()> {
     tokio::join!(running, check).0?;
     assert!(registry.discover().await?.is_empty());
     Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_initial_grant_never_reports_ready() {
+    struct Delayed;
+    #[async_trait]
+    impl WorldRegistrar for Delayed {
+        async fn register(&self, world: WorldTarget, ttl: Duration) -> io::Result<WorldLease> {
+            // Both the timeout and the inner result become ready on this poll.
+            let lease = MemoryWorldRegistry::default().register(world, ttl).await?;
+            advance(ttl).await;
+            Ok(lease)
+        }
+        async fn renew(&self, _: &WorldLease) -> io::Result<()> {
+            panic!("late registration cannot be renewed");
+        }
+        async fn unregister(&self, _: &WorldLease) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut notified = false;
+    let error = run_registration_with_ready(
+        &Delayed,
+        target(7001),
+        TTL,
+        TTL / 2,
+        CancellationToken::new(),
+        || notified = true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert!(!notified);
 }
 
 #[tokio::test(start_paused = true)]

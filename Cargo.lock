@@ -1963,6 +1963,7 @@ dependencies = [
 name = "liltwire-app"
 version = "0.1.0-beta.1"
 dependencies = [
+ "async-trait",
  "bytes",
  "futures-util",
  "liltwire",

@@ -260,7 +260,9 @@ impl Server {
         Ok(self)
     }
 
-    /// Register a standalone World after startup. Loss of its lease stops the service.
+    /// Register a standalone World after startup. Health checks remain live
+    /// during registration. Accept upstream traffic only after the first lease.
+    /// Loss of its lease stops the service.
     #[cfg(feature = "adapters")]
     pub fn with_registrar(
         mut self,
@@ -278,6 +280,7 @@ impl Server {
             capacity: self.capacity,
         };
         target.validate()?;
+        crate::adapters::discovery::validate_registration_timing(ttl, renew_interval)?;
         self.registration = Some(Registration {
             registrar,
             target,
@@ -357,7 +360,12 @@ impl Server {
         };
         let listen = self.local_addr()?;
         let admin_addr = self.admin_addr()?;
-        let ready = Arc::new(AtomicBool::new(remote.is_none()));
+        #[cfg(feature = "adapters")]
+        let mut registering = self.registration.is_some();
+        #[cfg(not(feature = "adapters"))]
+        let mut registering = false;
+        let registered = tokio::sync::Notify::new();
+        let ready = Arc::new(AtomicBool::new(remote.is_none() && !registering));
         let check = ready.clone();
         let stats = self.service.clone();
         let readiness = Arc::new(self.readiness);
@@ -376,6 +384,7 @@ impl Server {
                 }
             },
         );
+        let routes_changed = tokio::sync::Notify::new();
         let refresh = async {
             if let (Some(source), Some(gateway)) = (self.discovery, &remote) {
                 loop {
@@ -387,7 +396,11 @@ impl Server {
                         {
                             return Ok(());
                         }
-                        gateway.reload_discovery(next.routes, next.discovery)
+                        gateway.reload_discovery(next.routes, next.discovery)?;
+                        // A successful probe for the previous revision is stale.
+                        ready.store(false, Relaxed);
+                        routes_changed.notify_one();
+                        Ok(())
                     });
                     if let Err(e) = update {
                         tracing::warn!(kind=?e.kind(),"discovery unchanged");
@@ -396,11 +409,21 @@ impl Server {
             }
             std::future::pending::<()>().await
         };
+        #[cfg(feature = "adapters")]
+        let route = self.adapters.as_ref().and_then(|options| options.route);
+        #[cfg(not(feature = "adapters"))]
+        let route = None;
         let probe = async {
             if let Some(gateway) = &remote {
                 loop {
-                    ready.store(probe_pool(gateway).await, Relaxed);
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    tokio::select! {
+                        biased;
+                        () = routes_changed.notified() => continue,
+                        () = async {
+                            ready.store(probe_pool(gateway, route).await, Relaxed);
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        } => {}
+                    }
                 }
             }
             std::future::pending::<()>().await
@@ -412,6 +435,7 @@ impl Server {
             self.registration,
             self.adapters.clone(),
             shutdown.clone(),
+            &registered,
         );
         #[cfg(not(feature = "adapters"))]
         let worker = std::future::pending::<io::Result<()>>();
@@ -421,11 +445,15 @@ impl Server {
                 biased;
                 result=&mut stop=>break result,
                 result=&mut worker=>break result.and(Err(io::Error::other("adapter stopped unexpectedly"))),
+                ()=registered.notified(), if registering=>{
+                    registering = false;
+                    ready.store(true, Relaxed);
+                }
                 result=&mut admin=>break result,
                 ()=&mut probe=>unreachable!(),
                 ()=&mut refresh=>unreachable!(),
                 Some(result)=connections.join_next()=>{if let Err(e)=result { tracing::warn!("session task failed: {e}") }}
-                accepted=self.listener.accept_with_addr(), if connections.len()<self.capacity=>{
+                accepted=self.listener.accept_with_addr(), if !registering && connections.len()<self.capacity=>{
                     let (stream, _peer)=match accepted {
                         Ok(stream)=>stream,
                         Err(e)=>break Err(e),
@@ -492,22 +520,17 @@ fn check_backends(config: &Config, listen: SocketAddr, admin: SocketAddr) -> io:
     Ok(())
 }
 
-async fn probe_pool(gateway: &Gateway) -> bool {
-    let config = gateway.config();
+async fn probe_pool(gateway: &Gateway, route: Option<u16>) -> bool {
+    let (revision, addresses) = gateway.probe_targets(route);
     let mut probes = JoinSet::new();
-    for backend in gateway.backend_stats(None) {
-        if backend.eligible && backend.revision == config.revision {
-            probes.spawn(timeout(
-                Duration::from_millis(500),
-                probe_world(config.backends[&backend.name].addr),
-            ));
-        }
+    for addr in addresses {
+        probes.spawn(timeout(Duration::from_millis(500), probe_world(addr)));
     }
     while let Some(probe) = probes.join_next().await {
         if matches!(probe, Ok(Ok(Ok(())))) {
             // A healthy reply from an obsolete address cannot establish
             // readiness for a newer configuration.
-            return gateway.config().revision == config.revision;
+            return gateway.revision() == revision;
         }
     }
     false

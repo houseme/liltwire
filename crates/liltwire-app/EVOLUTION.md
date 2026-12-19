@@ -2,6 +2,38 @@
 
 各组件都可单独使用。新应用从 [快速开始](README.zh-CN.md) 进入。下列示例均在仓库根目录执行。
 
+## 选择运行方式与检查就绪状态
+
+三种方式复用同一套 [World 路由和命令处理器](src/world.rs)。下表对照 Elura 的部署步骤，实际 API 和协议以 Liltwire 为准。内置 [Server](src/server.rs) 只绑定回环地址，跨主机部署需由宿主提供受保护的链路和服务身份验证。
+
+| 部署参考 | Liltwire 入口 | 什么时候可以接入 |
+| --- | --- | --- |
+| [单体](https://elura.rustyspottedcat.dev/zh/guide/manual-monolith) | `Server::monolith` | 模块启动完成后直接向 World 派发命令。无需 World 监听端口或服务发现 |
+| [分离](https://elura.rustyspottedcat.dev/zh/guide/manual-setup) | `Server::world` 和 `Server::gateway`，也可用 `gateway_with_source` 加载 DNS 或文件快照 | 网关要在当前路由版本下探测到可接入且响应协议的 World。指定业务路由时，只有该区服未配置该路由才回退到默认组。显式空组暂停接入 |
+| [分布式](https://elura.rustyspottedcat.dev/zh/guide/manual-distributed) | `with_registrar`、`gateway_with_discovery` 和 [GatewayAdapters](src/infrastructure.rs) | 先注册 World，再启动依赖该目录的网关。首次发现为空会返回 `NotFound`。启动后成功发现空集合会暂停新接入，已有连接保留原归属 |
+
+配置注册器的 World 在等待首份有效租约时，`/healthz` 返回 204，`/readyz` 返回 503，暂不处理上游连接。注册 TTL 按整毫秒设置，最长一天。续租间隔至少 1 毫秒且不超过 TTL 的一半。续租失败会停止服务。正常停服时应等待 `run_until` 返回以完成注销。网关在线租约独立配置，续租间隔须小于在线租约 TTL。
+
+使用网关适配器时，首帧验证、上游连接、在线准入和欢迎应答共用五秒登录期限。网关先检查目标和容量，再预留防重放记录。收到 World 的 `Attached` 后才允许替换旧在线租约。此时 World 还没有收到玩家凭据。接入失败且确定未转交登录帧时，可按本次连接标识释放预留。目录写入结果不明或登录已转发且应答丢失时保留预留，先核对权威状态。共享目录不会复制进程内的票据和房间状态。
+
+### 回归与性能对照
+
+以下命令分别覆盖启动和就绪、跨网关会话、路由选择、整房归属检查以及 TCP 切换。对比性能时使用相同的 release 构建条件和参数，先预热，再交替执行改前与改后版本。检查每阶段的错误、超时、消息连续性和最终连接数，基线波动较大时应重新测量。
+
+```sh
+cargo +stable test --locked -p liltwire-app --features adapters --test framework --test adapters
+cargo +stable test --locked -p liltwire-gateway --test routing
+cargo +stable run --locked --release -p liltwire-cluster --example directory_load
+cargo +stable run --locked --release -p liltwire-gateway --example gateway_load -- 32 1500 3000
+```
+
+如有一次性测试库，分别用 `LILTWIRE_TEST_REDIS` 和 `LILTWIRE_TEST_REDIS_CLUSTER` 指定单机 URL 和逗号分隔的集群种子 URL。前一条测试使用 Redis 完成注册、发现、在线续租、票据预留和消息推送，后一条验证跨网关替换与定向推送。
+
+```sh
+cargo +stable test --locked -p liltwire-app --features redis --test adapters -- --ignored --exact redis_registration_admission_push_and_cleanup
+cargo +stable test --locked -p liltwire-app --features redis --test adapters -- --ignored --exact redis_cluster_kicks_and_pushes_across_gateways
+```
+
 ## P0 · 业务一致性
 
 ### 玩家、场景与生命周期

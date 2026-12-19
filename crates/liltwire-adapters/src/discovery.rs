@@ -244,6 +244,17 @@ pub trait WorldRegistrar: Send + Sync {
     async fn unregister(&self, lease: &WorldLease) -> io::Result<()>;
 }
 
+/// Check the registration TTL and renewal schedule before starting a World.
+/// TTL must be 1 ms to one day in whole milliseconds. Renew at least once
+/// per half TTL, with no less than 1 ms between attempts.
+pub fn validate_registration_timing(ttl: Duration, renew_interval: Duration) -> io::Result<()> {
+    check_ttl(ttl)?;
+    if renew_interval < Duration::from_millis(1) || renew_interval > ttl / 2 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(())
+}
+
 /// Register until cancelled, then unregister. Await this future for cleanup.
 /// A renewal error or loss of the conservative local lease deadline returns
 /// an error. Stop serving in that case. Dropping the future or cancelling an
@@ -255,17 +266,32 @@ pub async fn run_registration(
     renew_interval: Duration,
     shutdown: CancellationToken,
 ) -> io::Result<()> {
+    run_registration_with_ready(registrar, target, ttl, renew_interval, shutdown, || {}).await
+}
+
+/// Like [run_registration], notifying the host once the first lease is live.
+/// Keep the callback nonblocking. Withdraw readiness when stopping or when
+/// this future returns an error.
+pub async fn run_registration_with_ready(
+    registrar: &dyn WorldRegistrar,
+    target: WorldTarget,
+    ttl: Duration,
+    renew_interval: Duration,
+    shutdown: CancellationToken,
+    ready: impl FnOnce(),
+) -> io::Result<()> {
     target.validate()?;
-    check_ttl(ttl)?;
-    if renew_interval < Duration::from_millis(1) || renew_interval > ttl / 2 {
-        return Err(ErrorKind::InvalidInput.into());
-    }
+    validate_registration_timing(ttl, renew_interval)?;
     let mut sent = Instant::now();
     let lease = tokio::select! {
         biased;
         _ = shutdown.cancelled() => return Ok(()),
-        result = timeout(ttl, registrar.register(target, ttl)) => result??,
+        result = timeout_at(sent + ttl, registrar.register(target, ttl)) => result??,
     };
+    if Instant::now() >= sent + ttl {
+        return Err(ErrorKind::TimedOut.into());
+    }
+    ready();
     let renewals = async {
         loop {
             sleep_until(sent + renew_interval).await;
