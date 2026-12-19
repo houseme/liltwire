@@ -53,7 +53,14 @@ impl EventEnvelope {
         occurred_at: i64,
         value: &T,
     ) -> io::Result<Self> {
-        let mut data = vec![0; MAX_PAYLOAD];
+        // An ingress queue retains each Vec's capacity, even after truncate.
+        // Size before allocating and still bound the actual encoding.
+        let needed =
+            postcard::experimental::serialized_size(value).map_err(|_| ErrorKind::InvalidInput)?;
+        if needed > MAX_PAYLOAD {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        let mut data = vec![0; needed];
         let size = postcard::to_slice(value, &mut data)
             .map_err(|_| ErrorKind::InvalidInput)?
             .len();

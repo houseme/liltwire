@@ -15,6 +15,25 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Score(u32);
+#[test]
+fn queued_payloads_do_not_reserve_a_full_frame() {
+    let small = event(1);
+    assert_eq!(small.payload.len(), 1);
+    assert!(small.payload.capacity() <= 16);
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Blob(Vec<u8>);
+    impl Event for Blob {
+        const TOPIC: &'static str = "game.blob";
+        const VERSION: u32 = 1;
+    }
+    for length in [
+        liltwire_cluster::MAX_PAYLOAD - 8,
+        liltwire_cluster::MAX_PAYLOAD + 1,
+    ] {
+        let result = EventEnvelope::new(Uuid::new_v4(), "west", 1, 100, &Blob(vec![1; length]));
+        assert_eq!(result.err().unwrap().kind(), ErrorKind::FileTooLarge);
+    }
+}
 impl Event for Score {
     const TOPIC: &'static str = "game.score";
     const VERSION: u32 = 1;
