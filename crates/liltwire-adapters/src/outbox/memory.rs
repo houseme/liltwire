@@ -7,7 +7,7 @@ use super::{
 };
 use async_trait::async_trait;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     io::{self, ErrorKind},
     sync::Mutex,
     time::Duration,
@@ -15,7 +15,35 @@ use std::{
 use tokio::time::Instant;
 use uuid::Uuid;
 
+#[derive(Default)]
+struct Queue {
+    entries: HashMap<Uuid, Entry>,
+    // Arrival order breaks ties even under a paused clock.
+    scheduled: BTreeSet<(Instant, u64, Uuid)>,
+    dead: BTreeSet<(u64, Uuid)>,
+    next: u64,
+}
+
+impl Queue {
+    fn schedule(&mut self, id: Uuid, when: Option<Instant>) {
+        let entry = self.entries.get_mut(&id).expect("queued event");
+        if let Some(old) = entry.ready {
+            self.scheduled.remove(&(old, entry.order, id));
+        }
+        if entry.ready.is_none() {
+            self.dead.remove(&(entry.order, id));
+        }
+        entry.ready = when;
+        if let Some(at) = when {
+            self.scheduled.insert((at, entry.order, id));
+        } else {
+            self.dead.insert((entry.order, id));
+        }
+    }
+}
+
 struct Entry {
+    order: u64,
     event: OutboxEvent,
     attempt: u32,
     // A missing deadline means dead-lettered. Otherwise this is the
@@ -40,7 +68,7 @@ impl Entry {
 /// event capacity. Further inserts return WouldBlock until receipts expire.
 pub struct MemoryOutbox {
     capacity: usize,
-    queue: Mutex<Vec<Entry>>,
+    queue: Mutex<Queue>,
     receipts: Mutex<HashMap<Uuid, Instant>>,
 }
 
@@ -80,13 +108,17 @@ impl MemoryOutbox {
         lease.validate_owner()?;
         let mut queue = self.queue.lock().expect("outbox lock poisoned");
         let now = Instant::now();
-        let Some(entry) = queue.iter_mut().find(|entry| entry.owns(lease, now)) else {
+        let Some(entry) = queue
+            .entries
+            .get_mut(&lease.event.id)
+            .filter(|entry| entry.owns(lease, now))
+        else {
             return Ok(false);
         };
-        entry.ready = delay.map(|d| now + d);
         if !renew {
             entry.owner = None;
         }
+        queue.schedule(lease.event.id, delay.map(|d| now + d));
         Ok(true)
     }
 }
@@ -96,18 +128,26 @@ impl OutboxStore for MemoryOutbox {
     async fn append(&self, event: OutboxEvent) -> io::Result<()> {
         event.validate()?;
         let mut queue = self.queue.lock().expect("outbox lock poisoned");
-        if queue.iter().any(|e| e.event.id == event.id) {
+        if queue.entries.contains_key(&event.id) {
             return Err(ErrorKind::AlreadyExists.into());
         }
-        if queue.len() >= self.capacity {
+        if queue.entries.len() >= self.capacity {
             return Err(ErrorKind::WouldBlock.into());
         }
-        queue.push(Entry {
-            event,
-            attempt: 0,
-            ready: Some(Instant::now()),
-            owner: None,
-        });
+        let order = queue.next;
+        queue.next = order.checked_add(1).ok_or(ErrorKind::StorageFull)?;
+        let id = event.id;
+        queue.entries.insert(
+            id,
+            Entry {
+                order,
+                event,
+                attempt: 0,
+                ready: None,
+                owner: None,
+            },
+        );
+        queue.schedule(id, Some(Instant::now()));
         Ok(())
     }
 
@@ -116,17 +156,15 @@ impl OutboxStore for MemoryOutbox {
         let ttl = Duration::from_millis(millis(ttl)?);
         let mut queue = self.queue.lock().expect("outbox lock poisoned");
         let now = Instant::now();
-        let Some(entry) = queue
-            .iter_mut()
-            .filter(|e| e.ready.is_some_and(|at| at <= now))
-            .min_by_key(|e| e.ready)
-        else {
+        let Some(&(_, _, id)) = queue.scheduled.first().filter(|(at, _, _)| *at <= now) else {
             return Ok(None);
         };
+        queue.schedule(id, Some(now + ttl));
+        let entry = queue.entries.get_mut(&id).expect("scheduled event");
         let token = Uuid::new_v4();
         entry.attempt = entry.attempt.saturating_add(1);
         entry.owner = Some((worker.into(), token));
-        entry.ready = Some(now + ttl);
+
         Ok(Some(OutboxLease {
             worker: worker.into(),
             token,
@@ -143,10 +181,14 @@ impl OutboxStore for MemoryOutbox {
         lease.validate_owner()?;
         let mut queue = self.queue.lock().expect("outbox lock poisoned");
         let now = Instant::now();
-        let Some(index) = queue.iter().position(|e| e.owns(lease, now)) else {
+        let id = lease.event.id;
+        if !queue.entries.get(&id).is_some_and(|e| e.owns(lease, now)) {
             return Ok(false);
         };
-        queue.remove(index);
+        let entry = queue.entries.remove(&id).expect("owned event");
+        queue
+            .scheduled
+            .remove(&(entry.ready.expect("owned lease"), entry.order, id));
         Ok(true)
     }
 
@@ -162,40 +204,37 @@ impl OutboxStore for MemoryOutbox {
         validate_limit(limit)?;
         let queue = self.queue.lock().expect("outbox lock poisoned");
         Ok(queue
+            .dead
             .iter()
-            .filter(|e| e.ready.is_none())
             .take(limit)
-            .map(|e| e.event.clone())
+            .map(|(_, id)| queue.entries[id].event.clone())
             .collect())
     }
 
     async fn replay(&self, id: Uuid) -> io::Result<bool> {
         validate_id(id)?;
         let mut queue = self.queue.lock().expect("outbox lock poisoned");
-        let Some(entry) = queue
-            .iter_mut()
-            .find(|e| e.event.id == id && e.ready.is_none())
-        else {
+        let Some(entry) = queue.entries.get_mut(&id).filter(|e| e.ready.is_none()) else {
             return Ok(false);
         };
         entry.attempt = 0;
-        entry.ready = Some(Instant::now());
+        queue.schedule(id, Some(Instant::now()));
         Ok(true)
     }
 
     async fn stats(&self) -> io::Result<OutboxStats> {
         let queue = self.queue.lock().expect("outbox lock poisoned");
         let now = Instant::now();
-        let mut stats = OutboxStats::default();
-        for entry in queue.iter() {
-            if let Some(at) = entry.ready {
-                stats.pending += 1;
-                stats.oldest_lag = stats.oldest_lag.max(now.saturating_duration_since(at));
-            } else {
-                stats.dead += 1;
-            }
-        }
-        Ok(stats)
+        Ok(OutboxStats {
+            pending: queue.scheduled.len() as u64,
+            dead: (queue.entries.len() - queue.scheduled.len()) as u64,
+            oldest_lag: queue
+                .scheduled
+                .first()
+                .map_or(Duration::ZERO, |(at, _, _)| {
+                    now.saturating_duration_since(*at)
+                }),
+        })
     }
 }
 

@@ -94,3 +94,29 @@ async fn replay_keeps_the_event_slot_until_the_new_claim_is_acknowledged() -> io
     );
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn tied_claims_keep_order_and_renewal_replaces_deadline() -> io::Result<()> {
+    let queue = MemoryOutbox::new();
+    let ttl = Duration::from_secs(1);
+    for i in 0..32 {
+        queue.append(OutboxEvent::new("event", [i])?).await?;
+    }
+    let first = queue.claim("a", ttl).await?.unwrap();
+    assert_eq!(first.event.payload, [0]);
+    assert!(queue.renew(&first, ttl * 3).await?);
+    tokio::time::advance(ttl).await;
+    for i in 1..32 {
+        let claim = queue.claim("b", ttl).await?.unwrap();
+        assert_eq!(claim.event.payload, [i]);
+        assert!(queue.ack(&claim).await?);
+    }
+    assert!(queue.claim("b", ttl).await?.is_none());
+    tokio::time::advance(ttl * 2).await;
+    let retry = queue.claim("b", ttl).await?.unwrap();
+    assert_eq!(retry.event, first.event);
+    assert!(!queue.ack(&first).await?);
+    assert!(queue.ack(&retry).await?);
+    assert_eq!(queue.stats().await?.pending, 0);
+    Ok(())
+}
