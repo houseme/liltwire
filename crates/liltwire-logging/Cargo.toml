@@ -1,0 +1,19 @@
+[package]
+name = "liltwire-logging"
+description = "Bounded asynchronous tracing writer with UTC log rotation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+jiff.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

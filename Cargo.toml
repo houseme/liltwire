@@ -4,6 +4,7 @@ members = [
     "crates/liltwire-cluster",
     "crates/liltwire-game",
     "crates/liltwire-gateway",
+    "crates/liltwire-logging",
 ]
 resolver = "3"
 
