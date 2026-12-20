@@ -26,3 +26,5 @@ Default MemoryRatings is transient. With fjall, postgres, mysql or redis, pass a
 ```sh
 cargo +stable test --locked -p liltwire-matchmaking --features fjall
 ```
+
+Removing a selected prefix costs only the number of parties seated. Sparse selections across modes or roles compact the remaining queue in order and may still scan the whole queue. The role index is built on creation and policy publication. It supports repeated roles and up to 128 seats.

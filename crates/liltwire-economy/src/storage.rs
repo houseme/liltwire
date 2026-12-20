@@ -33,7 +33,7 @@ type Account = (u64, u8, u64);
 impl Bank {
     pub(super) async fn account(&self, p: Player, a: AssetKind) -> io::Result<u64> {
         Ok(self
-            .0
+            .store
             .get(&account_key(p, a))
             .await?
             .as_deref()
@@ -44,8 +44,8 @@ impl Bank {
     }
 
     async fn append(&self, key: &str, bytes: &[u8]) -> io::Result<()> {
-        if !self.0.compare_exchange(key, None, bytes).await?
-            && self.0.get(key).await?.as_deref() != Some(bytes)
+        if !self.store.compare_exchange(key, None, bytes).await?
+            && self.store.get(key).await?.as_deref() != Some(bytes)
         {
             return Err(ErrorKind::InvalidData.into());
         }
@@ -59,7 +59,7 @@ impl Bank {
             .ok_or(ErrorKind::InvalidData)?;
         let key = account_key(leg.player, order.request.asset);
         let id = order.operation_id;
-        let old = self.0.get(&key).await?;
+        let old = self.store.get(&key).await?;
         let (prev, part, balance) = old
             .as_deref()
             .map(decode::<Account>)
@@ -72,12 +72,13 @@ impl Bank {
             return Err(ErrorKind::InvalidData.into());
         }
         if !self
-            .0
+            .store
             .compare_exchange(&key, old.as_deref(), &encode(&(id, index, leg.after))?)
             .await?
         {
             // Another helper may already have posted a newer operation.
-            let current: Account = decode(&self.0.get(&key).await?.ok_or(ErrorKind::InvalidData)?)?;
+            let current: Account =
+                decode(&self.store.get(&key).await?.ok_or(ErrorKind::InvalidData)?)?;
             if (current.0, current.1) < (id, index) {
                 return Err(ErrorKind::WouldBlock.into());
             }
@@ -104,7 +105,7 @@ impl Bank {
             last: id,
             pending: None,
         };
-        self.0
+        self.store
             .compare_exchange(HEAD, Some(raw), &encode(&next)?)
             .await?;
         // A competing helper can only advance this immutable plan after
@@ -113,7 +114,7 @@ impl Bank {
     }
 
     pub(super) async fn idle(&self) -> io::Result<Option<(Head, Option<Vec<u8>>)>> {
-        let raw = self.0.get(HEAD).await?;
+        let raw = self.store.get(HEAD).await?;
         let head = raw
             .as_deref()
             .map(decode::<Head>)
@@ -147,7 +148,7 @@ impl Bank {
         }
         let order: TransferOrder = decode(
             &self
-                .0
+                .store
                 .get(&format!("econ:log:{id}"))
                 .await?
                 .ok_or(ErrorKind::InvalidData)?,
@@ -181,10 +182,14 @@ mod tests {
             pending: Some(order.clone()),
         };
         let data = encode(&head)?;
-        let old = db.0.get(HEAD).await?;
-        assert!(db.0.compare_exchange(HEAD, old.as_deref(), &data).await?);
+        let old = db.store.get(HEAD).await?;
+        assert!(
+            db.store
+                .compare_exchange(HEAD, old.as_deref(), &data)
+                .await?
+        );
         db.post(&order, 0).await?;
-        assert_eq!(Bank::new(db.0.clone()).recover().await?, 2);
+        assert_eq!(Bank::new(db.store.clone()).recover().await?, 2);
         db.credit(p, 1, 3, "c", "refund").await?;
         db.finish(head, &data).await?;
         assert_eq!(db.balance(p, 1).await?, 5);

@@ -22,3 +22,5 @@ econ:log 逐笔保存时间、原因、各方和前后值，econ:req 按全局�
 cargo +stable test --locked -p liltwire-economy --features postgres --test sql -- --ignored --exact postgres
 cargo +stable test --locked -p liltwire-economy --features mysql --test sql -- --ignored --exact mysql
 ```
+
+同一命名空间建议共享一个 Bank 并克隆句柄。克隆之间在进程内异步排队写入，降低重复争抢日志头的成本。独立句柄和跨进程写入继续由存储 CAS 协调。慢存储可能拉长后续请求的等待时间，宿主应限制并发并为整个请求设置期限。取消后沿用原请求号核对。SqlBank 仍走原生事务。

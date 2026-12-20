@@ -26,3 +26,5 @@ expire_seconds = 60
 ```sh
 cargo +stable test --locked -p liltwire-matchmaking --features fjall
 ```
+
+当入选队伍连续位于队首时，移除成本只与选中队伍数有关。跨模式或位置约束导致跳选时，按原顺序压缩剩余队列，最坏仍需遍历全部队伍。位置索引在创建和发布策略时生成，每个位置编号可以对应多个席位，每场最多 128 人。

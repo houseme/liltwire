@@ -149,3 +149,29 @@ async fn concurrent_retries_return_the_committed_receipt() -> io::Result<()> {
     assert!(bank.order(2).await?.is_none());
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn independent_handles_still_fence_duplicate_writes() -> io::Result<()> {
+    let store = liltwire_profile::Store::memory();
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(4));
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let bank = Bank::new(store.clone());
+        let start = start.clone();
+        tasks.spawn(async move {
+            start.wait().await;
+            for n in 1..=64 {
+                let r = bank.credit(P, 1, 1, &format!("key-{n}"), "award").await?;
+                assert_eq!((r.operation_id, r.balance), (n, n));
+            }
+            io::Result::Ok(())
+        });
+    }
+    while let Some(t) = tasks.join_next().await {
+        t??;
+    }
+    let reader = Bank::new(store);
+    assert_eq!(reader.balance(P, 1).await?, 64);
+    assert!(reader.order(65).await?.is_none());
+    Ok(())
+}

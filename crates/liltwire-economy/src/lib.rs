@@ -120,7 +120,10 @@ pub trait Economy: Send + Sync {
 
 /// Single-key CAS ledger. Clone the handle to share one authority.
 #[derive(Clone)]
-pub struct Bank(Store);
+pub struct Bank {
+    store: Store,
+    writer: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
 
 fn valid_player(p: Player) -> bool {
     p.0 != 0 && p.1 != 0 && p.2 != 0
@@ -171,7 +174,10 @@ impl Bank {
         Self::new(Store::memory())
     }
     pub fn new(store: Store) -> Self {
-        Self(store)
+        Self {
+            store,
+            writer: Default::default(),
+        }
     }
     #[cfg(any(
         feature = "fjall",
@@ -189,11 +195,14 @@ impl Bank {
     pub async fn apply(&self, request: Request) -> io::Result<Receipt> {
         request.validate()?;
         let key = request.key();
+        // The journal already serializes writes. Avoid repeatedly racing
+        // clones to post the same legs. CAS still fences independent handles.
+        let _writer = self.writer.lock().await;
         for _ in 0..64 {
             let Some((head, raw)) = self.idle().await? else {
                 continue;
             };
-            if let Some(bytes) = self.0.get(&key).await? {
+            if let Some(bytes) = self.store.get(&key).await? {
                 let id = storage::decode(&bytes)?;
                 let order = self.order(id).await?.ok_or(ErrorKind::InvalidData)?;
                 if request != order.request {
@@ -216,7 +225,7 @@ impl Bank {
             };
             let data = storage::encode(&next)?;
             if self
-                .0
+                .store
                 .compare_exchange(storage::HEAD, raw.as_deref(), &data)
                 .await?
             {
@@ -235,7 +244,7 @@ impl Bank {
                 continue;
             };
             let value = self.account(player, asset).await?;
-            if before == self.0.get(storage::HEAD).await? {
+            if before == self.store.get(storage::HEAD).await? {
                 return Ok(value);
             }
         }

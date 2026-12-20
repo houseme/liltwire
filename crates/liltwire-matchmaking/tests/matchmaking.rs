@@ -165,3 +165,73 @@ async fn shorter_deadlines_and_sparse_selection_keep_indexes_consistent() -> io:
     q.close(42)?;
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn rejected_party_releases_tentative_positions_and_keeps_fifo() -> io::Result<()> {
+    let mut rules = policy();
+    rules.positions = vec![1, 2, 2];
+    let mut q = Matchmaker::new((1, 1), MemoryRatings::default(), rules, 2, 8)?;
+    q.enqueue(request(1, 1)).await?;
+    q.enqueue(MatchRequest {
+        mode: 1,
+        members: vec![(user(2), 2), (user(3), 1)],
+    })
+    .await?;
+    q.enqueue(request(4, 2)).await?;
+    q.enqueue(request(5, 2)).await?;
+    q.enqueue(request(6, 2)).await?;
+    assert_eq!(q.poll(1, 1)?.unwrap().members, [user(1), user(4), user(5)]);
+    assert_eq!(q.poll(1, 2)?.unwrap().members, [user(2), user(3), user(6)]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_roster_and_repeated_prefix_drains_preserve_order() -> io::Result<()> {
+    let mut rules = policy();
+    rules.positions = vec![1; 128];
+    let mut q = Matchmaker::new((1, 1), MemoryRatings::default(), rules, 1, 256)?;
+    for n in 1..=256 {
+        q.enqueue(request(n, 1)).await?;
+    }
+    for room in 1..=4 {
+        let first = (room - 1) * 128 + 1;
+        let team = q.poll(1, room)?.unwrap();
+        assert_eq!(
+            team.members,
+            (first..first + 128).map(user).collect::<Vec<_>>()
+        );
+        q.close(room)?;
+        for n in first + 256..first + 384 {
+            q.enqueue(request(n, 1)).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_policy_replaces_the_position_index() -> io::Result<()> {
+    let mut q = Matchmaker::new((1, 1), MemoryRatings::default(), policy(), 1, 2)?;
+    q.enqueue(request(1, 7)).await?;
+    q.enqueue(request(2, 7)).await?;
+    assert!(q.poll(1, 1)?.is_none());
+    let mut next = policy();
+    next.positions = vec![7, 7];
+    next.revision = 2;
+    q.publish(next)?;
+    assert_eq!(q.poll(1, 1)?.unwrap().revision, 2);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn matching_a_different_mode_preserves_the_entire_front() -> io::Result<()> {
+    let mut q = Matchmaker::new((1, 1), MemoryRatings::default(), policy(), 2, 6)?;
+    for (player, mode, role) in [(1, 1, 1), (2, 1, 2), (3, 2, 1), (4, 1, 1), (5, 2, 2)] {
+        let mut ticket = request(player, role);
+        ticket.mode = mode;
+        q.enqueue(ticket).await?;
+    }
+    assert_eq!(q.poll(2, 9)?.unwrap().members, [user(3), user(5)]);
+    assert_eq!(q.poll(1, 10)?.unwrap().members, [user(1), user(2)]);
+    assert_eq!(q.status(user(4)), Status::Waiting);
+    Ok(())
+}

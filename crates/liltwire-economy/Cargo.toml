@@ -17,6 +17,7 @@ mysql = ["liltwire-adapters/mysql","dep:sqlx","sqlx/mysql", "liltwire-profile/my
 redis = ["liltwire-profile/redis", "dep:liltwire-storage", "liltwire-storage/redis"]
 
 [dependencies]
+tokio = { workspace = true, features = ["sync"] }
 sqlx = {workspace=true,optional=true}
 liltwire-adapters.workspace = true
 liltwire-profile.workspace = true

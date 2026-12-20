@@ -15,7 +15,7 @@ impl Bank {
     /// reply with the same dedicated queue. Returns false at the current tail.
     pub async fn flush_one(&self, queue: &dyn OutboxStore) -> io::Result<bool> {
         const CURSOR: &str = "econ:cursor";
-        let old = self.0.get(CURSOR).await?;
+        let old = self.store.get(CURSOR).await?;
         let id = old
             .as_deref()
             .map(storage::decode::<u64>)
@@ -32,7 +32,7 @@ impl Bank {
         {
             return Err(e);
         }
-        self.0
+        self.store
             .compare_exchange(CURSOR, old.as_deref(), &storage::encode(&id)?)
             .await?;
         Ok(true)

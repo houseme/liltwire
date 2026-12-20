@@ -7,7 +7,7 @@ use liltwire_game::lobby::Lobby;
 pub use policy::RatingPolicy;
 pub use rating::{MemoryRatings, Outcome, Rating, RatingStore};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io::{self, ErrorKind},
     time::Duration,
 };
@@ -53,14 +53,25 @@ pub struct Matchmaker<R> {
     scope: (u32, u32),
     ratings: R,
     policy: RatingPolicy,
+    seats: BTreeMap<u16, u128>,
     lobby: Lobby,
-    parties: Vec<Party>,
+    parties: VecDeque<Party>,
     active: BTreeMap<u64, u64>,
     global_to_local: BTreeMap<u64, u64>,
     next_expiry: Option<Instant>,
 }
 
 impl<R: RatingStore> Matchmaker<R> {
+    // Called only after validation (at most 128 seats). Each set bit is
+    // one occurrence, so repeated roles do not require a linear scan.
+    fn index_seats(policy: &RatingPolicy) -> BTreeMap<u16, u128> {
+        let mut seats = BTreeMap::new();
+        for (i, &role) in policy.positions.iter().enumerate() {
+            *seats.entry(role).or_default() |= 1u128 << i;
+        }
+        seats
+    }
+
     pub fn new(
         scope: (u32, u32),
         ratings: R,
@@ -76,8 +87,9 @@ impl<R: RatingStore> Matchmaker<R> {
             scope,
             ratings,
             lobby: Lobby::new(max_rooms, max_waiting, policy.positions.len())?,
+            seats: Self::index_seats(&policy),
             policy,
-            parties: Vec::new(),
+            parties: VecDeque::new(),
             active: BTreeMap::new(),
             global_to_local: BTreeMap::new(),
             next_expiry: None,
@@ -95,6 +107,7 @@ impl<R: RatingStore> Matchmaker<R> {
         {
             return Err(ErrorKind::InvalidInput.into());
         }
+        self.seats = Self::index_seats(&next);
         self.policy = next;
         Ok(())
     }
@@ -146,7 +159,8 @@ impl<R: RatingStore> Matchmaker<R> {
         else {
             return false;
         };
-        for (id, _) in self.parties.remove(index).request.members {
+        let party = self.parties.remove(index).expect("index from this queue");
+        for (id, _) in party.request.members {
             self.lobby.cancel(id.2);
         }
         true
@@ -180,7 +194,7 @@ impl<R: RatingStore> Matchmaker<R> {
         }
         let elo = (sum / request.members.len() as u64) as u32;
         self.next_expiry = Some(self.next_expiry.map_or(expires, |old| old.min(expires)));
-        self.parties.push(Party {
+        self.parties.push_back(Party {
             request,
             joined,
             expires,
@@ -199,47 +213,59 @@ impl<R: RatingStore> Matchmaker<R> {
         };
         let elapsed = anchor.joined.elapsed().as_secs() as u32;
         let relaxed = elapsed >= self.policy.relax_seconds;
-        let mut slots = self.policy.positions.clone();
-        let mut available = Vec::with_capacity(slots.len());
-        let mut selected = Vec::new();
+        let capacity = self.policy.positions.len();
+        let mut occupied = 0u128;
+        let gap = self.policy.gap(elapsed);
+        let mut prefix = 0;
+        let mut scattered = Vec::new();
         let mut players = Vec::new();
-        for (index, p) in self.parties.iter().enumerate() {
-            if p.request.mode != mode || p.request.members.len() > slots.len() {
+        'parties: for (index, p) in self.parties.iter().enumerate() {
+            if p.request.mode != mode || p.request.members.len() > capacity - players.len() {
                 continue;
             }
-            if !relaxed && anchor.elo.abs_diff(p.elo) > self.policy.gap(elapsed) {
-                continue;
+            if !relaxed {
+                if anchor.elo.abs_diff(p.elo) > gap {
+                    continue;
+                }
+                // Commit the tentative seats only if every party member fits.
+                let mut proposed = occupied;
+                for (_, position) in &p.request.members {
+                    let free = self.seats.get(position).copied().unwrap_or(0) & !proposed;
+                    if free == 0 {
+                        continue 'parties;
+                    }
+                    proposed |= free.isolate_lowest_one();
+                }
+                occupied = proposed;
             }
-            available.clone_from(&slots);
-            for &(_, position) in &p.request.members {
-                let Some(i) = available.iter().position(|&s| relaxed || s == position) else {
-                    break;
-                };
-                available.swap_remove(i);
+            if index == prefix {
+                prefix += 1;
+            } else {
+                scattered.push(index);
             }
-            if slots.len() - available.len() != p.request.members.len() {
-                continue;
-            }
-            std::mem::swap(&mut slots, &mut available);
-            selected.push(index);
             players.extend(p.request.members.iter().map(|m| m.0));
-            if slots.is_empty() {
+            if players.len() == capacity {
                 break;
             }
         }
-        if !slots.is_empty() {
+        if players.len() != capacity {
             return Ok(None);
         }
         let local = self
             .lobby
             .match_selected(mode, players.iter().map(|p| p.2).collect())?;
-        let mut selected = selected.into_iter().peekable();
-        let mut index = 0;
-        self.parties.retain(|_| {
-            let keep = selected.next_if_eq(&index).is_none();
-            index += 1;
-            keep
-        });
+        // The common FIFO case needs neither an index allocation nor a
+        // traversal of unrelated parties. Scattered indices are pre-drain.
+        self.parties.drain(..prefix);
+        if !scattered.is_empty() {
+            let mut selected = scattered.into_iter().peekable();
+            let mut index = prefix;
+            self.parties.retain(|_| {
+                let keep = selected.next_if_eq(&index).is_none();
+                index += 1;
+                keep
+            });
+        }
         self.active.insert(local, global_room);
         self.global_to_local.insert(global_room, local);
         Ok(Some(MatchResult {
