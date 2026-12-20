@@ -843,6 +843,16 @@ impl World {
                 .entries
                 .get(&route)
                 .ok_or(Failure::UnknownRoute)?;
+            // Only use the registered static name. Never expose a raw frame,
+            // connection identity or untrusted opcode as a telemetry label.
+            #[cfg(feature = "otlp")]
+            {
+                let span = tracing::Span::current();
+                if span.has_field("dispatch.wait_us") {
+                    span.record("route.name", entry.name);
+                    span.record("dispatch.wait_us", started_at.elapsed().as_micros() as u64);
+                }
+            }
             let ctx = Context {
                 connection: player.connection,
                 identity: session.identity(),
@@ -874,17 +884,29 @@ impl World {
             liltwire_observability::observe(liltwire_observability::Operation::Command, async {
                 // Keep the command in its lane and under the same deadline.
                 // An unwinding guard, filter or handler fails only this call.
-                match timeout(DEADLINE, AssertUnwindSafe(execute).catch_unwind()).await {
+                let result = match timeout(DEADLINE, AssertUnwindSafe(execute).catch_unwind()).await
+                {
                     Ok(Ok(result)) => result,
                     Ok(Err(_)) => {
-                        self.0.panics.fetch_add(1, Relaxed);
+                        let count = self.0.panics.fetch_add(1, Relaxed).wrapping_add(1);
+                        if count.is_power_of_two() {
+                            tracing::error!(count, "command handler panicked");
+                        }
                         Err(Failure::Internal)
                     }
                     Err(_) => {
-                        self.0.timeouts.fetch_add(1, Relaxed);
+                        let count = self.0.timeouts.fetch_add(1, Relaxed).wrapping_add(1);
+                        if count.is_power_of_two() {
+                            tracing::warn!(count, "command deadline elapsed");
+                        }
                         Err(Failure::Timeout)
                     }
+                };
+                #[cfg(feature = "otlp")]
+                if let Err(kind) = &result {
+                    tracing::Span::current().record("error.type", tracing::field::debug(kind));
                 }
+                result
             })
             .await;
         let mut out = BytesMut::with_capacity(12 + result.as_ref().map_or(0, Bytes::len));

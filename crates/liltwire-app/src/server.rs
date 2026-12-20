@@ -452,7 +452,7 @@ impl Server {
                 result=&mut admin=>break result,
                 ()=&mut probe=>unreachable!(),
                 ()=&mut refresh=>unreachable!(),
-                Some(result)=connections.join_next()=>{if let Err(e)=result { tracing::warn!("session task failed: {e}") }}
+                Some(result)=connections.join_next()=>{if let Err(e)=result { tracing::warn!(panicked=e.is_panic(), cancelled=e.is_cancelled(), "session task failed") }}
                 accepted=self.listener.accept_with_addr(), if !registering && connections.len()<self.capacity=>{
                     let (stream, _peer)=match accepted {
                         Ok(stream)=>stream,

@@ -54,3 +54,13 @@ async fn requesting_an_uncompiled_exporter_fails_explicitly() {
     ));
     assert!(snapshot().is_none());
 }
+
+#[tokio::test]
+async fn invalid_sampling_is_rejected_before_installation() {
+    for ratio in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+        let mut settings = Settings::new("worker");
+        settings.trace_sample_ratio = Some(ratio);
+        assert!(matches!(init(settings).await,Err(e) if e.kind()==io::ErrorKind::InvalidInput));
+    }
+    assert!(snapshot().is_none());
+}

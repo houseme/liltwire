@@ -15,6 +15,9 @@ mod otlp;
 mod profiling;
 
 pub use liltwire_logging as logging;
+/// The metrics facade used by the OTLP recorder. Register handles after initialization.
+#[cfg(feature = "otlp")]
+pub use metrics;
 use prost::Message;
 use std::{
     env,
@@ -43,6 +46,12 @@ pub struct Settings {
     pub level: LevelFilter,
     /// HTTP(S) collector base URL. The exporter appends the path for each signal.
     pub otlp_endpoint: Option<String>,
+    /// Install the metrics 0.25 recorder when OTLP is active. Disable if the
+    /// host owns the facade. Built-in instruments always use our provider.
+    pub metrics_recorder: bool,
+    /// Optional root trace sample ratio in 0..=1. Child spans inherit the
+    /// parent decision. None preserves the SDK's sampler configuration.
+    pub trace_sample_ratio: Option<f64>,
     /// HTTP(S) Pyroscope server base URL. Leave unset to avoid installing a CPU sampler.
     pub pyroscope_url: Option<String>,
     /// Requested profiling frequency in hertz, from 1 to 1,000 when enabled.
@@ -61,6 +70,8 @@ impl Settings {
             log: None,
             level: LevelFilter::INFO,
             otlp_endpoint: None,
+            metrics_recorder: true,
+            trace_sample_ratio: None,
             pyroscope_url: None,
             sample_rate: 99,
         }
@@ -93,6 +104,13 @@ impl Settings {
         }
         let mut settings = Self::new(service);
         settings.otlp_endpoint = value("LILTWIRE_OTLP_ENDPOINT")?;
+        settings.metrics_recorder = setting("LILTWIRE_METRICS_RECORDER", true)?;
+        settings.trace_sample_ratio = value("LILTWIRE_TRACE_SAMPLE_RATIO")?
+            .map(|s| {
+                s.parse()
+                    .map_err(|_| invalid("invalid LILTWIRE_TRACE_SAMPLE_RATIO"))
+            })
+            .transpose()?;
         settings.pyroscope_url = value("LILTWIRE_PYROSCOPE_URL")?;
         settings.sample_rate = setting("LILTWIRE_PYROSCOPE_HZ", settings.sample_rate)?;
         settings.level = setting("LILTWIRE_LOG_LEVEL", settings.level)?;
@@ -147,6 +165,7 @@ impl Operation {
 
 #[derive(Default)]
 struct Counters {
+    in_flight: AtomicU64,
     completed: AtomicU64,
     failed: AtomicU64,
     elapsed: AtomicU64,
@@ -156,12 +175,20 @@ struct Runtime {
     log: Option<logging::LogWriter>,
     operations: [Counters; 2],
     #[cfg(feature = "otlp")]
-    instruments: Option<otlp::Instruments>,
+    instruments: Option<[otlp::Instruments; 2]>,
 }
 
 // The global subscriber and counters share a process lifetime. Only the guard
 // owns the workers, so it can drain them while the subscriber still exists.
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+
+// Cancellation and unwinding release the gauge without inventing a result.
+struct Active<'a>(&'a AtomicU64);
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
 
 /// Time one completed operation. Errors and payloads are never recorded as labels.
 /// A cancelled future has no result, so it contributes neither a duration nor a count.
@@ -175,16 +202,23 @@ pub async fn observe<T, E>(
         return future.await;
     };
     let start = Instant::now();
+    let counters = &state.operations[operation as usize];
+    counters.in_flight.fetch_add(1, Relaxed);
+    let _active = Active(&counters.in_flight);
     #[cfg(feature = "otlp")]
     let result = if state.instruments.is_some() {
         let span = tracing::info_span!(
             "liltwire.operation",
             operation = operation.name(),
+            route.name = tracing::field::Empty,
+            dispatch.wait_us = tracing::field::Empty,
+            error.type = tracing::field::Empty,
             otel.status_code = tracing::field::Empty
         );
-        let result = future.instrument(span.clone()).await;
+        let mut work = std::pin::pin!(future.instrument(span));
+        let result = work.as_mut().await;
         if result.is_err() {
-            span.record("otel.status_code", "ERROR");
+            work.span().record("otel.status_code", "ERROR");
         }
         result
     } else {
@@ -193,17 +227,16 @@ pub async fn observe<T, E>(
     #[cfg(not(feature = "otlp"))]
     let result = future.await;
     let elapsed = start.elapsed();
-    let counters = &state.operations[operation as usize];
     counters.completed.fetch_add(1, Relaxed);
-    counters
-        .failed
-        .fetch_add(u64::from(result.is_err()), Relaxed);
+    if result.is_err() {
+        counters.failed.fetch_add(1, Relaxed);
+    }
     counters
         .elapsed
         .fetch_add(elapsed.as_micros() as u64, Relaxed);
     #[cfg(feature = "otlp")]
     if let Some(meter) = &state.instruments {
-        meter.record(operation.name(), elapsed, result.is_err());
+        meter[operation as usize].record(elapsed, result.is_err());
     }
     result
 }
@@ -226,12 +259,14 @@ pub fn snapshot() -> Option<RuntimeStats> {
             completed: c.completed.load(Relaxed),
             failed: c.failed.load(Relaxed),
             elapsed_micros: c.elapsed.load(Relaxed),
+            in_flight: c.in_flight.load(Relaxed),
         }
     });
     Some(RuntimeStats {
         service: state.service.clone(),
         log_records_dropped: log.dropped,
         log_io_errors: log.io_errors,
+        log_queued_bytes: log.queued_bytes as u64,
         operations: operations.into(),
     })
 }
@@ -245,24 +280,29 @@ pub fn encoded_snapshot() -> Option<Vec<u8>> {
 /// Append Prometheus samples to a buffer ending at a line boundary.
 /// Leaves the buffer unchanged before initialization.
 pub fn append_metrics(text: &mut String) {
-    let Some(stats) = snapshot() else { return };
-    writeln!(
-        text,
-        "liltwire_log_records_dropped_total {}",
-        stats.log_records_dropped
-    )
-    .expect("string write");
-    writeln!(text, "liltwire_log_io_errors_total {}", stats.log_io_errors).expect("string write");
-    for op in stats.operations {
+    // Avoid cloning the service, labels and protobuf vectors for every scrape.
+    let Some(state) = RUNTIME.get() else { return };
+    let log = state
+        .log
+        .as_ref()
+        .map(logging::LogWriter::stats)
+        .unwrap_or_default();
+    writeln!(text, "liltwire_log_records_dropped_total {}", log.dropped).expect("string write");
+    writeln!(text, "liltwire_log_io_errors_total {}", log.io_errors).expect("string write");
+    writeln!(text, "liltwire_log_queued_bytes {}", log.queued_bytes).expect("string write");
+    for op in [Operation::Session, Operation::Command] {
+        let c = &state.operations[op as usize];
         for (name, n) in [
-            ("operations", op.completed),
-            ("failures", op.failed),
-            ("operation_duration_microseconds", op.elapsed_micros),
+            ("operations_total", &c.completed),
+            ("failures_total", &c.failed),
+            ("operation_duration_microseconds_total", &c.elapsed),
+            ("operations_in_flight", &c.in_flight),
         ] {
             writeln!(
                 text,
-                "liltwire_{name}_total{{operation=\"{}\"}} {n}",
-                op.name
+                "liltwire_{name}{{operation=\"{}\"}} {}",
+                op.name(),
+                n.load(Relaxed)
             )
             .expect("string write");
         }
@@ -316,6 +356,14 @@ impl Drop for Workers {
 }
 
 impl Guard {
+    /// Create native OpenTelemetry instruments on the same provider as the
+    /// metrics facade without replacing the host's global meter provider.
+    /// Returns None without an active endpoint. Use a stable scope per component.
+    #[cfg(feature = "otlp")]
+    pub fn meter(&self, scope: &'static str) -> Option<opentelemetry::metrics::Meter> {
+        Some(self.0.as_ref()?.exporters.as_ref()?.meter(scope))
+    }
+
     /// Stop profiling and flush exporters before sealing and draining the file queue.
     /// Await this after joining producers. The global subscriber stays installed.
     ///
@@ -380,6 +428,14 @@ fn install(settings: Settings) -> io::Result<Guard> {
     if settings.service.trim().is_empty() || settings.service.chars().any(char::is_control) {
         return Err(invalid("invalid service name"));
     }
+    if settings
+        .trace_sample_ratio
+        .is_some_and(|ratio| !(0.0..=1.0).contains(&ratio))
+    {
+        return Err(invalid(
+            "LILTWIRE_TRACE_SAMPLE_RATIO must be between 0 and 1",
+        ));
+    }
     let otlp = settings
         .otlp_endpoint
         .as_deref()
@@ -416,7 +472,7 @@ fn install(settings: Settings) -> io::Result<Guard> {
         #[cfg(feature = "otlp")]
         exporters: otlp
             .as_deref()
-            .map(|url| otlp::Exporters::new(&settings.service, url))
+            .map(|url| otlp::Exporters::new(&settings.service, url, settings.trace_sample_ratio))
             .transpose()?,
         #[cfg(all(
             feature = "profiling",
@@ -454,7 +510,10 @@ fn install(settings: Settings) -> io::Result<Guard> {
             log: writer,
             operations: Default::default(),
             #[cfg(feature = "otlp")]
-            instruments: workers.exporters.as_ref().map(otlp::Exporters::instruments),
+            instruments: workers
+                .exporters
+                .as_ref()
+                .map(|e| e.instruments(settings.metrics_recorder)),
         })
         .map_err(|_| io::Error::other("observability already initialized"))?;
     Ok(Guard(Some(workers)))

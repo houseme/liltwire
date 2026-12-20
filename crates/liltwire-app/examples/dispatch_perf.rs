@@ -1,4 +1,4 @@
-//! Same workload for an unmodified baseline checkout and the expanded app.
+//! Run with and without --observe on the same binary to measure instrumentation cost.
 use liltwire_app::prelude::*;
 use std::{
     io,
@@ -31,6 +31,10 @@ impl Game for Counter {
     }
 }
 fn report(label: &str, mut values: Vec<Duration>) {
+    if values.is_empty() {
+        println!("{label} n=0");
+        return;
+    }
     values.sort_unstable();
     println!(
         "{label} n={} p95={:?} p99={:?}",
@@ -41,6 +45,20 @@ fn report(label: &str, mut values: Vec<Duration>) {
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
+    let mut args = std::env::args().skip(1);
+    match (args.next().as_deref(), args.next()) {
+        (None, None) => workload().await,
+        (Some("--observe"), None) => {
+            liltwire_app::observability::run("dispatch-perf", workload()).await
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "dispatch_perf [--observe]",
+        )),
+    }
+}
+
+async fn workload() -> io::Result<()> {
     let w = World::ticketed(1, TicketPolicy::default())
         .mount(Echo)?
         .build(1, Duration::from_secs(3))?;
@@ -63,8 +81,8 @@ async fn main() -> io::Result<()> {
         },
     )?;
     let mut sub = room.subscribe();
-    let mut ticks = Vec::new();
-    let mut calls = Vec::new();
+    let mut ticks = Vec::with_capacity(1024);
+    let mut calls = Vec::with_capacity(50_000);
     let mut last = Instant::now();
     let mut seen = 0;
     let mut skipped = 0;

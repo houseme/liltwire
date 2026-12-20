@@ -217,7 +217,7 @@ async fn serve(settings: Settings, path: PathBuf) -> io::Result<()> {
                     let gateway=gateway.clone();
                     sessions.spawn(async move{gateway.serve_session(front).await});
                 }
-                Err(e)=>{tracing::warn!("accept: {e}");tokio::time::sleep(Duration::from_millis(20)).await;}
+                Err(e)=>{tracing::warn!(kind=?e.kind(), "gateway accept failed");tokio::time::sleep(Duration::from_millis(20)).await;}
             },
             Some(command)=commands.recv()=>match command.split_whitespace().collect::<Vec<_>>().as_slice(){
                 ["stats"]=>eprintln!("{:?}",gateway.stats()),
@@ -299,7 +299,7 @@ async fn finish_sessions(
 
 fn report(label: &str, result: Result<io::Result<()>, tokio::task::JoinError>) {
     if let Err(e) = result.map_err(io::Error::other).and_then(|r| r) {
-        tracing::warn!("{label}: {e}");
+        tracing::warn!(task=label, kind=?e.kind(), "gateway task failed");
     }
 }
 

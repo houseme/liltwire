@@ -6,6 +6,8 @@ Liltwire is a Rust framework for multiplayer game servers. Define typed commands
 
 [Framework user guide](docs/en/user-guide.md) · [Contributor guide](docs/en/contributing.md)
 
+Select [game services](#optional-game-services) for character profiles, party matching and season rewards. Generate Rust and TypeScript clients with the CLI. Use [local diagnostics and OTLP](#runtime-diagnostics-and-otlp) to inspect latency, in-flight work and logging pressure.
+
 ## Play a local match
 
 Use [stable Rust](rust-toolchain.toml) with Cargo. The [workspace](Cargo.toml) specifies Rust 1.100.1 and edition 2024. The TLS stack needs a native build toolchain. The Protobuf build uses `protox` and needs no system `protoc`. The examples require no account service, database or remote telemetry receiver.
@@ -126,6 +128,57 @@ LILTWIRE_LOG_DIR="$HOME/liltwire-logs" cargo +stable run --locked -p liltwire-ga
 ```
 
 Read the [observability guide](docs/en/README.md#logging-and-observability) for retention, Prometheus, Protobuf diagnostics, OTLP and Pyroscope. Exporters require both a Cargo feature and a destination. Keep credentials and player payloads out of logs.
+
+## Runtime diagnostics and OTLP
+
+Run the [ticketed World example](crates/liltwire-app/examples/telemetry.rs) from the repository root. With no export endpoint, the first command prints local diagnostics. The second decodes all three signals at a temporary loopback receiver. Neither requires an external collector.
+
+```sh
+cargo +stable run --locked -p liltwire-app --features otlp --example telemetry
+cargo +stable test --locked -p liltwire-observability --features otlp --test otlp
+```
+
+The example issues two `party.ready` commands and deliberately rejects one. Expect `liltwire_operations_total{operation="command"} 2`, `liltwire_failures_total{operation="command"} 1` and zero in-flight commands at exit. A generated monolith serves `GET /metrics` and `GET /observability.pb` on its admin port.
+
+For an existing OTLP/HTTP collector supply the base URL. Exporters append `/v1/traces`, `/v1/logs` and `/v1/metrics`. In a generated game, use the same environment with `cargo run --features otlp --bin monolith`.
+
+```sh
+LILTWIRE_OTLP_ENDPOINT=http://127.0.0.1:4318 \
+LILTWIRE_METRICS_RECORDER=true \
+LILTWIRE_TRACE_SAMPLE_RATIO=1 \
+OTEL_METRIC_EXPORT_INTERVAL=10000 \
+LILTWIRE_LOG_LEVEL=info \
+  cargo +stable run --locked -p liltwire-app --features otlp --example telemetry
+```
+
+| Signal | What to check |
+|---|---|
+| Sessions and commands | Nested `liltwire.operation` spans in one process. Resolved routes record `route.name` and time before route execution in `dispatch.wait_us`. Failed commands record `error.type`. The game protocol does not propagate cross-process trace context |
+| Game and framework metrics | `metrics` 0.25 macros use `metrics-opentelemetry` 0.25033.1 and the same OpenTelemetry 0.33 provider. The example increments `game.ready{mode="duo"}` once. Custom series stay separate from local scrape endpoints |
+| Performance and log pressure | OTLP reports `liltwire.operation.duration` in milliseconds. Local duration totals use microseconds. Monitor `liltwire_operations_in_flight`, `liltwire_log_queued_bytes`, `liltwire_log_records_dropped_total` and `liltwire_log_io_errors_total` |
+
+Set `LILTWIRE_METRICS_RECORDER=false` if the host owns a recorder. Business macros then use the host recorder while built-in metrics still reach the service collector. Root trace sampling accepts 0 through 1. Children inherit the parent decision. Logs and metrics are independent. See [configuration, lifecycle and naming](crates/liltwire-observability/README.md).
+
+With the `otlp` feature, use `liltwire_app::observability::metrics` to access the matching facade. Bind handles after initialization. Hosts using `init` can also call `guard.meter("game")` to create native instruments on this provider without modifying OpenTelemetry globals. The SDK metric interval defaults to 60,000 ms. Await shutdown to flush short runs.
+
+## Local load checks
+
+Build once and compare the same 50,000 local dispatches with observability off and on. Start with remote endpoints unset. Repeat with an active collector to measure the cost of export separately.
+
+```sh
+cargo +stable build --locked --release -p liltwire-app --features otlp --example dispatch_perf
+target/release/examples/dispatch_perf
+target/release/examples/dispatch_perf --observe
+```
+
+For concurrent game clients and a separate telemetry queue workload, run the following examples.
+
+```sh
+cargo +stable run --locked --release -p liltwire-app --features api --example service_load -- 32 200
+cargo +stable run --locked --release -p liltwire-analytics --example ingest_load -- 4 50000 1024
+```
+
+The first runs 200 rounds of profile reads, score queries and repeated claims for 32 clients. Check 19,200 requests, 32 grants and the P50/P95/P99 latencies. The second submits 50,000 events on each of four threads and reports drops and drain time. Both measure in-memory paths. The [load guide](docs/en/user-guide.md#9-load-testing-and-interpretation) also covers matchmaking, ledger, TCP gateway, directory and storage workloads.
 
 ## Verify a checkout
 

@@ -6,6 +6,8 @@ Liltwire 是面向多人在线游戏的 Rust 服务端框架。在 World 中定�
 
 [框架用户指南](docs/zh/user-guide.md) · [贡献者开发指南](docs/zh/contributing.md)
 
+按需启用[游戏业务服务](#按需接入业务服务)，从玩家档案、组队匹配到赛季发奖共用同一套身份与账本。通过 CLI 生成 Rust 和 TypeScript 客户端协议代码。使用[本地诊断和 OTLP](#运行时观测与-otlp)核对请求耗时、在途操作与日志压力。
+
 ## 在本机跑通一局游戏
 
 使用 [Rust stable](rust-toolchain.toml) 和 Cargo。[工作区](Cargo.toml) 声明 Rust 1.100.1 和 edition 2024。TLS 依赖需要本机编译工具链。Protobuf 构建使用 `protox`，无需安装系统 `protoc`。示例无需外部账号服务、数据库或遥测接收器。
@@ -126,6 +128,57 @@ LILTWIRE_LOG_DIR="$HOME/liltwire-logs" cargo +stable run --locked -p liltwire-ga
 ```
 
 [日志与可观测性指南](docs/zh/README.md#日志与可观测性)涵盖日志保留、Prometheus、Protobuf 诊断、OTLP 和 Pyroscope。远端导出需要同时启用 Cargo 特性和对应的目标地址。请勿记录凭据或玩家消息负载。
+
+## 运行时观测与 OTLP
+
+先在仓库根目录运行[票据 World 示例](crates/liltwire-app/examples/telemetry.rs)。第一条命令在未配置导出地址时只输出本地数据，第二条用临时回环接收器解码三种信号。两条命令均无需外部采集器。
+
+```sh
+cargo +stable run --locked -p liltwire-app --features otlp --example telemetry
+cargo +stable test --locked -p liltwire-observability --features otlp --test otlp
+```
+
+示例发送两条 `party.ready` 命令，其中一条故意被拒绝。检查 `liltwire_operations_total{operation="command"} 2`、`liltwire_failures_total{operation="command"} 1`，结束时在途命令数应为零。生成的单体服务可在管理端口查询 `GET /metrics` 和 `GET /observability.pb`。
+
+已有 OTLP/HTTP 采集器时，设置基础 URL，程序自动追加 `/v1/traces`、`/v1/logs` 和 `/v1/metrics`。生成工程可沿用这些环境变量并执行 `cargo run --features otlp --bin monolith`。
+
+```sh
+LILTWIRE_OTLP_ENDPOINT=http://127.0.0.1:4318 \
+LILTWIRE_METRICS_RECORDER=true \
+LILTWIRE_TRACE_SAMPLE_RATIO=1 \
+OTEL_METRIC_EXPORT_INTERVAL=10000 \
+LILTWIRE_LOG_LEVEL=info \
+  cargo +stable run --locked -p liltwire-app --features otlp --example telemetry
+```
+
+| 观察目标 | 查看位置 |
+|---|---|
+| 会话与命令 | 同进程内的 `liltwire.operation` 父子 span。已解析路由记录 `route.name` 和进入路由前的 `dispatch.wait_us`，失败命令记录 `error.type`。游戏协议未携带跨进程追踪上下文 |
+| 业务与框架指标 | `metrics` 0.25 的宏通过 `metrics-opentelemetry` 0.25033.1 接到同一个 OpenTelemetry 0.33 provider。示例的 `game.ready{mode="duo"}` 应累计 1。自定义指标不自动加入本地抓取端点 |
+| 性能与日志压力 | OTLP 的 `liltwire.operation.duration` 使用毫秒。本地累计耗时使用微秒。同时查看 `liltwire_operations_in_flight`、`liltwire_log_queued_bytes`、`liltwire_log_records_dropped_total` 和 `liltwire_log_io_errors_total` |
+
+宿主已安装全局 recorder 时建议将 `LILTWIRE_METRICS_RECORDER` 设为 `false`。业务宏继续使用宿主的 recorder，框架指标仍发往本服务的 OTLP 接收器。根追踪采样比例范围为 0 到 1，子 span 继承父决策，日志与指标独立。详见[配置、生命周期与指标命名](crates/liltwire-observability/README.zh-CN.md)。
+
+启用 `otlp` 后可从 `liltwire_app::observability::metrics` 引入同版本的指标宏。初始化完成后再绑定指标。使用 `init` 的宿主还可调用 `guard.meter("game")`，在相同 provider 上创建原生指标，无需改动 OpenTelemetry 的全局设置。SDK 默认每 60,000 毫秒导出指标，短任务要等待关闭流程完成刷新。
+
+## 本地性能验证
+
+只编译一次，对比同一程序关闭和开启观测时的 50,000 次本地命令派发。先清空远程导出地址，再用实际采集器重复测试，单独衡量导出开销。
+
+```sh
+cargo +stable build --locked --release -p liltwire-app --features otlp --example dispatch_perf
+target/release/examples/dispatch_perf
+target/release/examples/dispatch_perf --observe
+```
+
+还可分别测量多玩家并发和业务埋点队列压力。
+
+```sh
+cargo +stable run --locked --release -p liltwire-app --features api --example service_load -- 32 200
+cargo +stable run --locked --release -p liltwire-analytics --example ingest_load -- 4 50000 1024
+```
+
+第一条让 32 个玩家各执行 200 轮查档、查榜和领取同一邮件，核对 19,200 次请求、32 次实际发奖及 P50/P95/P99。第二条用四个线程各提交 50,000 条事件，核对队列丢弃率与最终排空结果。两者测量内存路径。[压测指南](docs/zh/user-guide.md#9-压测与结果判读)还覆盖匹配、账本、TCP 网关、集群目录和存储。
 
 ## 验证工作区
 

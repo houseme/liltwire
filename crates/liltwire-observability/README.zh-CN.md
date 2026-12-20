@@ -114,3 +114,31 @@ cargo +stable clippy --locked -p liltwire-observability --all-features --all-tar
 ```
 
 [配置](tests/config.rs)、[生命周期](tests/lifecycle.rs)和[本地日志](tests/local.rs)测试覆盖无效输入、取消、重复初始化、最终排空和 protobuf 往返。[OTLP](tests/otlp.rs) 和 [Pyroscope](tests/profiling.rs) 测试通过临时回环端口解码真实上传内容，需要本机套接字权限。CPU 测试仅在受支持的平台运行。以上检查不覆盖生产采集器或跨机传输。
+
+## 接入业务指标
+
+启用 `liltwire-app/otlp` 并配置 `LILTWIRE_OTLP_ENDPOINT`。通过 re-export 使用与框架相同版本的宏。在 [World 样例](../liltwire-app/examples/telemetry.rs)中，业务计数器在初始化后绑定、跨请求复用。
+
+```rust
+use liltwire_app::observability::metrics;
+
+// Bind once inside observability::run or after init().await.
+let ready = metrics::counter!("game.ready", "mode" => "duo");
+ready.increment(1);
+metrics::gauge!("game.rooms").set(2.0);
+metrics::histogram!("game.match_ms").record(1.25);
+```
+
+- `LILTWIRE_METRICS_RECORDER` 默认为 true。仅在 OTLP 启动后尝试安装全局 recorder。安装冲突时保留宿主 recorder 并记录警告。显式关闭后跳过安装。内置指标始终绑定服务自己的 provider。不要在初始化之前缓存宏返回的空句柄。保留 `liltwire.` 给框架，业务名称使用独立前缀，标签值应来自有限集合。桥接器会缓存每组键和标签。
+- `LILTWIRE_TRACE_SAMPLE_RATIO` 未设置时保留 SDK 配置。显式比例只影响根追踪采样，子 span 跟随父级。默认 INFO 可观察操作 span。使用 `OTEL_METRIC_EXPORT_INTERVAL` 设置正整数毫秒间隔，默认 60000。程序配置使用 `Settings::new` 或 `Settings::from_env`，新增字段为 `metrics_recorder` 和 `trace_sample_ratio`。
+- `liltwire.operations.in_flight` 统计正在等待和执行的操作，取消会释放计数。`liltwire.log.queued_bytes`、`liltwire.log.records_dropped`、`liltwire.log.io_errors` 在采集时读取文件队列状态。命令超时和 panic 分别按每个 World 累计次数 1、2、4、8 等记录，以控制重复日志量。
+- `Guard::shutdown` 在业务任务结束后刷新导出器并排空文件队列。全局 subscriber 和 recorder 为进程级资源，关闭后不可重新安装。
+
+使用 `init` 的宿主可从 guard 获取原生 Meter，即使关闭了全局 recorder 安装也能使用。未配置 OTLP 地址时该方法返回 None。原生指标与宏指标应使用不同名称，避免对同一个操作重复计数。
+
+```rust
+if let Some(meter) = guard.meter("game") {
+    let rounds = meter.u64_counter("game.rounds").build();
+    rounds.add(1, &[]);
+}
+```

@@ -114,3 +114,31 @@ cargo +stable clippy --locked -p liltwire-observability --all-features --all-tar
 ```
 
 [Configuration](tests/config.rs), [lifecycle](tests/lifecycle.rs) and [local logging](tests/local.rs) tests cover invalid inputs, cancellation, duplicate installation, final draining and protobuf round trips. The [OTLP](tests/otlp.rs) and [Pyroscope](tests/profiling.rs) tests decode real uploads on temporary loopback ports. They require local socket access. The CPU test runs only on supported targets. These checks do not exercise production collectors or cross-host delivery.
+
+## Bridge application metrics
+
+Enable `liltwire-app/otlp` and set `LILTWIRE_OTLP_ENDPOINT`. Use the re-export for the matching facade version. The [World example](../liltwire-app/examples/telemetry.rs) binds a counter after startup and reuses it across commands.
+
+```rust
+use liltwire_app::observability::metrics;
+
+// Bind once inside observability::run or after init().await.
+let ready = metrics::counter!("game.ready", "mode" => "duo");
+ready.increment(1);
+metrics::gauge!("game.rooms").set(2.0);
+metrics::histogram!("game.match_ms").record(1.25);
+```
+
+- `LILTWIRE_METRICS_RECORDER` defaults to true. Installation is attempted only for active OTLP. A conflict leaves the host recorder intact and emits a warning. Set false to skip installation. Built-in handles always use the service provider. Avoid caching no-op handles before initialization. Reserve `liltwire.` for built-ins and use bounded label sets. The bridge caches each metric and label combination.
+- Unset `LILTWIRE_TRACE_SAMPLE_RATIO` preserves SDK settings. An explicit ratio samples root traces and children follow their parent. Keep INFO enabled to see operation spans. `OTEL_METRIC_EXPORT_INTERVAL` accepts positive milliseconds and defaults to 60000. Prefer `Settings::new` or `Settings::from_env` when migrating to the new `metrics_recorder` and `trace_sample_ratio` fields.
+- `liltwire.operations.in_flight` tracks waiting and running work and releases on cancellation. Collection samples file pressure through `liltwire.log.queued_bytes`, `liltwire.log.records_dropped` and `liltwire.log.io_errors`. Command timeouts and panics log on separate per-World counts of 1, 2, 4, 8 and so on to limit repetition.
+- Await `Guard::shutdown` after producers finish to flush exporters and drain local writes. Global subscribers and recorders stay installed for the process lifetime.
+
+When using `init`, a host can obtain a native meter from the guard even with recorder installation disabled. Without an OTLP endpoint the method returns None. Use distinct names for native and facade instruments to avoid counting the same operation twice.
+
+```rust
+if let Some(meter) = guard.meter("game") {
+    let rounds = meter.u64_counter("game.rounds").build();
+    rounds.add(1, &[]);
+}
+```

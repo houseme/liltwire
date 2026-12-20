@@ -90,6 +90,8 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "encoder"] }
+metrics = { version = "0.25.1", default-features = false }
+metrics-opentelemetry = { version = "0.25033.1", default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs"] }
 opentelemetry-appender-tracing = { version = "0.33.1", default-features = false }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client", "reqwest-rustls", "logs", "metrics", "trace"] }

@@ -38,7 +38,7 @@ pub async fn serve(
                 let (stream, _) = match accepted {
                     Ok(pair) => pair,
                     Err(error) => {
-                        tracing::warn!("metrics accept: {error}");
+                        tracing::warn!(kind=?error.kind(), "diagnostics accept failed");
                         tokio::time::sleep(Duration::from_millis(250)).await;
                         continue;
                     }
