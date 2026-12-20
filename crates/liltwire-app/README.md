@@ -211,3 +211,9 @@ Use `.mount(profile_store)?` in a ticketed World for `profile.get` (60001). With
 Share the services with the [HTTP adapter](../liltwire-api/README.md). Implement `Authorize` to check generation and sanctions on every call. With `moderation`, pass the same policy to WorldBuilder's `moderation` method and GatewayAdapters.admission. Check addresses at the gateway and devices at issuance. Raise the account floor on all issuers when revoking online sessions. See [cross-channel tests](tests/business.rs).
 
 Run the release examples `dispatch_perf` and `business_perf` (features `matchmaking,economy,eventbus`). The latter measures memory-only operations. Measure real database and network capacity separately.
+
+[Mixed request load](examples/service_load.rs) accepts client and round counts. See the [user guide](../../docs/en/user-guide.md#9-load-testing-and-interpretation) for metrics and checks.
+
+```sh
+cargo +stable run --locked --release -p liltwire-app --features api --example service_load -- 32 200
+```

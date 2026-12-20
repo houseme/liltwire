@@ -24,3 +24,11 @@ cargo +stable test --locked -p liltwire-protocol --test generate -- --ignored
 第二条命令需要 Cargo 依赖缓存，以及支持 ES2020 的 tsc 和 Node.js。
 
 直接嵌套的 Option 在 TypeScript 中为存在的外层值加上 some 包装。例如 `Option<Option<u32>>` 用 `null`、`{some: null}`、`{some: 9}` 分别表示 None、Some(None)、Some(Some(9))。重新生成此类接口时需同步调整调用方。单层 Option 与 Postcard 线格式不变。
+
+## 本地示例
+
+[从路由源码生成 SDK](examples/inspect_schema.rs) · [测试和压测指南](../../docs/zh/user-guide.md)
+
+```sh
+cargo +stable run --locked -p liltwire-protocol --example inspect_schema
+```

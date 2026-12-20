@@ -2,6 +2,7 @@
 use jiff::{Timestamp, tz::TimeZone};
 use std::io::{self, ErrorKind};
 
+/// Numeric five-field schedule evaluated in a selected time zone.
 #[derive(Clone)]
 pub struct Cron {
     fields: [u64; 5],
@@ -42,6 +43,7 @@ fn field(s: &str, min: u8, max: u8) -> io::Result<u64> {
 }
 
 impl Cron {
+    /// Validate the cron fields and resolve UTC or an available IANA time zone.
     pub fn parse(expression: &str, timezone: &str) -> io::Result<Self> {
         if expression.len() > 256 || timezone.is_empty() || timezone.len() > 128 {
             return Err(ErrorKind::InvalidInput.into());

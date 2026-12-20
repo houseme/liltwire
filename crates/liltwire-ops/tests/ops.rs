@@ -97,3 +97,49 @@ async fn loopback_permission_preview_and_replay() -> io::Result<()> {
     task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn preview_is_bound_to_both_operator_and_request() -> io::Result<()> {
+    let bank = Arc::new(Bank::memory());
+    let plane = ControlPlane::new(
+        Store::memory(),
+        Arc::new(Domains {
+            profiles: ProfileStore::memory(),
+            economy: bank.clone(),
+            moderation: ModerationService::new(Store::memory()),
+            host: Arc::new(Host),
+        }),
+        [1; 32],
+    );
+    let actor = |id| OperatorIdentity {
+        id,
+        permission: Permission::Admin,
+    };
+    let make = |request_id, confirmation: Option<Confirmation>| Command {
+        request_id,
+        action: Action::Reward {
+            players: vec![(1, 1, 1)],
+            currency: 1,
+            amount: 5,
+        },
+        dry_run: confirmation.is_none(),
+        confirmation,
+    };
+    for (op, id) in [(7, 2), (8, 1)] {
+        let Reply::Preview { token, .. } = plane.execute(actor(7), make(1, None)).await? else {
+            panic!("expected preview")
+        };
+        assert_eq!(
+            plane
+                .execute(actor(op), make(id, Some(token)))
+                .await
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(plane.audit.intent(id).await?.is_none());
+    }
+    assert_eq!(bank.balance((1, 1, 1), 1).await?, 0);
+    Ok(())
+}

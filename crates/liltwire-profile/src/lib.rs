@@ -132,6 +132,10 @@ impl ProfileStore {
         Ok(p)
     }
     /// Create with None or replace the exact previous revision. False means contention.
+    ///
+    /// After a conflict, reload the profile and recompute the edit. A timeout
+    /// can follow a committed CAS. Check ownership and revision before retrying.
+    /// A subsequent create or roster read can finish an interrupted reservation.
     pub async fn put_compare_and_swap(
         &self,
         expected: Option<u64>,
@@ -193,6 +197,8 @@ impl ProfileStore {
             .await
     }
     async fn finish_create(&self, account: u64, intent: &Profile) -> io::Result<bool> {
+        // The profile key arbitrates between different accounts racing for
+        // one character. Only the winner should consume a roster slot.
         intent.validate()?;
         if account != intent.account_id || intent.revision != 1 {
             return Err(ErrorKind::InvalidData.into());

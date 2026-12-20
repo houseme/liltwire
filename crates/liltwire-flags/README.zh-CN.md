@@ -24,3 +24,11 @@ weights = [9900, 100]
 ```sh
 cargo +stable test --locked -p liltwire-flags --all-features
 ```
+
+## 本地示例
+
+[发布和回滚开关](examples/rollout.rs) · [测试和压测指南](../../docs/zh/user-guide.md)
+
+```sh
+cargo +stable run --locked -p liltwire-flags --example rollout
+```

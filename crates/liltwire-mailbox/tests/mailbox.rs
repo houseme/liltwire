@@ -120,3 +120,50 @@ async fn reserved_gifts_survive_cleanup_and_reconcile_after_lost_response() -> i
     assert_eq!(inbox.purge_expired(p, 10).await?, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn retired_mail_is_not_redelivered_and_gift_cannot_be_replaced() -> io::Result<()> {
+    let inbox = Mailbox::memory();
+    let bank = Bank::memory();
+    let player = (1, 2, 3);
+    inbox
+        .put_attachment(
+            4,
+            Attachment {
+                currency: 2,
+                amount: 1,
+            },
+        )
+        .await?;
+    let mail = Mail {
+        id: 8,
+        player,
+        title: "Thanks".into(),
+        body: String::new(),
+        attachment: Some(4),
+        created_at: 1,
+        expires_at: 10,
+    };
+    inbox.send_mail(mail.clone(), 2).await?;
+    assert!(
+        inbox
+            .put_attachment(
+                4,
+                Attachment {
+                    currency: 2,
+                    amount: 99
+                }
+            )
+            .await
+            .is_err()
+    );
+    assert!(inbox.delete(player, 8).await.is_err());
+    inbox.claim(player, 8, 3, &bank).await?;
+    assert!(inbox.delete(player, 8).await?);
+    assert!(!inbox.send_mail(mail.clone(), 9).await?);
+    assert!(inbox.list(player, 0, 4, 9).await?.is_empty());
+    assert_eq!(inbox.purge_expired(player, 10).await?, 1);
+    assert!(inbox.send_mail(mail, 10).await.is_err());
+    assert_eq!(bank.balance(player, 2).await?, 1);
+    Ok(())
+}

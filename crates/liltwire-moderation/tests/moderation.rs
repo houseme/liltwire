@@ -116,3 +116,19 @@ async fn scope_and_revocation() -> std::io::Result<()> {
     assert_eq!(versions.minimum_generation(4).await?, 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn external_lift_is_visible_to_another_cached_reader() -> std::io::Result<()> {
+    let store = Store::memory();
+    let a = ModerationService::with_clock(store.clone(), || 20);
+    let b = ModerationService::with_clock(store, || 20);
+    let p = ban();
+    a.apply_penalty(p).await?;
+    assert!(b.check_identity(identity()).await.is_err());
+    a.lift_penalty(&p.subject, p.id, 10).await?;
+    b.check_identity(identity()).await?;
+    let first = b.lift_penalty(&p.subject, p.id, 11).await?;
+    assert_eq!(first.lifted, Some((10, 20)));
+    assert_eq!(b.list_penalties(&p.subject).await?.len(), 1);
+    Ok(())
+}

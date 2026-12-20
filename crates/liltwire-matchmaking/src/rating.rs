@@ -8,11 +8,16 @@ use std::{
     sync::Mutex,
 };
 
+/// Authoritative score with a replay watermark.
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct Rating {
+    /// Current points, initially 1500.
     pub elo: u32,
+    /// Optimistic concurrency version.
     pub revision: u64,
+    /// Last accepted result number for this player.
     pub last_result: u64,
+    /// Opponent score and outcome retained for exact retries.
     pub last_input: Option<(u32, Outcome)>,
 }
 
@@ -27,16 +32,23 @@ impl Default for Rating {
     }
 }
 
+/// Verified result from the perspective of one player.
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub enum Outcome {
+    /// Full point for the Elo calculation.
     Won,
+    /// Half point for both players.
     Draw,
+    /// Zero points for the Elo calculation.
     Lost,
 }
 
+/// Persistence boundary for per-player Elo and result deduplication.
 #[async_trait]
 pub trait RatingStore: Send + Sync {
+    /// Return the stored rating or initial state for a new player.
     async fn load(&self, player: Player) -> io::Result<Rating>;
+    /// Conditionally replace the expected rating, returning false on contention.
     async fn replace(&self, player: Player, expected: Rating, next: Rating) -> io::Result<bool>;
 
     /// Apply results in increasing, server-supplied order. Never accept a client score.
@@ -95,6 +107,7 @@ fn check(player: Player, old: Rating, next: Rating) -> io::Result<()> {
     Ok(())
 }
 
+/// Isolated in-process rating table.
 #[derive(Default)]
 pub struct MemoryRatings(Mutex<BTreeMap<Player, Rating>>);
 

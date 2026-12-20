@@ -29,6 +29,10 @@ impl Engine {
 
     /// Drive a single task after a persisted lower bound. Re-read rules while
     /// waiting for a new window. Pin a started window across all retries.
+    ///
+    /// The lower bound is exclusive and expressed in Unix seconds. The host
+    /// persists its recovery position separately. Cancellation can leave a
+    /// committed result awaiting delivery, so reconcile before advancing it.
     pub async fn run_until(
         &self,
         id: &str,

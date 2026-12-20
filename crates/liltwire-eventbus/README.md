@@ -13,3 +13,11 @@ Use names like `game.score`, a stable producer and a consecutive sequence starti
 5. cluster_bus uses a dedicated room mailbox with separate transport sequencing. Validate peer binding on receive, then commit the effect and acknowledge. An admission acknowledgement is volatile. Retain durable sender intent until application confirmation, resolve a fresh owner on failover and resend unconfirmed events. Bad heads require operator reconciliation.
 
 Run `cargo +stable test -p liltwire-eventbus` with local loopback access.
+
+## Local example
+
+[Dispatch one score exactly once in this process](examples/consume_score.rs) · [Testing and load guide](../../docs/en/user-guide.md)
+
+```sh
+cargo +stable run --locked -p liltwire-eventbus --example consume_score
+```

@@ -1,12 +1,19 @@
 use super::*;
 use std::{collections::BTreeMap, ops::Range};
+/// Statistics for one level in a half-open time window.
 #[derive(Default, Debug)]
 pub struct Metrics {
+    /// Entry events, including repeated visits.
     pub enters: u64,
+    /// Exit events, including incomplete runs.
     pub exits: u64,
+    /// Sum of exit durations in milliseconds.
     pub total_ms: u128,
+    /// Distinct players with any event.
     pub players: u64,
+    /// Distinct players with a same-session entry followed by an exit.
     pub entered_then_exited: u64,
+    /// Exit events explicitly marked complete.
     pub completed: u64,
 }
 /// Aggregate a bounded window of UTC seconds. Count distinct players who

@@ -19,6 +19,7 @@ pub async fn kick(bus: &dyn SessionControlTransport, lease: &SessionLease) -> io
     .await
 }
 impl ModerationService {
+    /// Reject an account ban, scoped player ban or region freeze before admission.
     pub async fn check_identity(&self, id: Identity) -> io::Result<()> {
         id.validate()?;
         for (subject, kind) in [

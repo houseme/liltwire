@@ -64,6 +64,8 @@ Follow the [application walkthrough](crates/liltwire-app/README.md) and [end-to-
 
 ## Optional game services
 
+Start with the [15 runnable examples](docs/en/user-guide.md#7-runnable-examples), then [exercise concurrent clients and telemetry backpressure](docs/en/user-guide.md#9-load-testing-and-interpretation).
+
 Enable individual features by name in `liltwire-app` or a generated project. They are off by default. Protocol generation runs through the CLI. The host mounts services, verifies identity and selects storage. See the [shared World and HTTP routes](crates/liltwire-app/src/business.rs) and [settlement recovery test](crates/liltwire-app/tests/settlement.rs).
 
 | Area | Modules |

@@ -22,23 +22,35 @@ use tokio::{
 /// Stable public errors. Internal diagnostics stay within domain handlers.
 #[derive(Debug, Clone, Copy)]
 pub enum ApiError {
+    /// Malformed input or invalid pagination.
     Invalid,
+    /// Missing or invalid host session.
     Unauthorized,
+    /// Operation outside the verified scope.
     Denied,
+    /// Unknown route or missing resource.
     Missing,
+    /// Request conflicts with persisted state.
     Conflict,
+    /// Body exceeded 32 KiB.
     TooLarge,
+    /// Connection admission quota exhausted.
     RateLimited,
+    /// Dispatch deadline elapsed, reconcile writes before retry.
     Timeout,
+    /// Dependency temporarily unavailable.
     Unavailable,
 }
 
+/// A JSON result or a stable public error.
 pub type ApiResponse = Result<Value, ApiError>;
 
 /// Identity resolved by the host for a selected character and room.
 #[derive(Clone, Copy)]
 pub struct Session {
+    /// Verified account, scope, character and revocation generation.
     pub identity: Identity,
+    /// Last applied command from authoritative game state.
     pub last_sequence: u64,
 }
 
@@ -46,14 +58,18 @@ pub struct Session {
 /// ownership, room membership and penalties on every call. Deny on failure.
 #[async_trait]
 pub trait Authorize: Send + Sync {
+    /// Resolve a host session without consuming a World login grant.
     async fn authorize(&self, bearer: &str) -> Result<Session, ApiError>;
 }
 
 /// Implement using the same services as the corresponding World routes.
 #[async_trait]
 pub trait Router: Authorize {
+    /// Issue a fresh, single-use ticket for the authorized World.
     async fn login(&self, session: Session) -> Result<LoginTicket, ApiError>;
+    /// Return the public fields of the selected character.
     async fn profile(&self, identity: Identity) -> ApiResponse;
+    /// Read a bounded, zero-based page from an authorized season.
     async fn leaderboard(
         &self,
         identity: Identity,
@@ -180,7 +196,9 @@ fn response(result: ApiResponse) -> Response<Full<Bytes>> {
 /// Fixed one-second global admission window and a hard connection limit.
 /// Apply per-client quotas at the trusted proxy before forwarding.
 pub struct ApiServer {
+    /// Maximum simultaneous connections, including slow readers.
     pub max_connections: usize,
+    /// Global accepts per fixed one-second window.
     pub requests_per_second: u32,
 }
 

@@ -2,9 +2,11 @@ use crate::RiskEvent;
 use liltwire_profile::Store;
 use std::io;
 
+/// Durable evidence records keyed by authoritative input identity.
 #[derive(Clone)]
 pub struct RiskStore(pub Store);
 impl RiskEvent {
+    /// Derive a stable key from scope, tick, input and rules.
     pub fn id(&self) -> io::Result<String> {
         let e = self.evidence;
         let s = e.sample;
@@ -27,6 +29,7 @@ impl RiskStore {
         }
         Ok(false)
     }
+    /// Reject trailing data or evidence stored under the wrong key.
     pub async fn lookup(&self, id: &str) -> io::Result<Option<RiskEvent>> {
         let digest = id
             .strip_prefix("risk:")

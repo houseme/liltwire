@@ -13,41 +13,71 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// Role assigned by the trusted operator verifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Permission {
+    /// Deny every action.
     None,
+    /// Inspect and send approved mail.
     Support,
+    /// Support actions plus level changes and grants.
     Operations,
+    /// All operations including sanctions and room control.
     Admin,
 }
 
+/// Trusted operator and current role.
 #[derive(Clone, Copy)]
 pub struct OperatorIdentity {
+    /// Nonzero staff identifier.
     pub id: u64,
+    /// Authorization checked before preview and execution.
     pub permission: Permission,
 }
 
+/// Typed request used for both previews and writes.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Command {
+    /// Globally unique positive ID retained across retries.
     pub request_id: u64,
+    /// Requested operation and parameters.
     pub action: Action,
+    /// Preview the target count without applying effects.
     #[serde(default)]
     pub dry_run: bool,
+    /// Preview token for a dangerous operation.
     pub confirmation: Option<Confirmation>,
 }
+/// Short-lived proof bound to the operator, request ID and action.
 #[derive(Serialize, Deserialize)]
 pub struct Confirmation {
     expires: u64,
     mac: [u8; 32],
 }
+/// Result returned to the authorized caller.
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
-    Preview { targets: u32, token: Confirmation },
+    /// No side effect was requested.
+    Preview {
+        /// Estimated number of affected targets.
+        targets: u32,
+        /// Proof required for confirmation.
+        token: Confirmation,
+    },
+    /// Recorded outcome including replayed writes.
     Applied(Outcome),
-    Profile { revision: u64, level: Option<i64> },
+    /// Read-only character view.
+    Profile {
+        /// Version for a subsequent conditional update.
+        revision: u64,
+        /// Configured level when present.
+        level: Option<i64>,
+    },
 }
+/// Authorization, preview and audit boundary for GM actions.
 pub struct ControlPlane {
+    /// Persistent audit reader for reconciliation.
     pub audit: AuditSink,
     service: Arc<dyn OpsService>,
     key: [u8; 32],
@@ -68,6 +98,10 @@ impl ControlPlane {
         }
     }
     /// Identity must come from the operator authenticator, never command fields.
+    ///
+    /// Preview first, then submit the unchanged action and request ID with
+    /// its confirmation within 60 seconds. On an ambiguous result, check
+    /// the audit record and refresh an expired preview before retrying.
     pub async fn execute(&self, operator: OperatorIdentity, command: Command) -> io::Result<Reply> {
         let Command {
             request_id,

@@ -12,7 +12,9 @@ fn player(id: Identity) -> crate::profile::Player {
 /// Public subset of the caller's own profile.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProfileView {
+    /// Authenticated character identifier within the realm.
     pub player: u64,
+    /// Version of the returned profile.
     pub revision: u64,
 }
 
@@ -67,12 +69,17 @@ mod endpoints {
     /// Use one instance per authorization scope. Season IDs must be scoped
     /// by the host to this board. Callers may read public scores on this board.
     pub struct Services {
+        /// Authoritative character ownership and revision lookup.
         pub profiles: ProfileStore,
+        /// Public scores in this service scope.
         pub leaderboard: Leaderboard,
+        /// Inbox with immutable reward references.
         pub mailbox: Mailbox,
+        /// Ledger shared by all claim paths.
         pub economy: Arc<dyn Economy>,
     }
 
+    /// Claim an attachment by mail ID and return its original operation number.
     pub struct ClaimMail;
     impl Route for ClaimMail {
         const ID: u16 = 60002;
@@ -83,9 +90,12 @@ mod endpoints {
     /// Public leaderboard row. Excludes storage revision and internal timestamps.
     #[derive(Serialize, Deserialize)]
     pub struct ScoreView {
+        /// Region, realm and character in the public standings.
         pub player: (u32, u32, u64),
+        /// Score at the requested snapshot.
         pub score: i64,
     }
+    /// Read a leaderboard page by season, offset and limit.
     pub struct Scores;
     impl Route for Scores {
         const ID: u16 = 60003;
@@ -163,8 +173,11 @@ mod endpoints {
     /// Bind the host's HTTP session verifier to the issuing World.
     /// The verifier checks scope and generation on every request.
     pub struct GameApi<A> {
+        /// Host session and membership verifier.
         pub auth: A,
+        /// Ticket issuer for the authorized room.
         pub world: World,
+        /// Same domain instances mounted on the World.
         pub services: Arc<Services>,
     }
 

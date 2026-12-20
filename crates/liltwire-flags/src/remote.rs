@@ -10,13 +10,17 @@ use tokio::{
 };
 const LIMIT: usize = 256 * 1024;
 
+/// Host-selected source of complete TOML snapshots.
 pub enum Source {
+    /// Path to an atomically replaced file.
     File(PathBuf),
+    /// HTTP client and endpoint, preferably created with Source::https.
     #[cfg(feature = "http")]
     Http(reqwest::Client, reqwest::Url),
 }
 
 impl Source {
+    /// Build a TLS-only source without automatic redirects.
     #[cfg(feature = "http")]
     pub fn https(url: &str) -> io::Result<Self> {
         let url = reqwest::Url::parse(url).map_err(|_| ErrorKind::InvalidInput)?;
@@ -72,10 +76,14 @@ impl Source {
     }
 }
 
+/// Local polling health since the refresher was created.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Stats {
+    /// Failed attempts excluding calls rejected during backoff.
     pub failures: u64,
+    /// Current failure streak used to schedule the next probe.
     pub consecutive_failures: u32,
+    /// Revision accepted by the publication callback.
     pub last_revision: u64,
 }
 /// Poll in a host-owned task. After five failures only one probe per minute is allowed.
@@ -85,9 +93,11 @@ pub struct Refresh {
     retry: Option<Instant>,
 }
 impl Refresh {
+    /// Read polling health without contacting the source.
     pub fn stats(&self) -> Stats {
         self.stats
     }
+    /// Load and validate one snapshot, respecting backoff and preserving the last good revision.
     pub async fn poll(
         &mut self,
         source: &Source,

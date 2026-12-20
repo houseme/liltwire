@@ -146,3 +146,33 @@ async fn loopback_cross_node_redelivery() -> io::Result<()> {
     assert_eq!(c.0.load(Relaxed), 9);
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_handler_does_not_advance_the_durable_cursor() -> io::Result<()> {
+    struct Retry;
+    #[async_trait::async_trait]
+    impl Subscriber for Retry {
+        async fn consume(&self, _: &EventEnvelope) -> io::Result<()> {
+            Err(ErrorKind::TimedOut.into())
+        }
+    }
+    let store = Store::memory();
+    let first = event(1);
+    assert_eq!(
+        sub(store.clone(), Arc::new(Retry))
+            .dispatch(&first)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::TimedOut
+    );
+    let counter = Arc::new(Counter::default());
+    let recovered = sub(store, counter.clone());
+    assert_eq!(recovered.dispatch(&first).await?, Outcome::Applied);
+    assert_eq!(recovered.dispatch(&first).await?, Outcome::Duplicate);
+    let mut other = event(1);
+    other.producer = "east".into();
+    assert_eq!(recovered.dispatch(&other).await?, Outcome::Applied);
+    assert_eq!(counter.0.load(Relaxed), 18);
+    Ok(())
+}

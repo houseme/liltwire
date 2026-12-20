@@ -186,6 +186,10 @@ impl Leaderboard {
         Ok(self.board(id).await?.state)
     }
     /// Freeze atomically, then replay the same immutable prizes until all are posted.
+    ///
+    /// Drain accepted scores before freezing. After a partial credit failure,
+    /// repeat the same settlement ID against the same bank. A new ID would
+    /// describe a different distribution and is rejected after the freeze.
     pub async fn settle(
         &self,
         id: u64,

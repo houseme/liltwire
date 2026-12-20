@@ -11,3 +11,11 @@
 5. cluster_bus 使用专用房间邮箱及独立传输序号，接收端先校验发送节点，再落业务并确认。集群入队不持久，发送方保留意图直至业务回执。故障切换后查询新归属并重发未确认事件。坏队首需人工核对。
 
 允许本机回环通信后运行 `cargo +stable test -p liltwire-eventbus`。
+
+## 本地示例
+
+[事件去重与顺序](examples/consume_score.rs) · [测试和压测指南](../../docs/zh/user-guide.md)
+
+```sh
+cargo +stable run --locked -p liltwire-eventbus --example consume_score
+```

@@ -12,18 +12,28 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, ErrorKind};
 pub use uuid::Uuid;
 
+/// Versioned payload contract for a domain topic.
 pub trait Event: Serialize + DeserializeOwned {
+    /// Stable ASCII topic key.
     const TOPIC: &'static str;
+    /// Nonzero wire schema revision.
     const VERSION: u32;
 }
 
+/// Portable event with a stable logical identity across retries.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EventEnvelope {
+    /// Non-nil UUID reused for every delivery attempt.
     pub id: Uuid,
+    /// Routing key shared by producer and consumer.
     pub topic: String,
+    /// Stable stream name within the topic.
     pub producer: String,
+    /// Contiguous positive counter per producer and topic.
     pub sequence: u64,
+    /// Revision required by the typed decoder.
     pub schema_version: u32,
+    /// Postcard body, bounded together with envelope metadata.
     pub payload: Vec<u8>,
     /// Unix seconds, supplied by the producer.
     pub occurred_at: i64,
@@ -77,6 +87,7 @@ impl EventEnvelope {
         event.validate()?;
         Ok(event)
     }
+    /// Verify topic and version before decoding the entire payload.
     pub fn read<T: Event>(&self) -> io::Result<T> {
         self.validate()?;
         if self.topic != T::TOPIC || self.schema_version != T::VERSION {
@@ -84,6 +95,7 @@ impl EventEnvelope {
         }
         decode(&self.payload)
     }
+    /// Reject invalid identifiers or an envelope larger than the cluster limit.
     pub fn validate(&self) -> io::Result<()> {
         if self.id.is_nil()
             || !valid(&self.producer)
@@ -101,10 +113,12 @@ impl EventEnvelope {
         }
         Ok(())
     }
+    /// Serialize a validated envelope for durable storage or transport.
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         self.validate()?;
         postcard::to_allocvec(self).map_err(|_| ErrorKind::InvalidData.into())
     }
+    /// Reject oversized, malformed or trailing bytes.
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() > MAX_PAYLOAD {
             return Err(ErrorKind::FileTooLarge.into());
@@ -115,11 +129,14 @@ impl EventEnvelope {
     }
 }
 
+/// Asynchronous handoff to an event queue.
 #[async_trait]
 pub trait Publisher: Send + Sync {
+    /// Enqueue a stable event, retaining its identity after ambiguous failures.
     async fn publish(&self, event: &EventEnvelope) -> io::Result<()>;
 }
 
+/// An independently replayable handler.
 #[async_trait]
 pub trait Subscriber: Send + Sync {
     /// The effect must itself be idempotent across crashes and lease loss.

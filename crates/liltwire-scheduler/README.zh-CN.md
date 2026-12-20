@@ -21,3 +21,11 @@ list_runs 每次查最多 128 个已知窗口。每个任务窗口保留一份�
 每角色固定一个专用任务号与 UTC 周期。存档用 postcard 编码 OfflineState，包含已确认的离线时间段及规则版本。提供可信房间代次，若回退到上一份存档须先核对状态。按对齐窗口与离线区间的交集增量结算，不改变已有周期。成功后向 Engine::settle_offline 传入专用任务号与持久 Economy，结果不明时重放直至确认。
 
 运行 `cargo +stable test -p liltwire-scheduler` 验证虚拟时间、租约接管、夏令时和存档结算。
+
+## 本地示例
+
+[幂等调度窗口](examples/daily_window.rs) · [测试和压测指南](../../docs/zh/user-guide.md)
+
+```sh
+cargo +stable run --locked -p liltwire-scheduler --example daily_window
+```

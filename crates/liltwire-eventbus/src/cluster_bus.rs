@@ -4,6 +4,7 @@
 use super::*;
 use liltwire_cluster::{Client, Owner};
 
+/// Enqueue a bounded envelope for this owner epoch, retaining the intent until business acknowledgement.
 pub async fn send(
     client: &mut Client,
     owner: Owner,

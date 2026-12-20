@@ -10,10 +10,13 @@ pub use export::{Exporter, JsonLines};
 pub use privacy::Observation;
 use serde::Serialize;
 
+/// Supported event vocabulary.
 #[derive(Clone, Copy, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Name {
+    /// Started a level attempt.
     LevelEnter,
+    /// Finished or left a level attempt.
     LevelExit,
 }
 
@@ -30,18 +33,23 @@ pub struct AnalyticsEvent {
     occurred_at: u64,
 }
 impl AnalyticsEvent {
+    /// Event discriminator used by the aggregator.
     pub fn name(&self) -> Name {
         self.name
     }
+    /// Schema revision of the input.
     pub fn version(&self) -> u16 {
         self.version
     }
+    /// Pseudonym scoped to a single key epoch.
     pub fn player_alias(&self) -> [u8; 16] {
         self.player_alias
     }
+    /// Nonzero level identifier.
     pub fn level(&self) -> u32 {
         self.level
     }
+    /// UTC occurrence time in Unix seconds.
     pub fn occurred_at(&self) -> u64 {
         self.occurred_at
     }

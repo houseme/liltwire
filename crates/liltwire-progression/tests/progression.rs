@@ -107,3 +107,45 @@ async fn achievements_and_week_boundaries() -> io::Result<()> {
     assert!(service.query_progress(player, 3, 345600).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn changed_reward_rules_cannot_reprice_existing_progress() -> io::Result<()> {
+    let store = Store::memory();
+    let player = (1, 1, 2);
+    let rules = |revision, amount| Rules {
+        revision,
+        tasks: vec![TaskDefinition {
+            id: 2,
+            metric: 7,
+            target: 1,
+            period: Period::Lifetime,
+            currency: 1,
+            amount,
+        }],
+    };
+    let old = Progression::new(store.clone(), rules(1, 10))?;
+    let new = Progression::new(store, rules(2, 999))?;
+    let event = EventEnvelope::new(
+        Uuid::new_v4(),
+        "arena",
+        1,
+        10,
+        &Activity {
+            player,
+            metric: 7,
+            amount: 1,
+            revision: 1,
+        },
+    )?;
+    old.advance_event(&event).await?;
+    assert_eq!(
+        new.advance_event(&event).await.unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    let bank = Bank::memory();
+    assert!(new.claim_reward(player, 2, 10, &bank).await.is_err());
+    assert_eq!(bank.balance(player, 1).await?, 0);
+    old.claim_reward(player, 2, 10, &bank).await?;
+    assert_eq!(bank.balance(player, 1).await?, 10);
+    Ok(())
+}

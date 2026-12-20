@@ -89,3 +89,67 @@ async fn one_winner_per_revision() -> io::Result<()> {
     assert_eq!(page[0].score, current.score + 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn pagination_after_reranking_and_freeze_preserves_tie_order() -> io::Result<()> {
+    let b = Leaderboard::memory();
+    let rules = Season {
+        id: 4,
+        revision: 1,
+        start: 10,
+        end: 100,
+        currency: 1,
+        rewards: vec![4, 2],
+    };
+    b.publish(rules.clone()).await?;
+    for n in (1..=6).rev() {
+        assert!(
+            b.submit_score(
+                4,
+                ScoreEntry {
+                    player: (1, 1, n),
+                    achieved_at: 10,
+                    score: 7,
+                    revision: 1
+                }
+            )
+            .await?
+        );
+    }
+    let newest = ScoreEntry {
+        player: (1, 1, 6),
+        score: 10,
+        revision: 2,
+        achieved_at: 99,
+    };
+    assert!(b.submit_score(4, newest).await?);
+    assert!(
+        b.submit_score(
+            4,
+            ScoreEntry {
+                revision: 3,
+                achieved_at: 100,
+                ..newest
+            }
+        )
+        .await
+        .is_err()
+    );
+    let mut pages = Vec::new();
+    for offset in [0, 2, 4, 6] {
+        pages.extend(b.top_n(4, offset, 2).await?.into_iter().map(|p| p.player.2));
+    }
+    assert_eq!(pages, [6, 1, 2, 3, 4, 5]);
+    let bank = Bank::memory();
+    b.settle(4, 1, 100, &bank).await?;
+    assert!(
+        b.publish(Season {
+            revision: 2,
+            ..rules
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(bank.balance((1, 1, 6), 1).await?, 4);
+    Ok(())
+}

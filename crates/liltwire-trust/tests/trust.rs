@@ -74,3 +74,28 @@ async fn bounded_deterministic_verdicts() -> std::io::Result<()> {
     assert_eq!(budget.skipped, 1);
     Ok(())
 }
+
+#[test]
+fn skip_has_no_partial_effect_and_does_not_consume_remaining_budget() -> std::io::Result<()> {
+    let rules = Rules::new(1, 100, vec![Box::new(Frequency(5)), Box::new(Visibility)])?;
+    let sample = Observation {
+        player: (1, 1, 1),
+        room: 1,
+        epoch: 1,
+        tick: 1,
+        sequence: 1,
+        displacement: [0, 0],
+        inputs_in_window: 6,
+        interacted: false,
+        target_visible: false,
+    };
+    let mut budget = Budget::new(1);
+    assert_eq!(rules.evaluate(sample, &mut budget), Verdict::Skipped);
+    let single = Rules::new(2, 40, vec![Box::new(Frequency(5))])?;
+    let event = single.evaluate(sample, &mut budget).event().unwrap();
+    assert!(event.confirmed);
+    assert_eq!(event.evidence.score, 40);
+    assert_eq!(single.evaluate(sample, &mut budget), Verdict::Skipped);
+    assert_eq!(budget.skipped, 2);
+    Ok(())
+}

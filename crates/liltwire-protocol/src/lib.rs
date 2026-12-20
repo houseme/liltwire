@@ -4,33 +4,50 @@ mod emit;
 mod parse;
 use std::{collections::BTreeMap, fs, io, path::Path};
 
+/// Static schema for one World with independent request and push IDs.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ProtocolDesc {
+    /// Positive protocol release number.
     pub version: u32,
+    /// Digest of sorted source paths and contents.
     pub source_hash: String,
+    /// Request declarations ordered by wire ID.
     pub routes: BTreeMap<u16, Route>,
+    /// Push declarations ordered by wire ID.
     pub events: BTreeMap<u16, Event>,
 }
 
+/// Request and response shapes for one command.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Route {
+    /// Stable diagnostic name.
     pub name: String,
+    /// Postcard input layout.
     pub request: Shape,
+    /// Successful reply layout.
     pub response: Shape,
 }
+/// One server-to-client push definition.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Event {
+    /// Source type name.
     pub name: String,
+    /// Postcard event layout.
     pub body: Shape,
 }
 
 /// Serializable wire shapes in declaration order. A missing field name denotes a tuple field.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Shape {
+    /// Supported scalar or string.
     Primitive(String),
+    /// Ordered tuple, including unit.
     Tuple(Vec<Shape>),
+    /// Type name and fields in serialization order.
     Record(String, Vec<(Option<String>, Shape)>),
+    /// Length-prefixed sequence.
     List(Box<Shape>),
+    /// Presence tag followed by the value when present.
     Optional(Box<Shape>),
 }
 

@@ -211,3 +211,9 @@ cargo +stable doc --locked -p liltwire-app --all-features --no-deps
 [HTTP 适配器](../liltwire-api/README.zh-CN.md)使用同一组服务。宿主实现 `Authorize`，在每次请求核对账号代次与处罚。启用 `moderation` 后向 WorldBuilder 的 `moderation` 传入服务，并在 GatewayAdapters.admission 添加相同服务。IP 由网关检查，设备由签发方校验。对在线账号执行撤销时同步提高所有签发方的最低代次。参考[跨通道测试](tests/business.rs)。
 
 性能示例用 release 构建运行 `dispatch_perf`，以及启用 `matchmaking,economy,eventbus` 的 `business_perf`。后者只测内存队列与账本，无法推算外部数据库或公网容量。
+
+[多玩家混合请求压测](examples/service_load.rs)支持配置客户端数和每人轮数。参数、指标和验收说明见[用户指南](../../docs/zh/user-guide.md#9-压测与结果判读)。
+
+```sh
+cargo +stable run --locked --release -p liltwire-app --features api --example service_load -- 32 200
+```

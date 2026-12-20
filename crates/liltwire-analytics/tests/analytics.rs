@@ -81,3 +81,27 @@ fn retention_distinguishes_realms_and_covers_exact_boundaries() -> io::Result<()
     assert!(retention(&buffer.0, 0..11, 10..20).is_err());
     Ok(())
 }
+
+#[test]
+fn failed_batch_is_counted_and_the_worker_keeps_draining() -> io::Result<()> {
+    struct FailFirst(bool);
+    impl Exporter for FailFirst {
+        fn export(&mut self, _: &[AnalyticsEvent]) -> io::Result<()> {
+            if std::mem::take(&mut self.0) {
+                Err(io::ErrorKind::BrokenPipe.into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let (c, w) = channel(300, [6; 32])?;
+    for _ in 0..300 {
+        assert!(c.collect(observation(Name::LevelEnter, 1, &[("level", 1)]))?);
+    }
+    drop(c);
+    let stats = w.run(&mut FailFirst(true));
+    assert_eq!(stats.failed_export, 256);
+    assert_eq!(stats.exported, 44);
+    assert_eq!(stats.dropped, 0);
+    Ok(())
+}

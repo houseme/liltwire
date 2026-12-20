@@ -14,41 +14,64 @@ use std::{
 };
 use store::{Cache, History};
 
+/// Independent scope for enforcement and history.
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub enum Subject {
+    /// Account across all playable characters.
     Account(u64),
+    /// Region, realm and character.
     Player(u32, u32, u64),
+    /// Pseudonymous identifier verified by the issuer.
     Device([u8; 32]),
+    /// Canonical peer address supplied by a trusted server.
     Ip(IpAddr),
+    /// All realms in a region.
     Region(u32),
 }
+/// Enforcement action constrained by the subject type.
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub enum PenaltyKind {
+    /// Refuse account or player admission.
     Ban,
+    /// Restrict communication at the applicable route.
     Mute,
+    /// Deny issuance for a verified device.
     DeviceLimit,
+    /// Restrict new connections from an address.
     IpThrottle,
+    /// Pause admission for a region.
     RegionFreeze,
 }
 /// Audit fields use numeric identifiers. All timestamps are UTC seconds.
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub struct Penalty {
+    /// Stable sanction ID within this subject.
     pub id: u64,
+    /// Target checked independently of other subjects.
     pub subject: Subject,
+    /// Action to enforce.
     pub kind: PenaltyKind,
+    /// Internal classification without free-form complaint text.
     pub reason_code: u16,
+    /// Unix seconds at issuance.
     pub issued_at: u64,
+    /// Exclusive Unix deadline, absent for permanent restrictions.
     pub expires_at: Option<u64>,
+    /// Nonzero identifier of the issuer.
     pub issued_by: u64,
     /// Optional evidence or incident reference, never a free-form complaint.
     pub incident: u64,
 }
+/// Original sanction and the first recorded release.
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub struct Record {
+    /// Immutable issuance details.
     pub penalty: Penalty,
+    /// Releasing operator and Unix time, if lifted.
     pub lifted: Option<(u64, u64)>,
 }
 impl Record {
+    /// Check the deadline and manual release at the supplied time.
     pub fn active(&self, now: u64) -> bool {
         self.lifted.is_none()
             && self.penalty.issued_at <= now
@@ -56,6 +79,7 @@ impl Record {
     }
 }
 
+/// Durable sanction history with authoritative cache validation.
 #[derive(Clone)]
 pub struct ModerationService {
     store: Store,
@@ -63,6 +87,7 @@ pub struct ModerationService {
     cache: Arc<Mutex<Cache>>,
 }
 impl ModerationService {
+    /// Use UTC seconds with a monotonic lower bound for this process.
     pub fn new(store: Store) -> Self {
         let clock = || {
             SystemTime::now()
@@ -88,6 +113,7 @@ impl ModerationService {
             }),
         }
     }
+    /// Check active matching restrictions without changing history.
     pub async fn is_restricted(&self, subject: &Subject, kind: PenaltyKind) -> io::Result<bool> {
         let history = self.history(subject).await?;
         let now = (self.clock)();
@@ -96,9 +122,11 @@ impl ModerationService {
             .iter()
             .any(|r| r.penalty.kind == kind && r.active(now)))
     }
+    /// Read issuance history including expired and lifted sanctions.
     pub async fn list_penalties(&self, subject: &Subject) -> io::Result<Vec<Record>> {
         Ok(self.history(subject).await?.0.clone())
     }
+    /// Persist one decision and allow replay with identical parameters.
     pub async fn apply_penalty(&self, penalty: Penalty) -> io::Result<Record> {
         self.issue(penalty, None).await
     }
@@ -158,6 +186,7 @@ impl ModerationService {
             })
             .await
     }
+    /// Record the first release and preserve its actor on retries.
     pub async fn lift_penalty(
         &self,
         subject: &Subject,

@@ -21,3 +21,11 @@ list_runs looks up up to 128 known windows per call. Reserve space for one recor
 Use one trusted OfflineJob task per character and fixed UTC period. Store postcard OfflineState in the checkpoint, including the certified offline interval and rule revision. Supply the trusted room epoch. A fallback snapshot requires reconciliation. Each aligned window pays for its intersection with the interval. Keep the same period across replays. After success call Engine::settle_offline with the durable Economy. Repeat this call after uncertain delivery until confirmed. Pass only IDs reserved for offline credits.
 
 Run `cargo +stable test -p liltwire-scheduler` for virtual time, ownership changes, expiry, DST and checkpoint settlement.
+
+## Local example
+
+[Replay a daily window](examples/daily_window.rs) · [Testing and load guide](../../docs/en/user-guide.md)
+
+```sh
+cargo +stable run --locked -p liltwire-scheduler --example daily_window
+```

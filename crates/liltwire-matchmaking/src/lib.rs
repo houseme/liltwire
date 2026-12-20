@@ -13,8 +13,11 @@ use std::{
 };
 use tokio::time::Instant;
 
+/// Region, realm and player number from trusted membership.
 pub type Player = (u32, u32, u64);
+/// An indivisible party joining one queue.
 pub struct MatchRequest {
+    /// Nonzero game mode shared by every member.
     pub mode: u32,
     /// Verified players and preferred positions. No rating is accepted here.
     pub members: Vec<(Player, u16)>,
@@ -27,10 +30,14 @@ struct Party {
     elo: u32,
 }
 
+/// A committed roster awaiting host placement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MatchResult {
+    /// Unique room number supplied by the host.
     pub room: u64,
+    /// Rating policy used to select this group.
     pub revision: u64,
+    /// Players in seat assignment order.
     pub members: Vec<Player>,
 }
 
@@ -42,13 +49,18 @@ impl MatchResult {
     }
 }
 
+/// Membership observed at query time.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Status {
+    /// No active queue ticket or room.
     Absent,
+    /// Queued in a live party.
     Waiting,
+    /// Seated in the given global room.
     Matched(u64),
 }
 
+/// Single-writer matching queue for one region and realm.
 pub struct Matchmaker<R> {
     scope: (u32, u32),
     ratings: R,
@@ -72,6 +84,7 @@ impl<R: RatingStore> Matchmaker<R> {
         seats
     }
 
+    /// Validate capacity and policy before accepting any players.
     pub fn new(
         scope: (u32, u32),
         ratings: R,
@@ -111,6 +124,7 @@ impl<R: RatingStore> Matchmaker<R> {
         self.policy = next;
         Ok(())
     }
+    /// Read membership without renewing or consuming a ticket.
     pub fn status(&self, player: Player) -> Status {
         if (player.0, player.1) != self.scope {
             return Status::Absent;
@@ -150,6 +164,7 @@ impl<R: RatingStore> Matchmaker<R> {
             false
         })
     }
+    /// Cancel the entire waiting party containing this character.
     pub fn cancel(&mut self, player: Player) -> bool {
         self.purge();
         let Some(index) = self
@@ -165,6 +180,7 @@ impl<R: RatingStore> Matchmaker<R> {
         }
         true
     }
+    /// Load authoritative ratings and admit all members or roll back the party.
     pub async fn enqueue(&mut self, request: MatchRequest) -> io::Result<()> {
         if request.mode == 0
             || request.members.is_empty()

@@ -232,3 +232,19 @@ fn app_business_routes() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn conflicting_generated_file_prevents_partial_publication() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let out = temp.path().join("sdk");
+    fs::create_dir(&out)?;
+    fs::write(out.join("sdk.ts"), "host-owned")?;
+    assert_eq!(
+        generate(&template(), &out, 1).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read_to_string(out.join("sdk.ts"))?, "host-owned");
+    assert!(!out.join("sdk.rs").exists());
+    assert!(!out.join("protocol.md").exists());
+    Ok(())
+}

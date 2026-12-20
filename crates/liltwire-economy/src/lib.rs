@@ -22,59 +22,94 @@ use uuid::Uuid;
 
 /// Positive currency catalog identifier.
 pub type CurrencyId = u32;
+/// Asset namespace and catalog identifier.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AssetKind {
+    /// Fungible currency balance.
     Currency(CurrencyId),
+    /// Stackable item count.
     Item(u32),
+    /// Single-unit entitlement.
     Entitlement(u32),
 }
 
+/// Direction of an asset mutation.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
+    /// Add to the selected balance.
     Credit,
+    /// Subtract if enough units are available.
     Debit,
+    /// Move units to another scoped character in this bank.
     Transfer(Player),
 }
 
+/// Immutable parameters for a server-authorized operation.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
+    /// Recipient for credits, source otherwise.
     pub player: Player,
+    /// Catalog asset to change.
     pub asset: AssetKind,
+    /// Posting direction and optional destination.
     pub action: Action,
+    /// Positive number of units.
     pub amount: u64,
+    /// Unique business key across this bank, reused on retries.
     pub request_id: String,
+    /// Stable server reason code, up to 64 visible ASCII bytes.
     pub reason: String,
 }
 
+/// Durable posting status.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum TransferState {
+    /// Two legs planned, recovery may still need to post them.
     Reserved,
+    /// All intended balance changes completed.
     Committed,
+    /// Source restored after the destination refused the credit.
     Compensated,
+    /// Source had too few units.
     Insufficient,
+    /// Credit exceeded the asset limit.
     Overflow,
 }
 
+/// One leg of an immutable posting.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct LedgerEntry {
+    /// Character whose balance changed.
     pub player: Player,
+    /// Units before the leg.
     pub before: u64,
+    /// Units after the leg.
     pub after: u64,
 }
 
+/// Recoverable posting plan and its immutable identifiers.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TransferOrder {
+    /// Monotonic sequence within the ledger.
     pub operation_id: u64,
+    /// Original parameters used for replay comparison.
     pub request: Request,
+    /// Unix milliseconds when the plan was created.
     pub timestamp_ms: u64,
+    /// Ordered debits, credits or compensating entries.
     pub entries: Vec<LedgerEntry>,
+    /// Posting or rejection outcome.
     pub state: TransferState,
+    /// Stable outbox ID for downstream deduplication.
     pub fulfillment_id: Uuid,
 }
 
+/// Successful result retained for retries.
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Receipt {
+    /// Key for reconciliation.
     pub operation_id: u64,
+    /// Source balance after this operation, recipient balance for credits.
     pub balance: u64,
 }
 
@@ -89,6 +124,7 @@ impl std::fmt::Debug for Receipt {
 /// Trusted server operations. Keep request IDs stable across all retries.
 #[async_trait]
 pub trait Economy: Send + Sync {
+    /// Add currency once per stable request ID.
     async fn credit(
         &self,
         player: Player,
@@ -97,6 +133,7 @@ pub trait Economy: Send + Sync {
         request_id: &str,
         reason: &str,
     ) -> io::Result<Receipt>;
+    /// Spend currency without allowing a negative balance.
     async fn debit(
         &self,
         player: Player,
@@ -105,6 +142,7 @@ pub trait Economy: Send + Sync {
         request_id: &str,
         reason: &str,
     ) -> io::Result<Receipt>;
+    /// Move currency between two distinct characters.
     async fn transfer(
         &self,
         from: Player,
@@ -114,7 +152,9 @@ pub trait Economy: Send + Sync {
         request_id: &str,
         reason: &str,
     ) -> io::Result<Receipt>;
+    /// Read a consistent currency balance, zero for an absent account.
     async fn balance(&self, player: Player, currency: CurrencyId) -> io::Result<u64>;
+    /// Look up a known operation number, returning its original outcome.
     async fn reconcile(&self, operation_id: u64) -> io::Result<Option<Receipt>>;
 }
 
@@ -170,9 +210,11 @@ impl Request {
 }
 
 impl Bank {
+    /// Create an isolated process-local bank.
     pub fn memory() -> Self {
         Self::new(Store::memory())
     }
+    /// Share a store and clone the returned handle among writers.
     pub fn new(store: Store) -> Self {
         Self {
             store,
@@ -185,6 +227,7 @@ impl Bank {
         feature = "mysql",
         feature = "redis"
     ))]
+    /// Bind the journal to an existing database namespace.
     pub fn database(db: liltwire_storage::Database) -> Self {
         Self::new(Store::database(db))
     }
@@ -235,6 +278,7 @@ impl Bank {
         Err(ErrorKind::WouldBlock.into())
     }
 
+    /// Read an asset balance after recovering incomplete postings.
     pub async fn asset_balance(&self, player: Player, asset: AssetKind) -> io::Result<u64> {
         if !valid_player(player) {
             return Err(ErrorKind::InvalidInput.into());

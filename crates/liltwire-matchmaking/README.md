@@ -28,3 +28,11 @@ cargo +stable test --locked -p liltwire-matchmaking --features fjall
 ```
 
 Removing a selected prefix costs only the number of parties seated. Sparse selections across modes or roles compact the remaining queue in order and may still scan the whole queue. The role index is built on creation and policy publication. It supports repeated roles and up to 128 seats.
+
+## Local example
+
+[Place a party and a solo player](examples/party.rs) · [Testing and load guide](../../docs/en/user-guide.md)
+
+```sh
+cargo +stable run --locked -p liltwire-matchmaking --example party
+```

@@ -175,3 +175,58 @@ async fn independent_handles_still_fence_duplicate_writes() -> io::Result<()> {
     assert!(reader.order(65).await?.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn rejection_survives_top_up_and_new_requests_can_succeed() -> io::Result<()> {
+    let bank = Bank::memory();
+    for attempt in 0..2 {
+        if attempt == 1 {
+            bank.credit(P, 1, 7, "seed", "trial").await?;
+        }
+        assert_eq!(
+            bank.debit(P, 1, 7, "old", "purchase")
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
+    assert_eq!(bank.balance(P, 1).await?, 7);
+    assert_eq!(bank.debit(P, 1, 7, "fresh", "purchase").await?.balance, 0);
+    assert_eq!(
+        bank.order(1).await?.unwrap().state,
+        TransferState::Insufficient
+    );
+    assert_eq!(
+        bank.reconcile(1).await.unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_bidirectional_transfers_conserve_total() -> io::Result<()> {
+    let bank = Bank::memory();
+    bank.credit(P, 1, 100, "seed-a", "start").await?;
+    bank.credit(Q, 1, 100, "seed-b", "start").await?;
+    let mut tasks = tokio::task::JoinSet::new();
+    for id in 0..64 {
+        let b = bank.clone();
+        tasks.spawn(async move {
+            let (from, to) = if id % 2 == 0 { (P, Q) } else { (Q, P) };
+            let key = format!("swap-{id}");
+            let receipt = b.transfer(from, to, 1, 1, &key, "trade").await?;
+            assert_eq!(b.transfer(from, to, 1, 1, &key, "trade").await?, receipt);
+            io::Result::Ok(receipt.operation_id)
+        });
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    while let Some(r) = tasks.join_next().await {
+        assert!(ids.insert(r??));
+    }
+    assert_eq!(ids.len(), 64);
+    for player in [P, Q] {
+        assert_eq!(bank.balance(player, 1).await?, 100);
+    }
+    Ok(())
+}

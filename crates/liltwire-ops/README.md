@@ -15,3 +15,11 @@ Set dry_run to true for a target count and confirmation valid for 60 seconds. Al
 An interrupted request may leave an intent without completion. Keep original parameters securely at the operator client. Reconcile, then retry the same command, renewing its preview if necessary. Batch rewards can partially complete. Each credit has a deterministic key. Level assignments reconcile the desired value at the next revision. Later edits require manual review. HostActions must persist request deduplication for template mail, gateway kick, room operations and revocation after Ban. A callback failure can leave the ban committed. Never treat errors as rollbacks. Reverse errors via a new audited restriction lift, level correction or compensating ledger transaction after review.
 
 Run `cargo test -p liltwire-ops --features fjall --test restart` for [recovery after mail delivery without a confirmation](tests/restart.rs).
+
+## Local example
+
+[Preview and confirm an audited grant](examples/preview_reward.rs) · [Testing and load guide](../../docs/en/user-guide.md)
+
+```sh
+cargo +stable run --locked -p liltwire-ops --example preview_reward
+```

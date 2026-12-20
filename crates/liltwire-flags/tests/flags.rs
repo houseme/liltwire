@@ -103,3 +103,33 @@ fn invalid_weights_and_duplicate_variants_leave_the_snapshot_unchanged() -> io::
     assert_eq!(service.current().revision, 1);
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn oversized_file_preserves_revision_then_recovers() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("flags.toml");
+    let source = Source::File(path.clone());
+    let mut poll = Refresh::default();
+    let mut center = FlagService::new(snapshot(1, false))?;
+    std::fs::write(&path, vec![b' '; 256 * 1024 + 1])?;
+    assert_eq!(
+        poll.poll(&source, |_, _| panic!(
+            "oversized input reached the publisher"
+        ))
+        .await
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::FileTooLarge
+    );
+    assert_eq!(center.current().revision, 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    std::fs::write(&path, input(2, true))?;
+    assert!(
+        poll.poll(&source, |revision, values| center
+            .publish(Snapshot { revision, values }, |_, _| Ok(())))
+            .await?
+    );
+    assert!(center.current().values.evaluate("play"));
+    assert_eq!(poll.stats().consecutive_failures, 0);
+    Ok(())
+}

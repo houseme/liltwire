@@ -24,3 +24,11 @@ Use a secret 32-byte server key shared across nodes. Bucket by keyed BLAKE3 over
 ```sh
 cargo +stable test --locked -p liltwire-flags --all-features
 ```
+
+## Local example
+
+[Pin rules across a rollout](examples/rollout.rs) · [Testing and load guide](../../docs/en/user-guide.md)
+
+```sh
+cargo +stable run --locked -p liltwire-flags --example rollout
+```

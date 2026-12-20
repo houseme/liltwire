@@ -121,3 +121,36 @@ async fn pending_creates_are_recovered_or_release_their_slot() -> io::Result<()>
     assert!(keys.is_empty() && slot.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_edits_leave_the_owner_and_page_cursor_intact() -> io::Result<()> {
+    let s = ProfileStore::memory();
+    for id in [3, 1, 2] {
+        assert!(
+            s.put_compare_and_swap(None, &Profile::new((1, 2, id), 5, 10)?)
+                .await?
+        );
+    }
+    let p = s.list(5, None, 1).await?.pop().unwrap();
+    let mut edit = p.clone();
+    edit.revision += 1;
+    edit.account_id = 7;
+    assert_eq!(
+        s.put_compare_and_swap(Some(1), &edit)
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(s.list(7, None, 10).await?.is_empty());
+    assert_eq!(s.get(p.player()).await?, Some(p.clone()));
+    assert_eq!(
+        s.list(5, Some(p.player()), 2)
+            .await?
+            .iter()
+            .map(Profile::player)
+            .collect::<Vec<_>>(),
+        [(1, 2, 2), (1, 2, 3)]
+    );
+    Ok(())
+}

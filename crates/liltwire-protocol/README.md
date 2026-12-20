@@ -24,3 +24,11 @@ cargo +stable test --locked -p liltwire-protocol --test generate -- --ignored
 The second command uses cached Cargo dependencies and separately exercises tsc and Node.js with ES2020 support.
 
 For directly nested options the TypeScript SDK wraps each present outer layer. For `Option<Option<u32>>` use `null`, `{some: null}`, or `{some: 9}` for None, Some(None), or Some(Some(9)). Update callers when regenerating these types. Single options and the Postcard wire format are unchanged.
+
+## Local example
+
+[Generate a temporary SDK](examples/inspect_schema.rs) · [Testing and load guide](../../docs/en/user-guide.md)
+
+```sh
+cargo +stable run --locked -p liltwire-protocol --example inspect_schema
+```

@@ -24,3 +24,11 @@ cargo +stable test --locked -p liltwire-economy --features mysql --test sql -- -
 ```
 
 Share one Bank per namespace and clone the handle. Clones queue local writes asynchronously to avoid redundant races on the journal head. Independent handles and processes still coordinate through storage CAS. Slow storage can delay queued requests, so bound host concurrency and apply an end-to-end deadline. Reconcile cancellations with the original request ID. SqlBank continues to use native transactions.
+
+## Local example
+
+[Replay a transfer](examples/trade.rs) · [Testing and load guide](../../docs/en/user-guide.md)
+
+```sh
+cargo +stable run --locked -p liltwire-economy --example trade
+```

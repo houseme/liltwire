@@ -4,45 +4,75 @@ use liltwire_economy::Economy;
 use liltwire_moderation::{ModerationService, Penalty, PenaltyKind, Subject};
 use liltwire_profile::{Player, ProfileStore};
 
+/// Authorized domain action with explicit target and scope.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Action {
+    /// Read the public operator view.
     Inspect {
+        /// Character to inspect.
         player: Player,
     },
+    /// Send an approved template.
     Mail {
+        /// Verified recipient.
         player: Player,
+        /// Host-approved template number.
         template: u32,
     },
+    /// Credit a bounded batch with stable per-recipient keys.
     Reward {
+        /// Up to 64 distinct scoped recipients.
         players: Vec<Player>,
+        /// Positive currency catalog number.
         currency: u32,
+        /// Units per recipient.
         amount: u64,
     },
+    /// Set the character level using optimistic concurrency.
     SetLevel {
+        /// Character to update.
         player: Player,
+        /// Required profile revision.
         expected: u64,
+        /// Replacement level.
         level: u32,
     },
+    /// Disconnect the exact session without touching replacements.
     Kick {
+        /// Session UUID as an integer.
         session: u128,
     },
+    /// Restrict an account and notify the host.
     Ban {
+        /// Account whose characters are affected.
         account: u64,
+        /// Numeric classification for review.
         reason: u16,
+        /// Lifetime in seconds, absent for a permanent ban.
         seconds: Option<u32>,
     },
+    /// Release one previously issued sanction.
     Lift {
+        /// Owner of the sanction.
         account: u64,
+        /// Original sanction ID.
         penalty: u64,
     },
+    /// Start a host-controlled room transfer.
     Move {
+        /// Global room ID.
         room: u64,
+        /// Required ownership generation.
         epoch: u64,
+        /// Target node.
         destination: u64,
     },
+    /// Retire a room through the host.
     Drain {
+        /// Global room ID.
         room: u64,
+        /// Required ownership generation.
         epoch: u64,
     },
 }
@@ -131,19 +161,27 @@ impl Action {
 /// Trusted adapter. Implementations must deduplicate effects by request_id.
 #[async_trait]
 pub trait OpsService: Send + Sync {
+    /// Return the current revision and optional level.
     async fn inspect(&self, player: Player) -> io::Result<(u64, Option<i64>)>;
+    /// Apply the audited intent using stable downstream effect IDs.
     async fn apply(&self, intent: &AuditRecord, action: &Action) -> io::Result<Outcome>;
 }
 /// Supply host-specific routing and template actions. Recheck the exact
 /// session or room epoch at commit. Persist the result by operation ID.
 #[async_trait]
 pub trait HostActions: Send + Sync {
+    /// Execute the deployment-specific effect with request deduplication.
     async fn perform(&self, intent: &AuditRecord, action: &Action) -> io::Result<()>;
 }
+/// Domain adapter for the standard operator actions.
 pub struct Domains {
+    /// Character ownership and versioned attributes.
     pub profiles: ProfileStore,
+    /// Shared ledger used for batch awards.
     pub economy: Arc<dyn Economy>,
+    /// Sanction state persisted before notification.
     pub moderation: ModerationService,
+    /// Deployment-specific side effects.
     pub host: Arc<dyn HostActions>,
 }
 #[async_trait]

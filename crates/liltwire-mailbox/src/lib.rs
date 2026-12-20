@@ -198,6 +198,10 @@ impl Mailbox {
             .await
     }
     /// Reserve, credit once, then confirm. Return the original operation number on replay.
+    ///
+    /// If the ledger response is lost, retry with the same verified player
+    /// and mail ID. Expiry prevents new claims but leaves pending reservations
+    /// available for recovery. Retain the immutable gift until recovery ends.
     pub async fn claim(
         &self,
         player: Player,
@@ -225,6 +229,8 @@ impl Mailbox {
             return Ok(receipt);
         }
         let a = self.gift(gift).await?;
+        // The reservation is durable before this external effect. Do not
+        // include the attempt time or connection generation in the key.
         let request = format!("{key}:{id}");
         let receipt = economy
             .credit(player, a.currency, a.amount, &request, "mail")

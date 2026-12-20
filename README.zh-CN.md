@@ -64,6 +64,8 @@ cargo +stable run --locked -p liltwire-app --features adapters --example adapter
 
 ## 按需接入业务服务
 
+从 [15 个独立示例](docs/zh/user-guide.md#7-独立示例索引)选一个模块运行，再参考[多玩家并发与埋点队列压测](docs/zh/user-guide.md#9-压测与结果判读)验证运行行为。
+
 在 `liltwire-app` 或生成工程中按表内名称启用功能，默认关闭。协议生成通过 CLI 使用。启用功能后仍需挂载服务、校验身份并提供持久化配置。[业务路由](crates/liltwire-app/src/business.rs)展示 HTTP 和长连接如何共用档案、榜单及邮箱。[结算测试](crates/liltwire-app/tests/settlement.rs)演示发奖前后重启及重放。
 
 | 领域 | 模块 |

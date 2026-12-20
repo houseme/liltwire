@@ -1,13 +1,19 @@
 //! Replace an entire validated policy before the next poll.
 use serde::{Deserialize, Serialize};
 use std::io;
+/// Validated matching parameters for one deployment revision.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RatingPolicy {
+    /// Increasing configuration number.
     pub revision: u64,
+    /// Maximum initial distance from the anchor rating.
     pub initial_gap: u32,
+    /// Additional rating points allowed per second of waiting.
     pub expand_per_second: u32,
+    /// Seconds until role and score constraints relax.
     pub relax_seconds: u32,
+    /// Ticket lifetime in seconds, fixed when enqueued.
     pub expire_seconds: u32,
     /// Each entry is a required position, repeated for multiple slots.
     pub positions: Vec<u16>,
@@ -15,11 +21,13 @@ pub struct RatingPolicy {
     pub tiers: Vec<u32>,
 }
 impl RatingPolicy {
+    /// Decode a complete TOML policy and check its bounds.
     pub fn parse(input: &str) -> io::Result<Self> {
         let value: Self = toml::from_str(input).map_err(io::Error::other)?;
         value.validate()?;
         Ok(value)
     }
+    /// Reject impossible timing, capacity and tier settings.
     pub fn validate(&self) -> io::Result<()> {
         if self.revision == 0
             || self.relax_seconds >= self.expire_seconds
@@ -32,6 +40,7 @@ impl RatingPolicy {
         }
         Ok(())
     }
+    /// Return the zero-based tier whose inclusive lower bound contains this score.
     pub fn tier(&self, elo: u32) -> usize {
         self.tiers.partition_point(|v| *v <= elo).saturating_sub(1)
     }

@@ -4,6 +4,7 @@ use super::*;
 use liltwire_adapters::outbox::SqlOutbox;
 use storage::{account_key, decode, encode};
 
+/// Native transactional ledger sharing a schema with the SQL outbox.
 #[derive(Clone)]
 pub struct SqlBank(SqlOutbox);
 
@@ -39,10 +40,12 @@ fn select(pg: bool) -> &'static str {
 }
 
 impl SqlBank {
+    /// Reuse a PostgreSQL primary connection pool.
     #[cfg(feature = "postgres")]
     pub fn postgres(pool: sqlx::PgPool) -> Self {
         Self(SqlOutbox::postgres(pool))
     }
+    /// Reuse a MySQL primary connection pool.
     #[cfg(feature = "mysql")]
     pub fn mysql(pool: sqlx::MySqlPool) -> Self {
         Self(SqlOutbox::mysql(pool))
@@ -80,6 +83,7 @@ impl SqlBank {
                 .map_err(fail)
         })
     }
+    /// Read the committed units for an asset.
     pub async fn asset_balance(&self, player: Player, asset: AssetKind) -> io::Result<u64> {
         if !valid_player(player) {
             return Err(ErrorKind::InvalidInput.into());
@@ -92,6 +96,7 @@ impl SqlBank {
             .transpose()?
             .unwrap_or_default())
     }
+    /// Fetch the journal entry for a ledger sequence.
     pub async fn order(&self, id: u64) -> io::Result<Option<TransferOrder>> {
         self.read(&format!("econ:log:{id}"))
             .await?
@@ -100,6 +105,7 @@ impl SqlBank {
             .transpose()
     }
 
+    /// Atomically publish balances, journal, request index and any fulfillment.
     pub async fn apply(&self, request: Request) -> io::Result<Receipt> {
         request.validate()?;
         with_driver!(self, pool, pg, append, {

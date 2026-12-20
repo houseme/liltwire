@@ -3,11 +3,17 @@ use std::io;
 
 /// Transient input from the trusted simulation, never serialized or queued.
 pub struct Observation<'a> {
+    /// Verified region, realm and character.
     pub player: (u32, u32, u64),
+    /// Nonzero session identifier, pseudonymized before export.
     pub session: u64,
+    /// Trusted gameplay event.
     pub name: Name,
+    /// Schema 2 adds the optional completion indicator.
     pub version: u16,
+    /// Whitelisted numeric properties only.
     pub fields: &'a [(&'a str, u32)],
+    /// Server event time in Unix seconds.
     pub occurred_at: u64,
 }
 impl Observation<'_> {

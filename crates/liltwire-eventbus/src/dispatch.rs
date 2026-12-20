@@ -3,12 +3,16 @@ use liltwire_profile::Store;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+/// Subscription decision for one delivery.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
+    /// Handler completed and cursor advanced.
     Applied,
+    /// Sequence already covered by the persisted cursor.
     Duplicate,
 }
 
+/// Serial handler with a durable cursor per topic and producer.
 pub struct Subscription {
     name: String,
     topic: String,
@@ -45,6 +49,7 @@ impl Subscription {
             serial: Mutex::new(()),
         })
     }
+    /// Skip replays and return WouldBlock for sequence gaps.
     pub async fn dispatch(&self, event: &EventEnvelope) -> io::Result<Outcome> {
         event.validate()?;
         if event.topic != self.topic || event.schema_version != self.version {
@@ -64,6 +69,8 @@ impl Subscription {
             return Err(ErrorKind::WouldBlock.into());
         }
         self.handler.consume(event).await?;
+        // Persist only after success. A crash in this gap may repeat the
+        // handler, so it must atomically deduplicate its own business effect.
         self.store
             .update(&key, |c: &mut Cursor| {
                 if c.sequence == current.sequence {

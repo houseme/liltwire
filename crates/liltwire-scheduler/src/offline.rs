@@ -4,22 +4,36 @@ use super::*;
 use liltwire_economy::{Economy, Player, Receipt};
 use liltwire_game::storage::CheckpointStore;
 
+/// Single-character checkpoint consumed by offline settlement.
 #[derive(Serialize, Deserialize)]
 pub struct OfflineState {
+    /// Verified checkpoint owner.
     pub player: Player,
+    /// Inclusive start of the offline interval in Unix seconds.
     pub offline_since: i64,
+    /// Exclusive end of the interval in Unix seconds.
     pub offline_until: i64,
+    /// Rules in force when the checkpoint was written.
     pub rule_version: u64,
 }
 
+/// Calculate an offline award from a verified checkpoint.
 pub struct OfflineJob<S> {
+    /// Trusted room checkpoint reader.
     pub checkpoints: S,
+    /// Expected source room.
     pub room: u64,
+    /// Exact generation required for this calculation.
     pub owner_epoch: u64,
+    /// Character authorized for this task.
     pub player: Player,
+    /// Asset to credit after commit.
     pub currency: u32,
+    /// Units earned for each eligible second.
     pub per_second: u64,
+    /// Window width in seconds, aligned to the Unix epoch.
     pub period_seconds: u32,
+    /// Required checkpoint and schedule revision.
     pub rule_version: u64,
 }
 

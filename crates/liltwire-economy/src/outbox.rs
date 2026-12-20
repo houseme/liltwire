@@ -4,9 +4,13 @@ use liltwire_adapters::outbox::{OutboxEvent, OutboxStore};
 /// Immutable journal reference. Consumers must deduplicate by event UUID.
 #[derive(Serialize, Deserialize)]
 pub struct Fulfillment {
+    /// Journal entry to reconcile on redelivery.
     pub operation_id: u64,
+    /// Scoped recipient of the credit.
     pub player: Player,
+    /// Credited asset and catalog ID.
     pub asset: AssetKind,
+    /// Number of units credited.
     pub amount: u64,
 }
 

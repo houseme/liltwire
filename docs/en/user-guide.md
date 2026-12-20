@@ -89,3 +89,82 @@ Stop the monolith. In separate terminals start `cargo run --bin world` and then 
 | File logs needed | Set `LILTWIRE_LOG_DIR` before startup. Console logging works without a remote collector |
 
 The demo trusts local loopback. Before deployment, supply real authentication, protected transports and persistence, and exercise disconnect recovery. Continue with [session routing](README.md#session-routing-and-implementation-scope), [storage and pooling](README.md#databases-and-connection-pools) and [observability](README.md#logging-and-observability).
+
+## 6. Connect a character to game services
+
+Run the following commands from the **Liltwire workspace root**. The first three examples create independent memory stores. The fourth exercises shared services in one World.
+
+```sh
+cargo +stable run --locked -p liltwire-profile --example edit_character
+cargo +stable run --locked -p liltwire-mailbox --example welcome_mail
+cargo +stable run --locked -p liltwire-economy --example trade
+cargo +stable test --locked -p liltwire-app --features api,moderation --test business
+```
+
+Expect `revision=2 stale_write=false` from the profile example. Reload and recompute after a version conflict. The mail and trade examples check the original receipt on replay. Reconcile ambiguous operations with the same key before issuing another grant.
+
+1. In the generated project run `cargo +stable test --features profile`. The fixture creates a ticketed World, persists a character and reads it back. The default encounter still uses development credentials.
+2. Scope data to verified region, realm and character IDs. With `api`, mount the same `Arc<Services>` in World and GameApi as in the [cross-channel tests](../../crates/liltwire-app/tests/business.rs). It registers profile, claim and leaderboard routes. Mounting the profile route twice fails.
+3. Provide host session verification, revocation and protected transports before deployment. Use the one-time grant for long-lived connection admission. Initialize shared pools at startup and isolate independent economies by namespace.
+4. Persist results and publication intents outside the simulation tick. Deduplicate on consumption. The [settlement test](../../crates/liltwire-app/tests/settlement.rs) reopens Fjall before and after grants to verify one task reward and one season reward.
+
+## 7. Runnable examples
+
+Use `cargo +stable run --locked -p liltwire-MODULE --example EXAMPLE`. Each program exits on completion without external databases. The HTTP example binds loopback and protocol generation uses a temporary directory.
+
+| Module | Behavior | Example |
+|---|---|---|
+| [profile](../../crates/liltwire-profile/README.md) | [Compare profile revisions](../../crates/liltwire-profile/examples/edit_character.rs) | `edit_character` |
+| [economy](../../crates/liltwire-economy/README.md) | [Replay a transfer](../../crates/liltwire-economy/examples/trade.rs) | `trade` |
+| [matchmaking](../../crates/liltwire-matchmaking/README.md) | [Place a party and a solo player](../../crates/liltwire-matchmaking/examples/party.rs) | `party` |
+| [leaderboard](../../crates/liltwire-leaderboard/README.md) | [Freeze and settle a season](../../crates/liltwire-leaderboard/examples/close_season.rs) | `close_season` |
+| [mailbox](../../crates/liltwire-mailbox/README.md) | [Deliver and claim an attachment](../../crates/liltwire-mailbox/examples/welcome_mail.rs) | `welcome_mail` |
+| [progression](../../crates/liltwire-progression/README.md) | [Advance a daily goal](../../crates/liltwire-progression/examples/daily_goal.rs) | `daily_goal` |
+| [flags](../../crates/liltwire-flags/README.md) | [Pin rules across a rollout](../../crates/liltwire-flags/examples/rollout.rs) | `rollout` |
+| [analytics](../../crates/liltwire-analytics/README.md) | [Drain sanitized JSON Lines](../../crates/liltwire-analytics/examples/export_session.rs) | `export_session` |
+| [protocol](../../crates/liltwire-protocol/README.md) | [Generate a temporary SDK](../../crates/liltwire-protocol/examples/inspect_schema.rs) | `inspect_schema` |
+| [eventbus](../../crates/liltwire-eventbus/README.md) | [Dispatch one score exactly once in this process](../../crates/liltwire-eventbus/examples/consume_score.rs) | `consume_score` |
+| [trust](../../crates/liltwire-trust/README.md) | [Record a bounded observation](../../crates/liltwire-trust/examples/review_input.rs) | `review_input` |
+| [moderation](../../crates/liltwire-moderation/README.md) | [Apply and release a restriction](../../crates/liltwire-moderation/examples/lift_ban.rs) | `lift_ban` |
+| [scheduler](../../crates/liltwire-scheduler/README.md) | [Replay a daily window](../../crates/liltwire-scheduler/examples/daily_window.rs) | `daily_window` |
+| [ops](../../crates/liltwire-ops/README.md) | [Preview and confirm an audited grant](../../crates/liltwire-ops/examples/preview_reward.rs) | `preview_reward` |
+| [api](../../crates/liltwire-api/README.md) | [Serve a loopback profile request](../../crates/liltwire-api/examples/local_profile.rs) | `local_profile` |
+
+## 8. Automated checks
+
+```sh
+cargo +stable test --locked --workspace
+cargo +stable test --locked --workspace --all-features
+cargo +stable test --locked -p liltwire-app --features api --example service_load
+cargo +stable test --locked -p liltwire-analytics --example ingest_load
+cargo +stable test --locked -p liltwire-app --features progression,leaderboard,scheduler,fjall,matchmaking,flags --test settlement
+cargo +stable test --locked -p liltwire-protocol --test generate -- --include-ignored
+RUSTDOCFLAGS="-D missing-docs" cargo +stable doc --locked --workspace --all-features --no-deps
+```
+
+Select load program tests explicitly with `--example`. SDK interoperability requires Node.js, tsc and a populated Cargo cache. Run ignored database tests individually against disposable instances as described in the [implementation guide](README.md). Avoid enabling every ignored test across the workspace.
+
+## 9. Load testing and interpretation
+
+```sh
+cargo +stable run --locked --release -p liltwire-app --features api --example service_load -- 32 200
+cargo +stable run --locked --release -p liltwire-analytics --example ingest_load -- 4 50000 1024
+```
+
+**[Service requests](../../crates/liltwire-app/examples/service_load.rs)** take clients (1–256) and rounds per client (at least 2), capped at one million requests. Each client logs in, warms up, waits at a barrier and then reads its profile, queries the first page of scores and claims the same mail each round. Only the first claim credits the account. The program verifies stable receipts and exactly seven units per player, with a 120 second timeout. The reported P50, P95 and P99 pool the three call types. The in-process World measurement excludes login and logout. Measure public network capacity separately.
+
+**[Analytics ingestion](../../crates/liltwire-analytics/examples/ingest_load.rs)** takes producers (1–64), events per producer (ten million total maximum) and capacity (1–65,536). The exporter encodes JSON Lines into a discard sink. Check that accepted plus dropped equals attempts and that every accepted event was exported. Compare capacities 64 and 65,536 and inspect drop percentage and time to drain after producers finish. Drop counts depend on scheduling.
+
+Additional workloads cover matching and ledger operations, dispatch and tick timing, TCP Gateway, cluster placement, online sessions, temporary Fjall and configuration tables.
+
+```sh
+cargo +stable run --locked --release -p liltwire-app --features matchmaking,economy,eventbus --example business_perf
+cargo +stable run --locked --release -p liltwire-app --example dispatch_perf
+cargo +stable run --locked --release -p liltwire-gateway --example gateway_load -- 32 300 3000
+cargo +stable run --locked --release -p liltwire-cluster --example directory_load
+cargo +stable run --locked --release -p liltwire-adapters --example adapter_perf
+cargo +stable run --locked --release -p liltwire-storage --features fjall --example player_store -- fjall 512 4 4 32
+cargo +stable run --locked --release -p liltwire-tables --example table_perf
+```
+
+For comparisons, build the same driver with identical options in separate release directories. Use the same machine, warm both versions, alternate A1, B1, B2, A2 and record throughput, tail latency, failures and backlog. Check baseline drift first. Diagnose timeouts, listener permissions and failed invariants before interpreting rates. Discard failed runs.

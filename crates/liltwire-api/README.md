@@ -16,3 +16,11 @@ Reads are repeatable. Each successful login creates a new short-lived grant. A c
 Default limits are 64 concurrent connections, 256 accepts per one-second window, one request per connection, 32 KiB request bodies, a 4.9 second dispatch deadline and a 5 second connection cap. Configure per-client quotas upstream. Requests with Origin or a query string are denied. Responses use no-store. Errors contain only code and message. Status codes cover invalid input (400), authentication (401), access (403), missing resource (404), conflict (409), size (413), rate (429), temporary failure (503) and timeout (504). A slow connection can close without a reply.
 
 Run `cargo +stable test --locked -p liltwire-api` and `cargo +stable test --locked -p liltwire-app --features api --test business`.
+
+## Local example
+
+[Serve a loopback profile request](examples/local_profile.rs) · [Testing and load guide](../../docs/en/user-guide.md)
+
+```sh
+cargo +stable run --locked -p liltwire-api --example local_profile
+```

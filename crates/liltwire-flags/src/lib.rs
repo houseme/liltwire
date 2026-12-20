@@ -10,29 +10,43 @@ use std::{
     sync::Arc,
 };
 
+/// Region, realm and character used for stable bucketing.
 pub type Player = (u32, u32, u64);
+/// Server-side flag or experiment identifier.
 pub type FlagKey = String;
 
+/// One typed configuration value.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum FlagValue {
+    /// Boolean switch.
     Enabled(bool),
+    /// Signed integer setting.
     Number(i64),
+    /// Text setting.
     Text(String),
 }
 
+/// Deterministic weighted assignment under a versioned server key.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExperimentDefinition {
+    /// Unique variant names in bucket order.
     pub variants: Vec<String>,
+    /// Basis points per variant, totaling 10,000.
     pub weights: Vec<u32>,
+    /// Version of the secret supplied separately by the server.
     pub salt_version: u64,
+    /// False suspends assignment without discarding the distribution.
     pub enabled: bool,
 }
+/// Complete rules pinned for one operation.
 #[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FlagSet {
+    /// Named switches and values.
     pub flags: HashMap<FlagKey, FlagValue>,
+    /// Named rollout policies.
     #[serde(default)]
     pub experiments: HashMap<String, ExperimentDefinition>,
 }
@@ -46,6 +60,7 @@ impl fmt::Debug for FlagSet {
 }
 
 impl FlagSet {
+    /// Check names, distribution totals and size bounds before publication.
     pub fn validate(&self) -> io::Result<()> {
         let valid = |name: &str| {
             !name.is_empty()
@@ -76,9 +91,11 @@ impl FlagSet {
         }
         Ok(())
     }
+    /// Borrow the configured value without coercing its type.
     pub fn get_flag(&self, key: &str) -> Option<&FlagValue> {
         self.flags.get(key)
     }
+    /// Return true only for an explicitly enabled Boolean flag.
     pub fn evaluate(&self, key: &str) -> bool {
         matches!(self.get_flag(key), Some(FlagValue::Enabled(true)))
     }
@@ -112,16 +129,20 @@ impl FlagSet {
     }
 }
 
+/// Complete publication unit for remote or file loading.
 #[derive(Deserialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
+    /// Positive and monotonically increasing configuration number.
     pub revision: u64,
+    /// Replacement rules for this revision.
     pub values: FlagSet,
 }
 
 /// Single writer. The callback must persist the audit record before success.
 pub struct FlagService(Arc<Snapshot>);
 impl FlagService {
+    /// Validate and install a trusted initial revision.
     pub fn new(initial: Snapshot) -> io::Result<Self> {
         if initial.revision == 0 {
             return Err(ErrorKind::InvalidInput.into());
@@ -129,9 +150,11 @@ impl FlagService {
         initial.values.validate()?;
         Ok(Self(Arc::new(initial)))
     }
+    /// Pin the active snapshot across a tick or request.
     pub fn current(&self) -> Arc<Snapshot> {
         Arc::clone(&self.0)
     }
+    /// Validate and audit before replacing the snapshot, returning false for exact retries.
     pub fn publish(
         &mut self,
         next: Snapshot,

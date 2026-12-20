@@ -16,3 +16,11 @@
 默认并发 64，每秒固定窗口接入 256 个连接，每连接一个请求，正文上限 32 KiB，派发期限 4.9 秒，连接上限 5 秒。上游按客户端限流。默认拒绝带 Origin 或查询串的请求，响应禁止缓存。错误仅含 code 和 message，400 参数、401 认证、403 权限、404 未找到、409 冲突、413 超限、429 限流、503 服务不可用、504 超时。慢连接可能直接关闭。
 
 验证命令为 `cargo +stable test --locked -p liltwire-api` 和 `cargo +stable test --locked -p liltwire-app --features api --test business`。
+
+## 本地示例
+
+[回环 HTTP 查询](examples/local_profile.rs) · [测试和压测指南](../../docs/zh/user-guide.md)
+
+```sh
+cargo +stable run --locked -p liltwire-api --example local_profile
+```

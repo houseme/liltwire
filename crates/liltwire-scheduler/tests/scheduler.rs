@@ -287,3 +287,32 @@ async fn catch_up_allows_shutdown_before_draining_a_large_backlog() -> io::Resul
     assert!(engine.list_runs("a", &[60_000]).await?.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn disabled_schedule_preserves_completed_windows_and_refuses_new_ones() -> io::Result<()> {
+    let engine = Engine::with_clock(Store::memory(), Policy::default(), || 120)?;
+    engine.register_task(task()).await?;
+    let completed = engine.trigger("a", 60, &Ready, Default::default()).await?;
+    engine
+        .register_task(TaskDefinition {
+            enabled: false,
+            rule_version: 2,
+            ..task()
+        })
+        .await?;
+    assert_eq!(
+        engine.trigger("a", 60, &Ready, Default::default()).await?,
+        completed
+    );
+    assert_eq!(
+        engine
+            .trigger("a", 120, &Ready, Default::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert!(engine.register_task(task()).await.is_err());
+    assert_eq!(engine.list_runs("a", &[60, 120]).await?, vec![completed]);
+    Ok(())
+}

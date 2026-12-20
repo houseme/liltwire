@@ -124,6 +124,9 @@ impl Progression {
         })
     }
     /// Advance matching tasks. Partial failure is safe to replay with the same envelope.
+    ///
+    /// Each task has its own CAS record. Use the event's original rule
+    /// revision and occurrence time even after publishing new definitions.
     pub async fn advance_event(&self, event: &EventEnvelope) -> io::Result<()> {
         let a = event.read::<Activity>()?;
         let at = u64::try_from(event.occurred_at).map_err(|_| ErrorKind::InvalidData)?;
@@ -153,6 +156,8 @@ impl Progression {
                         if c.state.count < task.target && c.seen.insert(*event.id.as_bytes()) {
                             c.state.count = c.state.count.saturating_add(a.amount).min(task.target);
                             if c.state.count == task.target {
+                                // Progress is capped permanently for this window.
+                                // Future deliveries cannot increase it again.
                                 c.seen.clear()
                             }
                         }

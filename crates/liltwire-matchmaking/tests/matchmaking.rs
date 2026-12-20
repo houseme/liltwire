@@ -235,3 +235,22 @@ async fn matching_a_different_mode_preserves_the_entire_front() -> io::Result<()
     assert_eq!(q.status(user(4)), Status::Waiting);
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn party_failure_does_not_steal_an_existing_reservation() -> io::Result<()> {
+    let mut queue = Matchmaker::new((1, 1), MemoryRatings::default(), policy(), 1, 3)?;
+    queue.enqueue(request(2, 2)).await?;
+    let duplicate = MatchRequest {
+        mode: 1,
+        members: vec![(user(1), 1), (user(2), 2)],
+    };
+    assert_eq!(
+        queue.enqueue(duplicate).await.unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(queue.status(user(1)), Status::Absent);
+    assert_eq!(queue.status(user(2)), Status::Waiting);
+    queue.enqueue(request(1, 1)).await?;
+    assert_eq!(queue.poll(1, 9)?.unwrap().members, [user(2), user(1)]);
+    Ok(())
+}

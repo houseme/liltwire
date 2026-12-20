@@ -104,3 +104,7 @@ required-features = ["adapters"]
 [[example]]
 name = "business_perf"
 required-features = ["matchmaking", "economy", "eventbus"]
+
+[[example]]
+name = "service_load"
+required-features = ["api"]

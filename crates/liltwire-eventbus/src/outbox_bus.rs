@@ -81,6 +81,7 @@ pub struct Ingress {
     rejected: Arc<AtomicU64>,
 }
 impl Ingress {
+    /// Create a volatile queue holding between 1 and 65,536 envelopes.
     pub fn bounded(capacity: usize) -> io::Result<(Self, mpsc::Receiver<EventEnvelope>)> {
         if !(1..=65536).contains(&capacity) {
             return Err(ErrorKind::InvalidInput.into());
@@ -107,6 +108,7 @@ impl Ingress {
         self.rejected.fetch_add(1, Relaxed);
         Err(error)
     }
+    /// Count invalid or refused submissions, including disconnected receivers.
     pub fn rejected(&self) -> u64 {
         self.rejected.load(Relaxed)
     }

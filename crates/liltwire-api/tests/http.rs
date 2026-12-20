@@ -144,3 +144,26 @@ async fn admission_is_bounded() {
     request(addr, "GET /profile", AUTH, "", 200).await;
     request(addr, "GET /profile", AUTH, "", 429).await;
 }
+
+#[tokio::test]
+async fn pagination_and_request_ids_are_checked_before_domain_dispatch() {
+    let addr = serve(20).await;
+    for body in [
+        r#"{"season":1,"offset":0,"limit":0}"#,
+        r#"{"season":1,"offset":0,"limit":101}"#,
+        r#"{"season":0,"offset":0,"limit":10}"#,
+    ] {
+        request(addr, "POST /leaderboard", AUTH, body, 400).await;
+    }
+    let headers = format!("{AUTH}\r\nX-Request-Id: 7\r\nX-Request-Id: 7");
+    request(addr, "POST /mail/claim", &headers, r#"{"mail_id":7}"#, 400).await;
+    request(
+        addr,
+        "POST /mail/claim",
+        &format!("{AUTH}\r\nX-Request-Id: 7"),
+        r#"{"mail_id":7}"#,
+        200,
+    )
+    .await;
+    request(addr, "GET /profile", &format!("{AUTH}\r\n{AUTH}"), "", 401).await;
+}
