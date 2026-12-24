@@ -21,7 +21,11 @@ use crate::{
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::future::BoxFuture;
 use liltwire::{Policy, TcpSession};
-use liltwire_gateway::{Gateway, routing::RouteKey};
+use liltwire_gateway::{
+    Gateway,
+    rollout::{Assignment, Variant},
+    routing::RouteKey,
+};
 use std::{
     collections::HashMap,
     io::{self, ErrorKind},
@@ -53,6 +57,9 @@ pub struct GatewayEvent {
     pub phase: SessionPhase,
     /// Retained at close only if the World confirmed login.
     pub identity: Option<Identity>,
+    /// (Routing revision, variant) for a confirmed fresh login. Count the
+    /// authenticated transition once. A resume is not a new experiment exposure.
+    pub rollout: Option<(u64, Variant)>,
 }
 
 struct Peer {
@@ -61,12 +68,15 @@ struct Peer {
     pushes: mpsc::Sender<PushRequest>,
 }
 
+type VerifiedRoute = (VerifiedLogin, Option<String>);
+type Verifier = dyn Fn(Bytes) -> BoxFuture<'static, io::Result<VerifiedRoute>> + Send + Sync;
+
 /// Independent capability slots for one gateway replica. Keep the same policy
 /// across replicas of a realm. Each replica needs a distinct gateway ID.
 pub struct GatewayAdapters {
     gateway_id: String,
     pub(crate) route: Option<u16>,
-    verify: Box<dyn Fn(Bytes) -> BoxFuture<'static, io::Result<VerifiedLogin>> + Send + Sync>,
+    verify: Box<Verifier>,
     peers: Mutex<HashMap<SessionId, Peer>>,
     events: OnceLock<broadcast::Sender<GatewayEvent>>,
     /// Evaluated in order on the peer IP, then again on the authenticated identity.
@@ -100,10 +110,43 @@ impl GatewayAdapters {
     where
         F: Future<Output = io::Result<VerifiedLogin>> + Send + 'static,
     {
+        Self::from_verifier(
+            gateway_id,
+            Box::new(move |frame| {
+                let result = verify(frame);
+                Box::pin(async move { Ok((result.await?, None)) })
+            }),
+        )
+    }
+
+    /// Verify the complete frame and identify its authoritative World from
+    /// trusted server state. Use this for process-local login and resume tickets.
+    /// Fresh logins must match the assigned version. Verified reconnects keep
+    /// their original issuer even after a cutover. Never trust a client hint.
+    pub fn new_with_issuer<F>(
+        gateway_id: &str,
+        verify: impl Fn(Bytes) -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = io::Result<(VerifiedLogin, String)>> + Send + 'static,
+    {
+        Self::from_verifier(
+            gateway_id,
+            Box::new(move |frame| {
+                let result = verify(frame);
+                Box::pin(async move {
+                    let (login, issuer) = result.await?;
+                    Ok((login, Some(issuer)))
+                })
+            }),
+        )
+    }
+
+    fn from_verifier(gateway_id: &str, verify: Box<Verifier>) -> Self {
         Self {
             gateway_id: gateway_id.into(),
             route: None,
-            verify: Box::new(move |frame| Box::pin(verify(frame))),
+            verify,
             peers: Mutex::default(),
             events: OnceLock::new(),
             admission: Vec::new(),
@@ -248,7 +291,7 @@ impl GatewayAdapters {
         front: &mut TcpSession,
         peer: IpAddr,
         owner: SessionId,
-    ) -> io::Result<(Bytes, VerifiedLogin, Option<RouteKey>)> {
+    ) -> io::Result<(Bytes, VerifiedLogin, Option<RouteKey>, Option<Assignment>)> {
         self.check(AdmissionStage::Connect(peer)).await?;
         let frame = front.recv().await?.ok_or(ErrorKind::UnexpectedEof)?;
         if !matches!(
@@ -257,7 +300,7 @@ impl GatewayAdapters {
         ) {
             return Err(ErrorKind::InvalidData.into());
         }
-        let login = (self.verify)(frame.clone()).await?;
+        let (login, issuer) = (self.verify)(frame.clone()).await?;
         login.identity.validate()?;
         if frame[0] == 2 && frame[1..9] != login.identity.user_id.to_le_bytes() {
             return Err(ErrorKind::PermissionDenied.into());
@@ -270,14 +313,21 @@ impl GatewayAdapters {
             realm_id: login.identity.realm_id,
             route,
         });
-        gateway.check_admission(key)?;
+        let assignment = match (frame[0], issuer.as_deref()) {
+            (2, Some(owner)) => Some(gateway.resolve_owner(key, owner)?),
+            (_, None) if gateway.split_by().is_none() => {
+                gateway.check_admission(key)?;
+                None
+            }
+            (_, issuer) => Some(gateway.resolve_account(key, login.identity.account_id, issuer)?),
+        };
         if let Some(store) = &self.replay {
             let (id, expiry) = login.ticket.as_ref().ok_or(ErrorKind::PermissionDenied)?;
             if !store.reserve_for(id, *expiry, owner).await? {
                 return Err(ErrorKind::PermissionDenied.into());
             }
         }
-        Ok((frame, login, key))
+        Ok((frame, login, key, assignment))
     }
 
     // Start each deadline before the request: network delay consumes the lease.
@@ -323,30 +373,38 @@ impl GatewayAdapters {
         let session_id = SessionId::new_v4();
         let mut connection = Connection {
             gateway: self,
+            pending_rollout: None,
             login_deadline: Instant::now() + DEADLINE,
             event: GatewayEvent {
                 session_id,
                 phase: SessionPhase::Connected,
                 identity: None,
+                rollout: None,
             },
         };
         connection.publish();
-        let (frame, login, route) = tokio::select! {
+        let (frame, login, route, assignment) = tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(()),
             login = timeout_at(connection.login_deadline, self.verify_login(gateway, &mut front, peer, session_id)) => login??,
         };
         let id = login.identity;
+        if frame[0] == 1 {
+            connection.pending_rollout = assignment
+                .as_ref()
+                .and_then(|a| Some((a.revision, a.variant?)));
+        }
         // A preflight cannot reserve the last slot or prove reachability.
         // Wait for Attach before displacing any writer. No login bytes have
         // entered the relay yet, so a failed attach can release this attempt.
         let (incoming, rx) = mpsc::channel(16);
         let (tx, outgoing) = mpsc::channel(16);
         let (signal, attached) = oneshot::channel();
-        let mut upstream = Box::pin(gateway.serve_messages_with_attach(
+        let mut upstream = Box::pin(gateway.serve_messages_with_placement(
             rx,
             tx,
             route,
+            assignment.as_ref().map(Assignment::placement),
             connection.login_deadline,
             signal,
         ));
@@ -429,6 +487,7 @@ impl GatewayAdapters {
 
 struct Connection<'a> {
     gateway: &'a GatewayAdapters,
+    pending_rollout: Option<(u64, Variant)>,
     login_deadline: Instant,
     event: GatewayEvent,
 }
@@ -485,6 +544,7 @@ impl Connection<'_> {
                 return Err(ErrorKind::PermissionDenied.into());
             }
             self.event.identity = Some(id);
+            self.event.rollout = self.pending_rollout;
             self.event.phase = SessionPhase::Authenticated;
             self.publish();
             Ok(reply)

@@ -177,3 +177,174 @@ async fn gateway_derives_realm_from_the_grant_before_selecting_the_issuer() -> i
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn account_canary_cutover_and_rollback_keep_live_links_and_verified_resumes() -> io::Result<()>
+{
+    use liltwire_app::gateway::rollout::{Rollout, SplitBy, Variant};
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let settings = AppConfig {
+        listen: addr,
+        world: addr,
+        gateway_admin: addr,
+        world_admin: addr,
+        capacity: 12,
+    };
+    let stable = world(1)?;
+    let candidate = World::ticketed(
+        202,
+        TicketPolicy {
+            region_id: 7,
+            realm_id: 1,
+            ..Default::default()
+        },
+    )
+    .mount(Profile)?
+    .build(5, WAIT)?;
+    let blue = Server::world(&settings, stable.clone()).await?;
+    let green = Server::world(&settings, candidate.clone()).await?;
+    let key = RouteKey {
+        region_id: 7,
+        realm_id: 1,
+        route: Profile::ID,
+    };
+    let names = std::collections::BTreeSet::from(["blue".into(), "green".into()]);
+    let snapshot = DiscoverySnapshot {
+        routes: Config {
+            service: "profiles".into(),
+            revision: 1,
+            target: "blue".into(),
+            window_ms: 5000,
+            max_pause_ms: 500,
+            parallelism: 1,
+            backends: [
+                (
+                    "blue".into(),
+                    Backend {
+                        addr: blue.local_addr()?,
+                        capacity: 5,
+                    },
+                ),
+                (
+                    "green".into(),
+                    Backend {
+                        addr: green.local_addr()?,
+                        capacity: 5,
+                    },
+                ),
+            ]
+            .into(),
+        },
+        discovery: Discovery {
+            healthy: names.clone(),
+            failure_threshold: 3,
+            cooldown_ms: 5000,
+        },
+    };
+    let a = stable.clone();
+    let b = candidate.clone();
+    let mut adapters = GatewayAdapters::new_with_issuer("profiles", move |frame| {
+        std::future::ready(
+            a.verify_ticket(&frame)
+                .map(|login| (login, "blue".into()))
+                .or_else(|_| b.verify_ticket(&frame).map(|login| (login, "green".into()))),
+        )
+    });
+    adapters.replay = Some(Arc::new(MemoryReplayStore::new()));
+    let mut events = adapters.subscribe_sessions();
+    let (server, gateway) = Server::gateway_with_routes(
+        &settings,
+        snapshot,
+        [(key, names)].into(),
+        Profile::ID,
+        adapters,
+    )
+    .await?
+    .with_account_rollout(Rollout {
+        by: SplitBy::Account,
+        experiment: "profile-v2".into(),
+        stable: ["blue".into()].into(),
+        candidate: ["green".into()].into(),
+        candidate_bps: 0,
+        include_accounts: [42].into(),
+        exclude_accounts: Default::default(),
+    })?;
+    let listen = server.local_addr()?;
+    let stop = CancellationToken::new();
+    let tasks = [blue, green, server].map(|service| {
+        let quit = stop.clone();
+        tokio::spawn(service.run_until(async move {
+            quit.cancelled().await;
+            Ok(())
+        }))
+    });
+    let connect = || Tcp::connect(listen, TcpConfig::plain());
+    let selected = Identity {
+        account_id: 42,
+        user_id: 42,
+        ..id(1)
+    };
+    let control = id(1);
+    let mut a = Client::login(connect().await?, stable.issue_login(control, 0)?.as_bytes()).await?;
+    let mut b = Client::login(
+        connect().await?,
+        candidate.issue_login(selected, 0)?.as_bytes(),
+    )
+    .await?;
+    assert_eq!(a.call::<Profile>(()).await?, (101, control));
+    assert_eq!(b.call::<Profile>(()).await?, (202, selected));
+    let next = Identity {
+        account_id: 88,
+        user_id: 88,
+        ..id(1)
+    };
+    let grant = candidate.issue_login(next, 0)?;
+    // A mismatched issuer must not spend a ticket or reserve it in the replay store.
+    assert!(
+        Client::login(connect().await?, grant.as_bytes())
+            .await
+            .is_err()
+    );
+    assert_eq!(gateway.cutover(1, Variant::Candidate)?, 2);
+    let mut c = Client::login(connect().await?, grant.as_bytes()).await?;
+    assert_eq!(c.call::<Profile>(()).await?, (202, next));
+    assert_eq!(a.call::<Profile>(()).await?, (101, control));
+    let mut a = Client::resume(connect().await?, a.disconnect()).await?;
+    assert_eq!(a.call::<Profile>(()).await?, (101, control));
+    assert!(gateway.drain("blue", "green").await.is_err());
+    assert_eq!(gateway.cutover(2, Variant::Stable)?, 3);
+    let mut b = Client::resume(connect().await?, b.disconnect()).await?;
+    assert_eq!(b.call::<Profile>(()).await?, (202, selected));
+    assert_eq!(c.call::<Profile>(()).await?, (202, next));
+    c.logout().await?;
+    let mut fresh =
+        Client::login(connect().await?, stable.issue_login(next, 0)?.as_bytes()).await?;
+    assert_eq!(fresh.call::<Profile>(()).await?, (101, next));
+    let mut exposures = vec![];
+    while let Ok(event) = events.try_recv() {
+        if event.phase == liltwire_app::SessionPhase::Authenticated {
+            exposures.push((event.identity.unwrap().account_id, event.rollout));
+        } else if event.identity.is_none() {
+            assert!(event.rollout.is_none());
+        }
+    }
+    assert_eq!(
+        exposures,
+        [
+            (6, Some((1, Variant::Stable))),
+            (42, Some((1, Variant::Candidate))),
+            (88, Some((2, Variant::Candidate))),
+            (6, None),
+            (42, None),
+            (88, Some((3, Variant::Stable))),
+        ]
+    );
+    fresh.logout().await?;
+    a.logout().await?;
+    b.logout().await?;
+    stop.cancel();
+    for task in tasks {
+        timeout(WAIT, task).await???;
+    }
+    Ok(())
+}

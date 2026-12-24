@@ -260,6 +260,31 @@ impl Server {
         Ok(self)
     }
 
+    /// Attach a sticky account rollout to a fixed, verified gateway and return
+    /// a shared control handle for versioned ramps and cutovers. Use trusted
+    /// issuers for process-local tickets. Auto-refresh sources own their own
+    /// revision sequence and cannot share this control path.
+    #[cfg(feature = "adapters")]
+    pub fn with_account_rollout(
+        mut self,
+        policy: liltwire_gateway::rollout::Rollout,
+    ) -> io::Result<(Self, Gateway)> {
+        let Service::Gateway(gateway) = self.service else {
+            return Err(invalid("rollout requires a gateway"));
+        };
+        if self.adapters.is_none()
+            || self.discovery.is_some()
+            || policy.by != liltwire_gateway::rollout::SplitBy::Account
+        {
+            return Err(invalid(
+                "account rollout requires verified logins and fixed routes",
+            ));
+        }
+        let gateway = gateway.with_rollout(policy)?;
+        self.service = Service::Gateway(gateway.clone());
+        Ok((self, gateway))
+    }
+
     /// Register a standalone World after startup. Health checks remain live
     /// during registration. Accept upstream traffic only after the first lease.
     /// Loss of its lease stops the service.
