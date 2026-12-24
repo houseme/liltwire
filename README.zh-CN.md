@@ -50,6 +50,7 @@ cargo +stable run --locked -p liltwire-app --features adapters --example adapter
 | 项目 | 用途 |
 | --- | --- |
 | [liltwire-app](crates/liltwire-app/README.zh-CN.md) | 在 World 中定义类型化命令、中间件、生命周期钩子和版本化规则 |
+| [liltwire-actor](crates/liltwire-actor/README.zh-CN.md) | 串行处理服务消息、限制队列容量，由 World 监督恢复和停服 |
 | [liltwire-cli](tools/liltwire-cli/README.zh-CN.md) | 创建游戏、增加模块和路由、打包或查询配置表 |
 | [liltwire](crates/liltwire/README.zh-CN.md) | 选择传输协议，设置帧及队列上限，使用负载编解码器 |
 | [liltwire-game](crates/liltwire-game/README.zh-CN.md) | 运行固定步长房间、匹配玩家、计算视野、回放操作 |
@@ -63,6 +64,17 @@ cargo +stable run --locked -p liltwire-app --features adapters --example adapter
 | [liltwire-observability](crates/liltwire-observability/README.zh-CN.md) | 初始化日志、指标、OTLP 链路追踪和可选的 CPU 采样 |
 
 开发玩法可从[应用开发指南](crates/liltwire-app/README.zh-CN.md)和[端到端测试](crates/liltwire-app/tests/framework.rs)入手。[脚手架代码](tools/liltwire-cli/src/scaffold.rs) 展示了 CLI 如何更新模块。另见[进阶框架指南](crates/liltwire-app/EVOLUTION.md)和[容器化部署](tools/liltwire-cli/templates/deploy/DEPLOY.md)。
+
+## 运行受监督的业务服务
+
+对于收到请求才变化的共享状态，可使用[本地 actor](crates/liltwire-actor/README.zh-CN.md)。[首胜奖励示例](crates/liltwire-app/examples/reward.rs) 通过 `Routes::actor` 注册必需服务，重开账本并提交相同操作，校验奖励只发放一次。固定步长模拟继续使用 `Room`。
+
+```sh
+cargo +stable run --locked -p liltwire-app --example reward
+cargo +stable test --locked -p liltwire-app --test framework supervised_actor
+```
+
+第二条命令在回环端口测试分离的 Gateway 和 World。actor 恢复期间 World 拒绝新会话，`/readyz` 返回 503。重启预算耗尽后 Server 返回错误并退出。默认关闭自动重启。
 
 ## 按需接入业务服务
 

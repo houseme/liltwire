@@ -15,6 +15,8 @@ cargo +stable run --locked -p liltwire-app --example reward
 
 第一条运行[库文档示例](src/lib.rs)。第二条运行[首胜奖励示例](examples/reward.rs)，它在临时目录重建 World，重复提交同一操作并校验收据、余额和待确认事件。预期输出为 `player=42 coins=100 version=1 event=1`。
 
+奖励处理器通过 `liltwire_app::actor` 使用[受监督的 actor](../liltwire-actor/README.zh-CN.md)。在 `Routes::actor` 注册，路由保留地址，排队后用 `ctx.is_current()` 复核会话。含 actor 的 World 需要在本地登录前调用 `start().await`，所有会话退出后调用 `stop().await`。Server 自动完成这两步。通过 `world.actor("first_win")` 或 World、单体管理端口上的 `liltwire_actor_ready{actor="first_win"}` 检查状态。
+
 要复用下面的示例，在应用中依赖本地 `liltwire-app`，并为 Tokio 启用 `macros` 和 `rt`。示例中的验证器只接受测试凭据。真实验证器需要检查身份和作用域内的成员资格，从可信游戏状态恢复最后执行的输入序号。
 
 ```rust

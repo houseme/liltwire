@@ -15,6 +15,8 @@ cargo +stable run --locked -p liltwire-app --example reward
 
 The first command runs the [crate documentation example](src/lib.rs). The [first-win reward example](examples/reward.rs) rebuilds a World against the same temporary ledger, resubmits an operation and checks its receipt, balance and pending event. Expect `player=42 coins=100 version=1 event=1`.
 
+The reward handler uses a [supervised actor](../liltwire-actor/README.md) from `liltwire_app::actor`. Register it with `Routes::actor`, retain its address in the route and recheck `ctx.is_current()` after queueing. A World with actors requires `start().await` before local login and `stop().await` after sessions exit. The Server manages both. Check `world.actor("first_win")` or `liltwire_actor_ready{actor="first_win"}` on the World or monolith management listener.
+
 To use the following example, depend on the local `liltwire-app` crate and enable Tokio's `macros` and `rt` features. The verifier here accepts one local fixture. A real verifier must check identity and membership in this scope and recover the last applied sequence from trusted game state.
 
 ```rust

@@ -76,6 +76,8 @@ cargo +stable test --locked registered_command
 
 命令号必须是唯一的非零 `u16`，示例已使用 1 和 2。保留生成标记。客户端和服务端必须同步更新 Postcard 消息结构。更多用法见 [CLI](../../tools/liltwire-cli/README.zh-CN.md) 和 [应用框架](../../crates/liltwire-app/README.zh-CN.md)。
 
+按请求处理的服务可以参考[奖励 actor](../../crates/liltwire-app/examples/reward.rs)。用 `Routes::actor` 串行处理多名玩家的修改，通过 `ask` 等待结果。超时前变更可能已经提交，需要在账本保存业务操作号，重试前核对收据。另见[背压、停服和压测](../../crates/liltwire-actor/README.zh-CN.md)。
+
 ## 5. 切换部署方式与排错
 
 停止单进程服务，在两个终端依次运行 `cargo run --bin world` 和 `cargo run --bin gateway`。World 使用 18000 和管理端口 18001，Gateway 继续使用 17000 和 17001。复用第 2 步的客户端命令。若保留了新规则，重启后的首击应从 100 降至 97。

@@ -9,6 +9,7 @@
 | 接入目标 | 入口 | 可复现的行为 |
 | --- | --- | --- |
 | 限制排队时长 | [`Lobby::enqueue_with_timeout`](../../crates/liltwire-game/src/lobby.rs) | 到达截止时间的玩家不再参与匹配，空出的名额可立即复用 |
+| 监督异步服务 | [`Routes::actor`](../../crates/liltwire-app/src/world/actors.rs) 和 [actor 运行指南](../../crates/liltwire-actor/README.zh-CN.md) | 重建时拒绝新工作，更新 World 与 Gateway 就绪状态，耗尽重启预算后停服 |
 | 按玩家下发状态 | [`authenticated::serve_with_view`](../../crates/liltwire-gateway/src/authenticated.rs) | 同一份房间快照可以生成不同的视野和私有数据 |
 | 检查后端容量 | [`backends [NAME]`](../../crates/liltwire-gateway/src/main.rs) 和 [`Gateway::backend_stats`](../../crates/liltwire-gateway/src/discovery.rs) | 区分尚有空位、可接收新连接、正在熔断和已封停 |
 

@@ -76,6 +76,8 @@ The first route mounts the module. Open the generated `src/inventory/list_items.
 
 Command IDs are unique nonzero `u16` values. The sample reserves 1 and 2. Preserve the scaffold markers. Coordinate Postcard schema changes between clients and servers. See the [CLI](../../tools/liltwire-cli/README.md) and [application](../../crates/liltwire-app/README.md) guides.
 
+For a service driven by requests, follow the [reward actor](../../crates/liltwire-app/examples/reward.rs). Use `Routes::actor` to serialize updates from multiple players and `ask` to wait for the result. A timeout can follow a committed change. Keep an operation key in the ledger and check the receipt before retrying. See [backpressure, shutdown and load checks](../../crates/liltwire-actor/README.md).
+
 ## 5. Switch layouts and troubleshoot
 
 Stop the monolith. In separate terminals start `cargo run --bin world` and then `cargo run --bin gateway`. World uses 18000 and admin port 18001. Gateway uses 17000 and 17001. Repeat the client commands from step 2. If you kept the new rules, the first hit after restart takes health from 100 to 97.

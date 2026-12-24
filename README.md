@@ -50,6 +50,7 @@ Expect `room=42 queued=1 players=1 sessions=1`. The client verifies the typed pu
 | Package | Start here to… |
 | --- | --- |
 | [liltwire-app](crates/liltwire-app/README.md) | Define typed commands, middleware, lifecycle hooks and versioned rules in a World |
+| [liltwire-actor](crates/liltwire-actor/README.md) | Serialize service messages, bound queues and supervise recovery and shutdown in a World |
 | [liltwire-cli](tools/liltwire-cli/README.md) | Generate a game, add modules and routes, pack or query data tables |
 | [liltwire](crates/liltwire/README.md) | Select a transport, set framing and queue limits, or use the payload codec |
 | [liltwire-game](crates/liltwire-game/README.md) | Run fixed-step simulations, match players, compute visibility and replay input |
@@ -63,6 +64,17 @@ Expect `room=42 queued=1 players=1 sessions=1`. The client verifies the typed pu
 | [liltwire-observability](crates/liltwire-observability/README.md) | Initialize logs, metrics, OTLP traces and optional CPU profiling |
 
 Follow the [application walkthrough](crates/liltwire-app/README.md) and [end-to-end tests](crates/liltwire-app/tests/framework.rs) to add gameplay. The [scaffolding code](tools/liltwire-cli/src/scaffold.rs) shows how the CLI updates modules. The [advanced guide](crates/liltwire-app/EVOLUTION.md) and [container deployment notes](tools/liltwire-cli/templates/deploy/DEPLOY.md) are in Chinese.
+
+## Run a supervised service
+
+Use a [local actor](crates/liltwire-actor/README.md) for shared state that changes on requests. The [first-win example](crates/liltwire-app/examples/reward.rs) registers a required actor with `Routes::actor` and checks that reopening the ledger and repeating the request produces just one grant. Keep fixed-step simulation in `Room`.
+
+```sh
+cargo +stable run --locked -p liltwire-app --example reward
+cargo +stable test --locked -p liltwire-app --test framework supervised_actor
+```
+
+The second command exercises a split Gateway and World on loopback. During actor recovery the World rejects new sessions and reports 503 on `/readyz`. The Server exits with an error when the restart budget runs out. Automatic restart is disabled by default.
 
 ## Optional game services
 
