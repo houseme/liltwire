@@ -55,7 +55,7 @@ Expect `room=42 queued=1 players=1 sessions=1`. The client verifies the typed pu
 | [liltwire](crates/liltwire/README.md) | Select a transport, set framing and queue limits, or use the payload codec |
 | [liltwire-game](crates/liltwire-game/README.md) | Run fixed-step simulations, match players, compute visibility and replay input |
 | [liltwire-tables](crates/liltwire-tables/README.md) | Compile spreadsheets, build indexes and switch immutable data at tick boundaries |
-| [liltwire-gateway](crates/liltwire-gateway/README.md) | Admit and resume sessions, route clients, inspect capacity and hand off connections |
+| [liltwire-gateway](crates/liltwire-gateway/README.md) | Admit and resume sessions, [run canaries, blue-green cutovers and A/B tests](crates/liltwire-gateway/README.md#canary-releases-blue-green-cutover-and-ab-tests), inspect capacity and hand off connections |
 | [liltwire-providers](crates/liltwire-providers/README.md) | Refresh routing from files, DNS or storage and integrate optional identity, notification and payment providers |
 | [liltwire-adapters](crates/liltwire-adapters/README.md) | Choose admission, online presence, discovery, messaging and outbox implementations |
 | [liltwire-cluster](crates/liltwire-cluster/README.md) | Assign rooms to nodes, renew leases, transfer whole rooms and deliver messages |

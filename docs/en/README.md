@@ -12,6 +12,7 @@ Two players join the same match. How can each see different targets and only the
 | Supervise an asynchronous service | [`Routes::actor`](../../crates/liltwire-app/src/world/actors.rs) and [actor operations](../../crates/liltwire-actor/README.md) | A recovering service rejects new work and changes World and Gateway readiness. Exhaustion stops the server |
 | Send a view to each player | [`authenticated::serve_with_view`](../../crates/liltwire-gateway/src/authenticated.rs) | One immutable room snapshot produces different visible entities and private fields for each player |
 | Inspect backend capacity | [`backends [NAME]`](../../crates/liltwire-gateway/src/main.rs) and [`Gateway::backend_stats`](../../crates/liltwire-gateway/src/discovery.rs) | Distinguish free slots, admission eligibility, circuit state and retirement |
+| Roll out by account | [Rollout policy](../../crates/liltwire-gateway/src/rollout.rs) and [two-World test](../../crates/liltwire-app/tests/scoped_gateway.rs) | Target accounts or ramp a percentage, then verify new logins, resume ownership and rollback |
 
 ## Session routing and implementation scope
 

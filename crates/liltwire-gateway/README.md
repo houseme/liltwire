@@ -40,6 +40,67 @@ cargo +stable run --locked -p liltwire-gateway --example room_client
 
 [room.toml](../../room.toml) connects TCP 7100 and WebSocket 7102 to one [boss](examples/room_backend.rs) on 7101. Each [client](examples/room_client.rs) sends an increasing little-endian u64 every ten ticks and receives two little-endian u64 values, tick and health. Duplicate inputs are ignored per connection. The boss starts at 100 health and takes at most one hit per connection per tick. Restart the backend for another round. This example is anonymous.
 
+## Canary releases, blue-green cutover and A/B tests
+
+The [rollout policy](src/rollout.rs) selects a version on new admissions. In account mode, verify the user, assign the stable `account_id` to a version, then select a healthy backend with capacity inside the authorized region, realm and route. An unavailable group rejects admission without crossing versions. Keep authoritative placements for shared rooms.
+
+### Select a player cohort
+
+Enable `liltwire-app/adapters`. Bind both versions with `Server::gateway_with_routes` and include both in the relevant `WorldRoutes` groups. Deserialize the following TOML into `liltwire_gateway::rollout::Rollout` in your application. Only accounts 42 and 73 start on green. Account 7 stays on blue during percentage ramps.
+
+```toml
+experiment = "combat-v2"
+by = "account"
+stable = ["blue"]
+candidate = ["green"]
+candidate_bps = 0
+include_accounts = [42, 73]
+exclude_accounts = [7]
+```
+
+Use disjoint server-side lists with nonzero IDs and at most 65,536 entries combined. Keep them out of logs and metric labels. Overrides take priority over the percentage. Other accounts hash into 10,000 buckets using the experiment name and account ID. The same experiment keeps assignments consistent across replicas, characters and connections. Changing its name reshuffles the sample. Active sessions and request volume can differ from the account share.
+
+Assume revision 1. Execute each step separately and check errors, latency, available capacity and business outcomes between steps. Edits require the current revision and return the next one.
+
+```rust
+use liltwire_app::gateway::rollout::Variant;
+
+let (server, control) = server.with_account_rollout(policy)?;
+// Run server.run_until on the serving task. Retain control in the host.
+let rev = control.set_share(1, 500)?;                // 5% canary
+let rev = control.set_share(rev, 5000)?;             // 50% A/B
+let rev = control.cutover(rev, Variant::Candidate)?; // All new traffic to green
+let rev = control.cutover(rev, Variant::Stable)?;    // Roll back to blue if needed
+```
+
+- Before issuing a local ticket, select a backend with `control.resolve_account(Some(key), account_id, None)`. Use `GatewayAdapters::new_with_issuer` to verify the complete frame and supply its issuer from trusted state. Fresh tickets must match their cohort. Verified resumes retain the original owner subject to scope, health and capacity. With a shared verifier using `GatewayAdapters::new`, resumes follow the current policy. Never use client-selected account IDs or backend hints for routing.
+- `set_share` preserves overrides. Use `replace_rollout` for a complete policy edit. `cutover` clears both lists. Restore a saved policy at a higher revision to restore historical overrides. Live edits are in memory. Persist and distribute revisions through a trusted control plane and verify every replica. Auto-refresh sources and application-managed rollout revisions are mutually exclusive.
+- Subscribe with `GatewayAdapters::subscribe_sessions`. On `Authenticated`, read `GatewayEvent.rollout` for the fresh login's revision and variant. Exclude reconnects and close events from exposure counts. The event stream can lag. Persist experiment exposures in the application and deduplicate by account.
+
+### Split anonymous connections
+
+The standalone runner has no account verifier. Uncomment the `[rollout]` section of [gateway.toml](../../gateway.toml) and keep `by = "connection"`. Each connection is sampled independently, so reconnects can change groups. Static mode accepts one backend per version. Enable discovery for capacity balancing within a group. Start both counters and the gateway as above. Run these commands in order on gateway stdin.
+
+```text
+rollout
+split 1 5000
+cutover 2 candidate
+backends
+cutover 3 stable
+```
+
+Inspect `liltwire_gateway_route_revision`, `liltwire_gateway_rollout_candidate_bps` and the change in `liltwire_gateway_backend_admitted_sessions_total` per backend. Registrations include pending and failed Attach attempts. The base `target` stays visible during a rollout. Use `rollout` and `eligible` to check actual admission policy. Keep the rollout section and increase `routes.revision` for a file reload to publish endpoints, health and split together.
+
+**Keep the rollback window open.** Cutover affects future admissions. Retain old instances and their resume state. After the rollback window, `drain blue green` can move independent sessions that support handoff and permanently seals the source. Cross-version moves are refused while both versions accept traffic. Pinned owners reject individual handoff. Shared rooms require whole-room migration.
+
+```sh
+cargo +stable test --locked -p liltwire-gateway --test rollout
+cargo +stable test --locked -p liltwire-gateway --test handoff rollout_cutover
+cargo +stable test --locked -p liltwire-app --features adapters --test scoped_gateway account_canary
+```
+
+The [two-World test](../liltwire-app/tests/scoped_gateway.rs) checks targeted accounts, mismatched issuers, promotion, rollback, reconnects and exposure events over loopback.
+
 ## Configure admission and routing
 
 | Setting | Behavior |
@@ -63,7 +124,8 @@ Enter these commands on the gateway's standard input. Read-only queries print to
 | `status` | Show the route revision, configured target and live bindings. Read the session ID and epoch here before a move. |
 | `stats` | Show process counters and current admission state. Forwarding counters measure admission to the next queue, without confirming client delivery. |
 | `backends`, `backends blue` | Inspect all instances in name order or one exact name. Unknown names return an error. No probe is sent. |
-| `reload` | Re-read the same file. Update routes and an already enabled discovery policy. Keep the service and existing backend definitions unchanged. Use new names for new addresses or capacities. Other settings require restart. Invalid updates leave the old revision active. |
+| `rollout`, `split REV BPS`, `cutover REV stable|candidate` | Inspect the policy, change basis points or switch all new connections. Edits require the current revision. |
+| `reload` | Re-read the same file. Update routes, rollout and an already enabled discovery policy. Keep the service and existing backend definitions unchanged. Use new names for new addresses or capacities. Other settings require restart. Invalid updates leave the old revision active. |
 | `move 1 1 green` | Move session 1 at epoch 1. Substitute the actual binding. A stale epoch is rejected. |
 | `drain blue green` | Seal blue, redirect its static target if necessary and move its current sessions. The command alone never grants shutdown permission. |
 

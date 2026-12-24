@@ -185,6 +185,8 @@ curl -fsS http://127.0.0.1:17001/metrics
 
 对同一区域内的多个区服，用 `Server::gateway_with_routes` 绑定快照、路由表、入口路由号和适配器。验证器可在签发方调用 `World::verify_ticket`。参见[双区服接入测试](tests/scoped_gateway.rs)及[实现范围与剩余工作](../../docs/zh/README.md#会话路由与实现范围)。有状态房间使用 `Authority::ticketed_world` 校验区服与目录归属。
 
+按账号发布时，通过 `GatewayAdapters::new_with_issuer` 返回已验证身份和签发后端，再调用 `Server::with_account_rollout` 获取运行服务和控制句柄。新登录按账号分组，重连保持已验证的原归属。见[名单、比例、A/B 曝光和回滚](../liltwire-gateway/README.zh-CN.md#灰度金丝雀蓝绿切流与-ab-测试)及[双 World 切流测试](tests/scoped_gateway.rs)。
+
 ### 排查命令等待
 
 [调度器](src/world.rs) 先等待同一玩家的前一个处理器退出，再申请 World 并发名额。重连后的命令不会与旧处理器重叠，等待旧处理器时也不会占用全局名额。两次等待结束后会重新检查会话。如果连接钩子发生 panic，登录会在发送欢迎消息前失败，只有已完成连接回调的钩子会执行断开清理。参见[调度隔离测试](tests/dispatch_isolation.rs)。

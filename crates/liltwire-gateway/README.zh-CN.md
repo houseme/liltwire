@@ -40,6 +40,67 @@ cargo +stable run --locked -p liltwire-gateway --example room_client
 
 [room.toml](../../room.toml) 将 TCP 7100 和 WebSocket 7102 转到 7101 上的同一局[首领战](examples/room_backend.rs)。每个[客户端](examples/room_client.rs)每十步发送一个递增的小端 u64，回包依次包含 tick 和剩余生命值两个小端 u64。后端按连接忽略重复输入。首领初始生命值为 100，每个连接每步最多造成一次伤害。重启后端可开始新一局。此示例使用匿名连接。
 
+## 灰度、金丝雀、蓝绿切流与 A/B 测试
+
+[发布策略](src/rollout.rs)按新连接选择版本。账号模式先验证身份，用稳定的 `account_id` 选版本，再在授权的区域、区服和业务路由内选择健康且有容量的实例。目标组不可用时拒绝接入，不跨版本重试。固定步长房间仍以权威归属为准。
+
+### 选择一部分玩家
+
+在开启 `liltwire-app/adapters` 的宿主中，用 `Server::gateway_with_routes` 绑定两个版本的后端，两个版本都要在相应的 `WorldRoutes` 组内。下面的 TOML 可直接反序列化成 `liltwire_gateway::rollout::Rollout`。示例仅让账号 42 和 73 试用绿色版本，账号 7 固定在蓝色版本。
+
+```toml
+experiment = "combat-v2"
+by = "account"
+stable = ["blue"]
+candidate = ["green"]
+candidate_bps = 0
+include_accounts = [42, 73]
+exclude_accounts = [7]
+```
+
+名单由服务端维护，使用非零账号 ID，两组不得重叠，合计最多 65,536 个。避免向日志和指标写入名单。其余账号按实验名和账号 ID 稳定分入 10,000 个桶，同一实验在不同网关、角色和连接间保持一致。修改实验名会重新分组。名单优先于比例。比例是账号抽样目标，活跃连接数和请求数可能不同。
+
+假设初始路由版本为 1。以下各步独立执行，两步间观察错误率、时延、容量和业务结果。网关返回下一版号，并拒绝过期操作。
+
+```rust
+use liltwire_app::gateway::rollout::Variant;
+
+let (server, control) = server.with_account_rollout(policy)?;
+// 将 server 交给 run_until，宿主保留 control。
+let rev = control.set_share(1, 500)?;                // 5% 金丝雀
+let rev = control.set_share(rev, 5000)?;             // 50% A/B
+let rev = control.cutover(rev, Variant::Candidate)?; // 全量切绿，清空两份名单
+let rev = control.cutover(rev, Variant::Stable)?;    // 需要回滚时切蓝
+```
+
+- 签发进程内票据前，用 `control.resolve_account(Some(key), account_id, None)` 选定后端。通过 `GatewayAdapters::new_with_issuer` 校验完整首帧并从可信状态返回签发方。新登录只允许匹配分组的签发方。已验证的重连回原签发方，仍受路由、健康和容量约束。共享验证器可用 `GatewayAdapters::new`，此时重连也按当前规则选择。禁止用客户端自报的账号或后端名做决策。
+- `set_share` 保留名单。`replace_rollout` 可替换名单和整个策略。`cutover` 清空名单，回滚到历史名单时用更高版本重新发布保存的策略。进程内变更不会写回文件或自动同步其他副本。由可信控制面保存策略、分发版本并核对各实例。自动刷新发现源与应用层手动版本控制不能同时启用。
+- 用 `GatewayAdapters::subscribe_sessions` 监听 `Authenticated`，从 `GatewayEvent.rollout` 获取新登录时的路由版本和分组。重连不重复计入，关闭事件也不要重复计数。事件流可能滞后，正式实验要由业务层持久化曝光并按账号去重。
+
+### 独立网关按连接切流
+
+独立程序没有账号验证器。取消 [gateway.toml](../../gateway.toml) 中 `[rollout]` 段的注释，保留 `by = "connection"`。每次新连接独立抽样，重连可能换组。静态模式每组一个后端，开启发现后支持组内按容量分配。按上面的计数器示例启动两个后端与网关，然后依次在网关标准输入执行。
+
+```text
+rollout
+split 1 5000
+cutover 2 candidate
+backends
+cutover 3 stable
+```
+
+查看 `liltwire_gateway_route_revision`、`liltwire_gateway_rollout_candidate_bps` 和各实例的 `liltwire_gateway_backend_admitted_sessions_total` 增量。最后一项包含等待确认和失败的 Attach。启用策略后 `target` 仍显示基础配置，实际新流量以 `rollout` 和 `eligible` 为准。文件重载要保留发布段并提高 `routes.revision`，一次性发布后端、健康名单和分流规则。
+
+**保留回滚窗口。** 切流仅影响后续准入。先保留旧实例及重连所需的状态。确认无需回滚后，独立且支持迁移的会话可执行 `drain blue green`，该操作永久封停源端。两侧都在接收流量时禁止跨版本迁移。已固定归属的会话拒绝单独迁移，共享房间需要整房迁移。
+
+```sh
+cargo +stable test --locked -p liltwire-gateway --test rollout
+cargo +stable test --locked -p liltwire-gateway --test handoff rollout_cutover
+cargo +stable test --locked -p liltwire-app --features adapters --test scoped_gateway account_canary
+```
+
+最后一条[双 World 测试](../liltwire-app/tests/scoped_gateway.rs)使用真实回环连接，核对指定账号、错发票据、全量切换、回滚、重连与曝光事件。
+
 ## 配置准入和路由
 
 | 设置 | 行为 |
@@ -63,7 +124,8 @@ cargo +stable run --locked -p liltwire-gateway --example room_client
 | `status` | 查看路由版本、配置目标和当前会话绑定。迁移前从这里读取会话 ID 和代次。 |
 | `stats` | 查看进程计数器和准入状态。转发计数表示消息已进入下一跳队列，不代表客户端已经收到。 |
 | `backends`、`backends blue` | 按名称排序查看所有实例，或精确查询一个名称。未知名称返回错误。查询不会触发探测。 |
-| `reload` | 重读同一文件。允许更新路由和已开启的发现策略。服务名和已有后端定义保持不变。地址或容量变化时需使用新实例名。其他设置需要重启。更新无效时保留原版本。 |
+| `rollout`、`split REV BPS`、`cutover REV stable|candidate` | 查看发布策略、调整万分比或全量切换新连接。修改时指定当前版本。 |
+| `reload` | 重读同一文件。允许更新路由、分流和已开启的发现策略。服务名和已有后端定义保持不变。地址或容量变化时需使用新实例名。其他设置需要重启。更新无效时保留原版本。 |
 | `move 1 1 green` | 迁移会话 1 的第 1 代，请替换为实际绑定。过期代次会被拒绝。 |
 | `drain blue green` | 封停 blue 的新准入，必要时调整静态目标，迁移现有会话。单独执行此命令不会给后端下发停机许可。 |
 

@@ -12,6 +12,7 @@
 | 监督异步服务 | [`Routes::actor`](../../crates/liltwire-app/src/world/actors.rs) 和 [actor 运行指南](../../crates/liltwire-actor/README.zh-CN.md) | 重建时拒绝新工作，更新 World 与 Gateway 就绪状态，耗尽重启预算后停服 |
 | 按玩家下发状态 | [`authenticated::serve_with_view`](../../crates/liltwire-gateway/src/authenticated.rs) | 同一份房间快照可以生成不同的视野和私有数据 |
 | 检查后端容量 | [`backends [NAME]`](../../crates/liltwire-gateway/src/main.rs) 和 [`Gateway::backend_stats`](../../crates/liltwire-gateway/src/discovery.rs) | 区分尚有空位、可接收新连接、正在熔断和已封停 |
+| 按账号灰度与切流 | [发布策略](../../crates/liltwire-gateway/src/rollout.rs) 和 [双 World 测试](../../crates/liltwire-app/tests/scoped_gateway.rs) | 指定账号或按比例放量，核对新登录分组、重连归属和回滚 |
 
 ## 会话、路由与实现范围
 

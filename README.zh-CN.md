@@ -55,7 +55,7 @@ cargo +stable run --locked -p liltwire-app --features adapters --example adapter
 | [liltwire](crates/liltwire/README.zh-CN.md) | 选择传输协议，设置帧及队列上限，使用负载编解码器 |
 | [liltwire-game](crates/liltwire-game/README.zh-CN.md) | 运行固定步长房间、匹配玩家、计算视野、回放操作 |
 | [liltwire-tables](crates/liltwire-tables/README.zh-CN.md) | 编译表格、建立索引，在 tick 边界切换不可变数据 |
-| [liltwire-gateway](crates/liltwire-gateway/README.zh-CN.md) | 接入和恢复会话、选择后端、查询容量、迁移连接 |
+| [liltwire-gateway](crates/liltwire-gateway/README.zh-CN.md) | 接入和恢复会话、[按账号灰度、金丝雀、蓝绿切流与 A/B 测试](crates/liltwire-gateway/README.zh-CN.md#灰度金丝雀蓝绿切流与-ab-测试)、查询容量、迁移连接 |
 | [liltwire-providers](crates/liltwire-providers/README.zh-CN.md) | 从文件、DNS 或存储更新网关路由，按需集成身份、通知与支付服务 |
 | [liltwire-adapters](crates/liltwire-adapters/README.zh-CN.md) | 选择准入、在线状态、服务发现、消息总线与发件箱的实现 |
 | [liltwire-cluster](crates/liltwire-cluster/README.zh-CN.md) | 调度房间、续租、整房迁移和跨服投递 |

@@ -185,6 +185,8 @@ Use `World::subscribe_sessions` for transition notifications. If the receiver la
 
 For multiple realms, bind a snapshot, route table, service route and adapters through `Server::gateway_with_routes`. The verifier can call `World::verify_ticket` at the issuer. See the [two-realm test](tests/scoped_gateway.rs) and [implementation scope](../../docs/en/README.md#session-routing-and-implementation-scope). Use `Authority::ticketed_world` to bind a stateful room to the realm and directory assignment.
 
+For account rollouts, return the verified identity and issuing backend through `GatewayAdapters::new_with_issuer`. Call `Server::with_account_rollout` to get the server and a control handle. New logins follow account cohorts. Verified resumes keep their issuer. See [account overrides, ramps, A/B exposures and rollback](../liltwire-gateway/README.md#canary-releases-blue-green-cutover-and-ab-tests) and the [two-World cutover test](tests/scoped_gateway.rs).
+
 ### Diagnose blocked commands
 
 The [dispatcher](src/world.rs) waits for the previous handler for that player before acquiring a World permit. A reconnect therefore cannot overlap an old handler, and a queued successor does not occupy a global permit. The session is checked again after both waits. If a connection hook panics, login fails before the welcome, and only completed hooks receive disconnect cleanup. See [dispatch isolation tests](tests/dispatch_isolation.rs).
