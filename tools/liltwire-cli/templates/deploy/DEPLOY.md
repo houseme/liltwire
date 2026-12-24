@@ -10,11 +10,15 @@
 export LILTWIRE_ROOT=/path/to/liltwire
 cargo test
 FRAMEWORK_CONTEXT=$(mktemp -d)
-(cd "$LILTWIRE_ROOT" && tar cf - Cargo.toml crates/*/Cargo.toml crates/*/build.rs crates/*/proto/*.proto crates/*/src/*.rs tools/*/Cargo.toml tools/*/src/*.rs) | tar xf - -C "$FRAMEWORK_CONTEXT"
+(cd "$LILTWIRE_ROOT" && tar cf - Cargo.toml crates/*/Cargo.toml crates/*/build.rs crates/*/proto/*.proto \
+  crates/*/src/*.rs crates/*/src/*/*.rs crates/liltwire-adapters/src/online/leases.lua \
+  crates/*/examples/*.rs tools/*/Cargo.toml tools/*/src/*.rs) | tar xf - -C "$FRAMEWORK_CONTEXT"
 docker buildx build --load --build-context liltwire="$FRAMEWORK_CONTEXT" -t liltwire-coop:local .
 ```
 
-命名构建上下文只含 Cargo 清单、Rust 源码、构建脚本和 Protobuf 定义。liltwire-observability 需要 build.rs 读取 proto/runtime.proto，使用 protox 生成描述符。构建器仅在容器中将本地依赖路径改为 /framework 下的路径。构建完成后可清理本次创建的临时目录。最终镜像只包含运行所需的系统文件、程序、game.toml 与 rules.toml。rules.toml 的顶层 revision 默认为 1，[values] 下 damage 默认为 1。修改镜像内的规则需重新构建部署。请保持开发凭据文件在 config/players.key，不要把凭据写入源码或配置。克隆项目后若缺少该文件，先运行 `liltwire dev-keys --dir .`。
+构建清单包含 Cargo 清单、Rust 源码、构建脚本、Protobuf 定义及编译时嵌入的 Redis 租约脚本。保留 `crates/*/src/*/*.rs`，否则会遗漏 World 的 actor、票据和网络同步模块。Cargo 解析依赖清单时还会查找显式声明的示例，因此构建阶段需要 `crates/*/examples/*.rs`。升级框架后重新生成构建上下文，并同步更新旧项目的 Dockerfile 和 Cargo.lock。liltwire-observability 需要 build.rs 读取 proto/runtime.proto，使用 protox 生成描述符。
+
+构建器仅在容器中将本地依赖路径改为 /framework 下的路径。构建完成后可清理本次创建的临时目录。最终镜像只包含运行所需的系统文件、程序、game.toml 与 rules.toml。rules.toml 的顶层 revision 默认为 1，[values] 下 damage 默认为 1。修改镜像内的规则需重新构建部署。请保持开发凭据文件在 config/players.key，不要把凭据写入源码或配置。克隆项目后若缺少该文件，先运行 `liltwire dev-keys --dir .`。
 
 ## Docker Compose
 
@@ -56,6 +60,7 @@ kubectl -n liltwire-demo delete secret liltwire-players
 
 - 在 macOS arm64 的本机 OrbStack 上，使用 Docker Engine 29.8.2、Buildx 0.37.2、BuildKit 0.33.1 和 Compose 5.5.0，构建了 `init all` 的 Linux arm64 Release 镜像。构建阶段使用 Rust 1.100.1、Debian trixie 和 CMake，运行阶段使用 Debian trixie-slim 与 curl。初次构建依赖镜像仓库、Debian 软件源和 Cargo 依赖下载。
 - 可观测性依赖加入后，重新生成了 init all 样例和 Cargo.lock，并使用包含 `crates/*/build.rs`、`crates/*/proto/*.proto` 的上下文重新构建。Release 构建日志确认编译 protox、liltwire-observability 和 liltwire-logging，未启用外部遥测或持续性能分析。
+- 接入本地 actor 后，使用上面的筛选清单重新生成并构建了 `init all` 项目。Linux arm64 Release 构建包含 liltwire-actor。单体和分离部署都通过了就绪探测和双人游玩。默认玩法仍使用固定步长 Room。托管 actor 的故障与恢复由框架仓库的 `cargo +stable test --locked -p liltwire-app --test framework supervised_actor` 单独验证。
 - 同一镜像分别启动了双容器 World/Gateway 和单容器 monolith。两种 Compose 文件都通过 config 校验。所有进程的就绪探针均返回 204。两轮独立游戏中玩家 1、2 先后命中，生命值均从 100 降到 99 再到 98。结束后已关闭测试容器。
 - 构建时通过项目白名单和单独筛选的框架目录排除本地凭据、docs、.git 与 target。未挂载凭据时，运行镜像内确认不存在 /game/config/players.key 和 /game/src，默认 UID/GID 为 10001。启动后只有 game 容器挂载玩家文件，Gateway 内仍不存在该文件。此核验针对模板规定的路径，不会检查自行加入源码、配置或二进制常量的敏感内容。
 - 两种 Kubernetes 清单已通过本机 YAML 解析与 `kubectl kustomize` 离线渲染，未连接真实集群，未验证准入策略、调度或 Secret 权限。未单独构建裁剪模式的镜像，未验证 Linux amd64、其他容器运行时、多机网络、高可用或生产容量。没有推送镜像。

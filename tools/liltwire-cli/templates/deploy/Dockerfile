@@ -1,8 +1,10 @@
 # syntax=docker/dockerfile:1.20
 FROM rust:1.100.1-trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
-# Liltwire is a named local build context. Import only Cargo metadata, Rust sources and protocol definitions.
-COPY --parents --from=liltwire /Cargo.toml /crates/*/Cargo.toml /crates/*/build.rs /crates/*/proto/*.proto /crates/*/src/*.rs /tools/*/Cargo.toml /tools/*/src/*.rs /framework/
+# Keep the source allowlist in sync with the named context in DEPLOY.md.
+COPY --parents --from=liltwire /Cargo.toml /crates/*/Cargo.toml /crates/*/build.rs /crates/*/proto/*.proto \
+    /crates/*/src/*.rs /crates/*/src/*/*.rs /crates/liltwire-adapters/src/online/leases.lua \
+    /crates/*/examples/*.rs /tools/*/Cargo.toml /tools/*/src/*.rs /framework/
 WORKDIR /game
 COPY Cargo.toml Cargo.lock ./
 COPY src/ src/

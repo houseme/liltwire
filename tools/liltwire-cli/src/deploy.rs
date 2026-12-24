@@ -84,6 +84,14 @@ mod tests {
         }
         assert!(!dockerfile.contains("COPY ."));
         assert!(!dockerfile.contains("players.key"));
+        for source in [
+            "crates/*/examples/*.rs",
+            "crates/*/src/*/*.rs",
+            "crates/liltwire-adapters/src/online/leases.lua",
+        ] {
+            assert!(dockerfile.contains(source));
+            assert!(artifacts["DEPLOY.md"].contains(source));
+        }
         assert!(dockerfile.contains("COPY game.toml rules.toml ./"));
         assert!(dockerfile.contains("cargo build --locked --release"));
     }
