@@ -14,6 +14,7 @@ pub mod admin;
 pub mod authenticated;
 pub mod discovery;
 pub mod identity;
+pub mod rollout;
 pub mod room;
 pub mod routing;
 mod session;
@@ -217,15 +218,30 @@ struct Entry {
     commands: mpsc::Sender<Transfer>,
 }
 
+struct BackendSlots {
+    permits: Arc<Semaphore>,
+    admitted: u64,
+}
+
+impl BackendSlots {
+    fn new(capacity: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(capacity)),
+            admitted: 0,
+        }
+    }
+}
+
 struct Registry {
     config: Config,
     pool: Option<discovery::Pool>,
     routes: Option<routing::WorldRoutes>,
+    rollout: Option<rollout::Rollout>,
     next_id: u64,
     admissions_closed: bool,
     rejected_sessions: u64,
     sessions: BTreeMap<u64, Entry>,
-    slots: BTreeMap<String, Arc<Semaphore>>,
+    slots: BTreeMap<String, BackendSlots>,
     // Incoming reservations count too. A target cannot itself retire mid-transfer.
     moving: BTreeMap<u64, (String, String)>,
     sealed: BTreeMap<String, Instant>,
@@ -249,6 +265,7 @@ impl Registry {
         self.slots
             .get(name)
             .ok_or_else(|| invalid("unknown backend"))?
+            .permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| busy("backend is full"))
@@ -353,6 +370,7 @@ impl Plan {
             return Err(busy("target retired during preparation"));
         }
         state.check_destination(&self.target)?;
+        state.check_rollout_move(&self.old.backend, &self.target)?;
         let Registry {
             sessions, routes, ..
         } = &mut *state;
@@ -417,7 +435,7 @@ impl Gateway {
         let slots = config
             .backends
             .iter()
-            .map(|(name, b)| (name.clone(), Arc::new(Semaphore::new(b.capacity))))
+            .map(|(name, b)| (name.clone(), BackendSlots::new(b.capacity)))
             .collect();
         let transport = TcpConfig::plain().with_limits(TcpLimits {
             // Each open or reserved link already holds a bounded backend slot.
@@ -432,6 +450,7 @@ impl Gateway {
                 config,
                 pool: None,
                 routes: None,
+                rollout: None,
                 slots,
                 next_id: 0,
                 admissions_closed: false,
@@ -502,7 +521,7 @@ impl Gateway {
     /// Publish a newer revision atomically. Add new instances under distinct
     /// names. Existing identities, their capacities and addresses remain fixed.
     pub fn reload(&self, config: Config) -> io::Result<()> {
-        self.install(config, None, None)
+        self.install(config, None, None, None)
     }
 
     fn install(
@@ -510,6 +529,7 @@ impl Gateway {
         config: Config,
         discovery: Option<discovery::Discovery>,
         routes: Option<routing::WorldRoutes>,
+        rollout: Option<rollout::Rollout>,
     ) -> io::Result<()> {
         config.validate()?;
         let mut state = self.lock();
@@ -531,17 +551,23 @@ impl Gateway {
                 "stale revision, unavailable target or changed backend identity",
             ));
         }
+        if let Some(policy) = &rollout {
+            state.check_rollout(policy, &config, discovery.as_ref())?;
+        }
         for (name, b) in &config.backends {
             state
                 .slots
                 .entry(name.clone())
-                .or_insert_with(|| Arc::new(Semaphore::new(b.capacity)));
+                .or_insert_with(|| BackendSlots::new(b.capacity));
         }
         if let (Some(pool), Some(discovery)) = (&mut state.pool, discovery) {
             pool.policy = discovery;
         }
         state.config = config;
         state.routes = routes;
+        if rollout.is_some() {
+            state.rollout = rollout;
+        }
         Ok(())
     }
 
@@ -602,6 +628,22 @@ impl Gateway {
         deadline: Instant,
         attached: oneshot::Sender<()>,
     ) -> io::Result<()> {
+        self.serve_messages_with_placement(incoming, outgoing, route, None, deadline, attached)
+            .await
+    }
+
+    /// Like [Self::serve_messages_with_attach], with an optional exact selection
+    /// from [Self::resolve_account] or a verified reconnect owner. Registration
+    /// rechecks placement revision, scope, health and slot availability.
+    pub async fn serve_messages_with_placement(
+        &self,
+        incoming: mpsc::Receiver<bytes::Bytes>,
+        outgoing: mpsc::Sender<bytes::Bytes>,
+        route: Option<routing::RouteKey>,
+        placement: Option<Placement<'_>>,
+        deadline: Instant,
+        attached: oneshot::Sender<()>,
+    ) -> io::Result<()> {
         self.serve_front(
             session::Front::Messages {
                 incoming,
@@ -609,7 +651,7 @@ impl Gateway {
                 attached: Some((deadline, attached)),
             },
             route,
-            None,
+            placement,
         )
         .await
     }
@@ -656,6 +698,11 @@ impl Gateway {
             .inspect_err(|_| state.rejected_sessions = state.rejected_sessions.saturating_add(1))?;
             let addr = state.address(&backend)?;
             state.next_id = id;
+            state
+                .slots
+                .get_mut(&backend)
+                .expect("reserved backend")
+                .admitted += 1;
             let binding = Binding {
                 id,
                 epoch: 1,
@@ -705,6 +752,7 @@ impl Gateway {
             return Err(invalid("stale epoch or same backend"));
         }
         entry.check_move(state.routes.as_ref(), target)?;
+        state.check_rollout_move(&entry.binding.backend, target)?;
         if state.moving.contains_key(&id) {
             return Err(busy("session already moving"));
         }
@@ -768,6 +816,7 @@ impl Gateway {
             return Err(invalid("unavailable or identical evacuation target"));
         }
         state.check_destination(target)?;
+        state.check_rollout_move(source, target)?;
         // A rejected route or pinned owner must not seal its source.
         for entry in state
             .sessions

@@ -111,7 +111,7 @@ impl Gateway {
         if state.admissions_closed || state.sessions.len() >= self.0.limits.max_sessions {
             return Err(crate::busy("gateway cannot accept a session"));
         }
-        let target = state.select_backend(route, None)?;
+        let target = state.select_backend(route, None, state.anonymous_variant()?)?;
         if state.pool.is_none() && state.available_slots(target, tokio::time::Instant::now()) == 0 {
             return Err(crate::busy("static backend unavailable"));
         }
@@ -153,7 +153,7 @@ impl Gateway {
     ) -> io::Result<()> {
         validate(&config, &routes)?;
         discovery.validate(&config)?;
-        self.install(config, Some(discovery), Some(routes))
+        self.install(config, Some(discovery), Some(routes), None)
     }
 
     /// Relay an admitted stream through a scoped gateway. For stateful rooms

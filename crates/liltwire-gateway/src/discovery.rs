@@ -76,6 +76,8 @@ pub struct BackendStats {
     pub capacity: usize,
     /// Taken slots, including pending attachments and migration reservations.
     pub occupied: usize,
+    /// Registrations on this backend, including pending and failed attachments.
+    pub admitted_sessions: u64,
     /// Whether an unpinned new session can currently select this backend.
     /// On scoped gateways this covers any group in the route table. It does
     /// not guarantee admission for a particular [crate::routing::RouteKey].
@@ -175,7 +177,7 @@ impl Pool {
         }
     }
 
-    fn available(&self, name: &str, now: Instant) -> bool {
+    pub(super) fn available(&self, name: &str, now: Instant) -> bool {
         self.circuits.get(name).is_none_or(|c| c.available(now))
     }
 }
@@ -211,7 +213,7 @@ impl Registry {
         {
             return 0;
         }
-        self.slots[name].available_permits()
+        self.slots[name].permits.available_permits()
     }
 
     pub(super) fn check_destination(&self, name: &str) -> io::Result<()> {
@@ -231,28 +233,45 @@ impl Registry {
         &'a self,
         route: Option<crate::routing::RouteKey>,
         placement: Option<crate::Placement<'a>>,
+        variant: Option<crate::rollout::Variant>,
     ) -> io::Result<&'a str> {
         if placement.is_some_and(|p| p.revision != self.config.revision) {
             return Err(invalid("stale placement revision"));
         }
         let targets = crate::routing::targets(self.routes.as_ref(), route)?;
-        if let (Some(names), Some(owner)) = (targets, placement)
-            && !names.contains(owner.backend)
-        {
-            return Err(invalid("owner outside route"));
+        let group = self.rollout.as_ref().zip(variant).map(|(r, v)| r.group(v));
+        if let Some(owner) = placement {
+            self.address(owner.backend)?;
+            if group.is_some_and(|names| !names.contains(owner.backend)) {
+                return Err(invalid("issuer outside the account's assigned version"));
+            }
+            if targets.is_some_and(|names| !names.contains(owner.backend)) {
+                return Err(invalid("owner outside route"));
+            }
+            if self
+                .pool
+                .as_ref()
+                .is_some_and(|pool| !pool.policy.healthy.contains(owner.backend))
+                || self.available_slots(owner.backend, Instant::now()) == 0
+            {
+                return Err(busy("owner unavailable"));
+            }
+            return Ok(owner.backend);
         }
         let Some(pool) = &self.pool else {
-            return Ok(placement.map_or(self.config.target.as_str(), |p| p.backend));
+            let target = group.and_then(|g| g.first()).unwrap_or(&self.config.target);
+            return Ok(target);
         };
         let now = Instant::now();
         // Compare occupied / capacity exactly. Include outstanding migration
         // reservations. Rotate ties, including when all instances are idle.
-        targets
+        group
+            .or(targets)
             .unwrap_or(&pool.policy.healthy)
             .iter()
             .filter(|name| {
-                placement.is_none_or(|p| p.backend == name.as_str())
-                    && (targets.is_none() || pool.policy.healthy.contains(*name))
+                (group.is_none() || targets.is_none_or(|names| names.contains(*name)))
+                    && (group.is_none() && targets.is_none() || pool.policy.healthy.contains(*name))
             })
             .filter_map(|name| {
                 let free = self.available_slots(name, now);
@@ -275,7 +294,12 @@ impl Registry {
         route: Option<crate::routing::RouteKey>,
         placement: Option<crate::Placement<'_>>,
     ) -> io::Result<(String, OwnedSemaphorePermit)> {
-        let name = self.select_backend(route, placement)?.to_owned();
+        let variant = if placement.is_none() {
+            self.anonymous_variant()?
+        } else {
+            None
+        };
+        let name = self.select_backend(route, placement, variant)?.to_owned();
         let slot = self.reserve(&name)?;
         let Some(pool) = self.pool.as_mut() else {
             return Ok((name, slot));
@@ -312,7 +336,7 @@ impl Gateway {
     /// Scoped gateways require [Gateway::reload_routes] instead.
     pub fn reload_discovery(&self, config: Config, discovery: Discovery) -> io::Result<()> {
         discovery.validate(&config)?;
-        self.install(config, Some(discovery), None)
+        self.install(config, Some(discovery), None, None)
     }
 
     /// Snapshot the revision and eligible addresses for readiness probes.
@@ -347,9 +371,10 @@ impl Gateway {
             .filter_map(|(name, backend)| {
                 let healthy = match &state.pool {
                     Some(pool) => pool.policy.healthy.contains(name),
-                    None => name == &state.config.target,
+                    None => true,
                 };
                 (healthy
+                    && state.routed(name)
                     && routed.as_ref().is_none_or(|names| names.contains(name))
                     && state.available_slots(name, now) > 0)
                     .then_some(backend.addr)
@@ -378,7 +403,8 @@ impl Gateway {
             .backends
             .range::<str, _>(bounds)
             .map(|(name, b)| {
-                let free = state.slots[name].available_permits();
+                let slots = &state.slots[name];
+                let free = slots.permits.available_permits();
                 let target = name == &state.config.target;
                 let healthy = state.pool.as_ref().map(|p| p.policy.healthy.contains(name));
                 let sealed = state.sealed.contains_key(name);
@@ -398,12 +424,14 @@ impl Gateway {
                     healthy,
                     capacity: b.capacity,
                     occupied: b.capacity - free,
+                    admitted_sessions: slots.admitted,
                     eligible: accepting
                         && routed.as_ref().is_none_or(|names| names.contains(name))
                         && !sealed
                         && !uncertain
                         && free > 0
-                        && healthy.unwrap_or(target)
+                        && state.routed(name)
+                        && healthy.unwrap_or(true)
                         && breaker.is_none_or(|c| c.available(now)),
                     sealed,
                     uncertain,
@@ -454,6 +482,17 @@ impl Gateway {
         metric("server_messages_total", "counter", stats.server_messages);
         metric("client_bytes_total", "counter", stats.client_bytes);
         metric("server_bytes_total", "counter", stats.server_bytes);
+        {
+            let state = self.lock();
+            metric("route_revision", "gauge", state.config.revision);
+            if let Some(policy) = &state.rollout {
+                metric(
+                    "rollout_candidate_bps",
+                    "gauge",
+                    policy.candidate_bps.into(),
+                );
+            }
+        }
 
         let backends: Vec<_> = self
             .backend_stats(None)
@@ -474,6 +513,7 @@ impl Gateway {
                         matches!(b.circuit, CircuitState::HalfOpen | CircuitState::Probing).into(),
                         b.attach_failures,
                         b.circuit_trips,
+                        b.admitted_sessions,
                     ],
                 )
             })
@@ -486,6 +526,7 @@ impl Gateway {
             "circuit_half_open",
             "attach_failures_total",
             "circuit_trips_total",
+            "admitted_sessions_total",
         ];
         for (index, field) in fields.iter().enumerate() {
             let kind = if field.ends_with("_total") {

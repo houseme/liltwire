@@ -790,3 +790,52 @@ async fn message_and_byte_budgets_disconnect_before_excess_reaches_backend() {
         );
     }
 }
+
+#[tokio::test]
+async fn rollout_cutover_keeps_established_sessions_and_rollback_fences_a_prepared_move() {
+    use liltwire_gateway::rollout::{Rollout, SplitBy, Variant};
+    let (front, a, b) = listeners().await;
+    let gateway = Gateway::new(config(&a, &b, 1, "a", 1))
+        .unwrap()
+        .with_rollout(Rollout {
+            by: SplitBy::Connection,
+            experiment: "test".into(),
+            candidate_bps: 0,
+            stable: ["a".into()].into(),
+            candidate: ["b".into()].into(),
+            include_accounts: Default::default(),
+            exclude_accounts: Default::default(),
+        })
+        .unwrap();
+    let mut old = Client::connect(&gateway, &front, &a).await;
+    old.increment(11).await;
+    let id = old.backend.id;
+    gateway.set_share(1, 500).unwrap();
+    assert_move_refused_before_connect(&gateway, id, 1, "b", &b).await;
+    assert!(gateway.drain("a", "b").await.is_err());
+    assert!(!gateway.backend_stats(Some("a"))[0].sealed);
+    gateway.cutover(2, Variant::Candidate).unwrap();
+    let mut new = Client::connect(&gateway, &front, &b).await;
+    new.increment(7).await;
+    assert!(gateway.check_admission(None).is_err());
+    assert_binding(&gateway, &old, "a");
+    assert_binding(&gateway, &new, "b");
+    assert_eq!(gateway.backend_stats(Some("b"))[0].admitted_sessions, 1);
+    new.close().await;
+    let (result, ()) = tokio::join!(gateway.move_session(id, 1, "b"), async {
+        let mut target = Counter::reserve(&b).await;
+        old.backend.peer.expect(Message::Freeze).await;
+        old.backend.peer.send(Message::Snapshot(number(11))).await;
+        target.peer.expect(Message::Restore(number(11))).await;
+        gateway.cutover(3, Variant::Stable).unwrap();
+        target.peer.send(Message::Restored).await;
+        old.backend.peer.expect(Message::Resume).await;
+        old.backend.peer.send(Message::Resumed).await;
+        assert_eq!(target.peer.recv().await, None);
+    });
+    assert!(result.is_err());
+    assert_binding(&gateway, &old, "a");
+    old.increment(1).await;
+    old.close().await;
+    assert_eq!(gateway.stats().active_sessions, 0);
+}
