@@ -27,6 +27,15 @@ max_sessions = 5000
 # failure_threshold = 3
 # cooldown_ms = 5000
 
+# Optional anonymous connection canary. The account-aware application runner
+# uses verified identities instead. Keep the policy when reloading.
+# [rollout]
+# experiment = "counter-v2"
+# by = "connection"
+# stable = ["blue"]
+# candidate = ["green"]
+# candidate_bps = 500
+
 [watch]
 blue = "green"
 

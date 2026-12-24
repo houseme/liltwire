@@ -7,6 +7,7 @@ use liltwire::{Tcp, TcpConfig};
 use liltwire_gateway::{
     Config, Gateway, GatewayLimits,
     discovery::{CircuitState, Discovery},
+    rollout::{Rollout, SplitBy, Variant},
 };
 use serde::Deserialize;
 use std::{
@@ -24,6 +25,7 @@ struct Settings {
     #[serde(default)]
     limits: GatewayLimits,
     discovery: Option<Discovery>,
+    rollout: Option<Rollout>,
     metrics: Option<SocketAddr>,
     shutdown_timeout_secs: Option<u32>,
     #[serde(default)]
@@ -45,6 +47,14 @@ fn load(path: &std::path::Path) -> io::Result<Settings> {
     file.limits.validate()?;
     if let Some(discovery) = &file.discovery {
         discovery.validate(&file.routes)?;
+    }
+    if let Some(policy) = &file.rollout {
+        if policy.by != SplitBy::Connection {
+            return Err(invalid(
+                "standalone gateway has no account verifier, set rollout.by to connection",
+            ));
+        }
+        policy.validate(&file.routes, file.discovery.is_some())?;
     }
     if let Some(addr) = file.metrics
         && (!addr.ip().is_loopback()
@@ -111,12 +121,47 @@ fn backend_report(gateway: &Gateway, args: &[&str]) -> io::Result<String> {
         };
         writeln!(report,
             "backend={:?} revision={} route={route} capacity={} occupied={} free={} eligible={} \
-             sealed={} uncertain={} circuit={circuit} attach_failures_total={} circuit_trips_total={}",
+             sealed={} uncertain={} circuit={circuit} attach_failures_total={} circuit_trips_total={} admitted_sessions_total={}",
             b.name, b.revision, b.capacity, b.occupied, b.capacity - b.occupied, b.eligible,
-            b.sealed, b.uncertain, b.attach_failures, b.circuit_trips
+            b.sealed, b.uncertain, b.attach_failures, b.circuit_trips, b.admitted_sessions
         ).expect("writing to a String cannot fail");
     }
     Ok(report)
+}
+
+// Process traffic edits in stdin order. File reloads and operator changes
+// share a single monotonic revision, including during a rollback.
+fn rollout_command(gateway: &Gateway, args: &[&str]) -> io::Result<String> {
+    let revision = |raw: &str| raw.parse().map_err(|_| invalid("invalid revision"));
+    match args {
+        ["rollout"] => {}
+        ["split", rev, bps] => {
+            gateway.set_share(
+                revision(rev)?,
+                bps.parse().map_err(|_| invalid("invalid basis points"))?,
+            )?;
+        }
+        ["cutover", rev, side] => {
+            let target = match *side {
+                "stable" => Variant::Stable,
+                "candidate" => Variant::Candidate,
+                _ => return Err(invalid("expected stable or candidate")),
+            };
+            gateway.cutover(revision(rev)?, target)?;
+        }
+        _ => {
+            return Err(invalid(
+                "usage: rollout | split REV BPS | cutover REV stable|candidate",
+            ));
+        }
+    }
+    let (rev, policy) = gateway
+        .rollout()
+        .ok_or_else(|| invalid("no rollout configured"))?;
+    Ok(format!(
+        "revision={rev} experiment={} by=connection candidate_bps={} stable={:?} candidate={:?}",
+        policy.experiment, policy.candidate_bps, policy.stable, policy.candidate
+    ))
 }
 
 async fn admin(gateway: Gateway, line: String) -> io::Result<()> {
@@ -137,7 +182,7 @@ async fn admin(gateway: Gateway, line: String) -> io::Result<()> {
         }
         _ => {
             return Err(invalid(
-                "commands: status | stats | backends [NAME] | reload | move ID EPOCH TARGET | drain SOURCE TARGET",
+                "commands: status | stats | backends [NAME] | rollout | split REV BPS | cutover REV stable|candidate | reload | move ID EPOCH TARGET | drain SOURCE TARGET",
             ));
         }
     }
@@ -172,6 +217,10 @@ async fn serve(settings: Settings, path: PathBuf) -> io::Result<()> {
     let gateway = match settings.discovery.clone() {
         Some(discovery) => Gateway::with_discovery(settings.routes, settings.limits, discovery)?,
         None => Gateway::with_limits(settings.routes, settings.limits)?,
+    };
+    let gateway = match settings.rollout {
+        Some(policy) => gateway.with_rollout(policy)?,
+        None => gateway,
     };
     let mut tasks = JoinSet::new();
     if let Some(addr) = settings.metrics {
@@ -222,6 +271,10 @@ async fn serve(settings: Settings, path: PathBuf) -> io::Result<()> {
             Some(command)=commands.recv()=>match command.split_whitespace().collect::<Vec<_>>().as_slice(){
                 ["stats"]=>eprintln!("{:?}",gateway.stats()),
                 ["status"]=>eprintln!("revision={} target={} sessions={:?}",gateway.config().revision,gateway.config().target,gateway.sessions()),
+                args @ ["rollout" | "split" | "cutover", ..] => match rollout_command(&gateway, args) {
+                    Ok(report)=>eprintln!("{report}"),
+                    Err(e)=>eprintln!("control: {e}"),
+                },
                 ["backends", args @ ..]=>match backend_report(&gateway,args) {
                     Ok(report)=>eprint!("{report}"),
                     Err(e)=>eprintln!("control: {e}"),
@@ -236,6 +289,12 @@ async fn serve(settings: Settings, path: PathBuf) -> io::Result<()> {
                             || next.limits!=settings.limits || next.shutdown_timeout_secs!=settings.shutdown_timeout_secs
                             || next.metrics != settings.metrics || next.discovery.is_some()!=settings.discovery.is_some() {
                             return Err(invalid("reload only changes routes and existing discovery settings"));
+                        }
+                        if let Some(policy) = next.rollout {
+                            return gateway.reload_rollout(next.routes, next.discovery, policy);
+                        }
+                        if gateway.split_by().is_some() {
+                            return Err(invalid("retain the rollout section and use cutover to select a single version"));
                         }
                         match next.discovery {
                             Some(discovery) => gateway.reload_discovery(next.routes,discovery),
@@ -306,6 +365,43 @@ fn report(label: &str, result: Result<io::Result<()>, tokio::task::JoinError>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollout_requires_explicit_connection_sampling_and_versioned_edits() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("gateway.toml");
+        let config = include_str!("../../../gateway.toml");
+        let policy = r#"
+[rollout]
+experiment = "counter-v2"
+stable = ["blue"]
+candidate = ["green"]
+candidate_bps = 500
+"#;
+        std::fs::write(&file, format!("{config}{policy}"))?;
+        assert!(load(&file).is_err());
+        std::fs::write(&file, format!("{config}{policy}by = 'connection'\n"))?;
+        let settings = load(&file)?;
+        let gateway = Gateway::new(settings.routes)?.with_rollout(settings.rollout.unwrap())?;
+        assert!(rollout_command(&gateway, &["rollout"])?.contains("candidate_bps=500 "));
+        assert!(rollout_command(&gateway, &["split", "1", "5000"])?.contains("revision=2 "));
+        for args in [
+            ["cutover", "1", "stable"],
+            ["cutover", "2", "unknown"],
+            ["split", "2", "10001"],
+        ] {
+            assert!(rollout_command(&gateway, &args).is_err());
+            assert_eq!(gateway.revision(), 2);
+        }
+        assert!(
+            rollout_command(&gateway, &["cutover", "2", "candidate"])?
+                .contains("candidate_bps=10000 ")
+        );
+        assert!(
+            rollout_command(&gateway, &["cutover", "3", "stable"])?.contains("candidate_bps=0 ")
+        );
+        Ok(())
+    }
 
     #[test]
     fn metrics_listener_must_be_local_and_separate_from_every_tcp_role() -> io::Result<()> {
