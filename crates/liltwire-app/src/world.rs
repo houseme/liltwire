@@ -1,4 +1,6 @@
 //! Assemble one immutable dispatch table and bind requests to authenticated sessions.
+mod actors;
+
 #[cfg(feature = "adapters")]
 use crate::adapters::messaging::{PushTarget, PushTargetResolver, PushTransport};
 use crate::middleware::{Handler, Hook, Layer, Lifecycle, Middleware, Next, Phase, PlayerInfo};
@@ -96,6 +98,14 @@ pub struct Context {
 }
 
 impl Context {
+    /// Recheck the writer after waiting in a service queue. This is a
+    /// point-in-time check. Fence external writes at commit time as well.
+    pub fn is_current(&self) -> bool {
+        self.runtime.upgrade().is_some_and(|runtime| {
+            runtime.registry.online_generation(self.player) == Some(self.generation)
+        })
+    }
+
     /// Borrow the nearest value of this type supplied by upstream [Next::run_with].
     /// Lookup walks the command's extensions from newest to oldest.
     pub fn extension<T: Send + Sync + 'static>(&self) -> Option<&T> {
@@ -198,6 +208,7 @@ struct Registered {
 #[derive(Default)]
 pub struct Routes {
     entries: BTreeMap<u16, Registered>,
+    actors: BTreeMap<&'static str, Arc<actors::Managed>>,
     hooks: Vec<Box<dyn Hook>>,
     pending: Vec<(u16, &'static str, Box<dyn Layer>)>,
 }
@@ -316,12 +327,17 @@ impl WorldBuilder {
         module.register(&mut pending)?;
         if pending.entries.is_empty()
             || pending
+                .actors
+                .keys()
+                .any(|name| self.routes.actors.contains_key(name))
+            || pending
                 .entries
                 .iter()
                 .any(|(id, entry)| self.routes.conflict(*id, entry.name))
         {
-            return Err(invalid("empty module or conflicting routes"));
+            return Err(invalid("empty module or conflicting routes or actors"));
         }
+        self.routes.actors.append(&mut pending.actors);
         self.routes.entries.append(&mut pending.entries);
         self.routes.hooks.append(&mut pending.hooks);
         self.routes.pending.append(&mut pending.pending);
@@ -669,7 +685,10 @@ impl World {
     /// remains valid without explicit startup. On failure the World is retired.
     pub async fn start(&self) -> io::Result<()> {
         let mut phase = self.0.phase.lock().await;
-        phase.start(&self.0.app.routes.hooks).await?;
+        if let Err(error) = phase.start(&self.0.app.routes.hooks).await {
+            self.close_pending_actors().await;
+            return Err(error);
+        }
         self.0.peers.lock().unwrap().accepting = true;
         Ok(())
     }
@@ -691,6 +710,7 @@ impl World {
             }
             peers.accepting = false;
         }
+        self.close_pending_actors().await;
         phase.stop(&self.0.app.routes.hooks).await
     }
 
@@ -740,7 +760,7 @@ impl World {
         // No player is visible and no hook is fired until verification succeeds.
         {
             let mut peers = self.0.peers.lock().unwrap();
-            if !peers.accepting {
+            if !peers.accepting || !self.actors_ready() {
                 return Err(io::ErrorKind::NotConnected.into());
             }
             peers.active += 1;

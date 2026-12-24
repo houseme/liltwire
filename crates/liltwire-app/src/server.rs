@@ -338,7 +338,17 @@ impl Server {
             }
             Service::Gateway(_) => None,
         };
-        let result = self.run(stop).await;
+        let result = self
+            .run(async {
+                match &world {
+                    Some(world) => tokio::select! {
+                        result = stop => result,
+                        error = world.actor_exit() => Err(error),
+                    },
+                    None => stop.await,
+                }
+            })
+            .await;
         // Finish all admitted sessions before unwinding modules, even if the
         // listener failed or the drain deadline forced task cancellation.
         let Some(world) = world else { return result };
@@ -367,20 +377,30 @@ impl Server {
         let registered = tokio::sync::Notify::new();
         let ready = Arc::new(AtomicBool::new(remote.is_none() && !registering));
         let check = ready.clone();
+        let local = match &self.service {
+            Service::World(w) | Service::Monolith(w) => Some(w.clone()),
+            Service::Gateway(_) => None,
+        };
         let stats = self.service.clone();
         let readiness = Arc::new(self.readiness);
         let admin = admin::serve(
             self.admin,
-            move || check.load(Relaxed) && readiness.iter().all(|probe| probe()),
+            move || {
+                check.load(Relaxed)
+                    && local.as_ref().is_none_or(World::is_ready)
+                    && readiness.iter().all(|probe| probe())
+            },
             move || match &stats {
                 Service::Gateway(gateway) => gateway.prometheus(),
                 Service::Monolith(w) | Service::World(w) => {
                     let s = w.stats();
-                    format!(
+                    let mut output = format!(
                         "liltwire_world_online {}\nliltwire_world_commands_total {}\nliltwire_world_failures_total {}\n\
                          liltwire_world_panics_total {}\nliltwire_world_timeouts_total {}\n",
                         s.online, s.calls, s.failures, s.panics, s.timeouts
-                    )
+                    );
+                    w.append_actor_metrics(&mut output);
+                    output
                 }
             },
         );
@@ -613,7 +633,9 @@ impl World {
         let first = timeout(DEADLINE, link.recv())
             .await??
             .ok_or(ErrorKind::UnexpectedEof)?;
-        let reply = if first.as_ref() == PROBE {
+        let reply = if !self.is_ready() {
+            Message::Rejected.encode()?
+        } else if first.as_ref() == PROBE {
             Bytes::from_static(READY)
         } else if matches!(Message::decode(first)?, Message::Attach { .. }) {
             link.try_send(Message::Attached.encode()?, Policy::Required)?;

@@ -95,6 +95,7 @@ mod world;
 
 pub use client::{Client, Push, Resume, RoomFull};
 pub use liltwire as network;
+pub use liltwire_actor as actor;
 pub use liltwire_cluster as cluster;
 pub use liltwire_game as game;
 pub use liltwire_gateway as gateway;

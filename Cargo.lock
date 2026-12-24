@@ -2000,6 +2000,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "liltwire",
+ "liltwire-actor",
  "liltwire-adapters",
  "liltwire-analytics",
  "liltwire-api",

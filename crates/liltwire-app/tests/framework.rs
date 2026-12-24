@@ -520,3 +520,90 @@ healthy = [{healthy}]
     end_world.send(()).unwrap();
     world_task.await.unwrap()
 }
+
+struct Visits(u64);
+
+impl liltwire_app::actor::Actor for Visits {
+    type Message = (Context, u64);
+    type Reply = Result<(u64, u64), Failure>;
+
+    async fn handle(&mut self, (ctx, value): Self::Message) -> io::Result<Self::Reply> {
+        if !ctx.is_current() {
+            return Ok(Err(Failure::Stale));
+        }
+        if value == 0 {
+            return Err(io::Error::other("injected loss of state"));
+        }
+        self.0 += 1;
+        Ok(Ok((ctx.player, self.0)))
+    }
+}
+
+struct VisitModule(liltwire_app::actor::ActorConfig);
+
+impl Module for VisitModule {
+    fn register(self, routes: &mut Routes) -> io::Result<()> {
+        let visits = routes.actor("visits", self.0, || Ok(Visits(0)))?;
+        routes.register::<Greet, _, _>(move |ctx, id| {
+            let visits = visits.clone();
+            async move { visits.ask((ctx, id), Duration::from_secs(1)).await? }
+        })
+    }
+}
+
+#[tokio::test]
+async fn supervised_actor_affects_world_and_gateway_readiness_and_fails_closed() -> io::Result<()> {
+    use liltwire_app::actor::{ActorConfig, Fault, RestartPolicy, Status};
+    let mut settings = config();
+    let w = World::builder(12, verify)
+        .mount(VisitModule(ActorConfig {
+            restart: Some(RestartPolicy {
+                max_restarts: 1,
+                backoff: Duration::from_secs(2),
+            }),
+            ..Default::default()
+        }))?
+        .build(8, Duration::from_secs(5))?;
+    let actor = w.actor("visits").unwrap().clone();
+    assert_eq!(actor.status(), Status::Pending);
+    assert!(!w.is_ready());
+    let backend = Server::world(&settings, w.clone()).await?;
+    settings.world = backend.local_addr()?;
+    let admin = backend.admin_addr()?;
+    let gateway = Server::gateway(&settings).await?;
+    let addr = gateway.local_addr()?;
+    let gateway_admin = gateway.admin_addr()?;
+    let (_keep, world_task) = run(backend);
+    let (stop, gateway_task) = run(gateway);
+    expect_ready(gateway_admin, 204).await?;
+    let mut a = Client::login(Tcp::connect(addr, TcpConfig::plain()).await?, b"one").await?;
+    assert_eq!(a.call::<Greet>(10).await?, (1, 1));
+    assert_eq!(
+        failure(a.call::<Greet>(0).await.unwrap_err()),
+        Failure::Internal
+    );
+    assert_eq!(
+        failure(a.call::<Greet>(10).await.unwrap_err()),
+        Failure::Busy
+    );
+    assert!(w.local_client(b"two").await.is_err());
+    expect_ready(admin, 503).await?;
+    expect_ready(gateway_admin, 503).await?;
+    assert!(http(admin, "healthz").await?.starts_with("HTTP/1.1 204"));
+    expect_ready(gateway_admin, 204).await?;
+    expect_ready(admin, 204).await?;
+    assert_eq!(a.call::<Greet>(10).await?, (1, 1));
+    let metrics = http(admin, "metrics").await?;
+    assert!(metrics.contains("liltwire_actor_restarts_total{actor=\"visits\"} 1"));
+    assert!(metrics.contains("liltwire_actor_completed_total{actor=\"visits\"} 2"));
+    // A fatal actor exit can close the transport before the failure is flushed.
+    assert!(a.call::<Greet>(0).await.is_err());
+    let err = timeout(Duration::from_secs(3), world_task)
+        .await??
+        .unwrap_err();
+    assert!(err.to_string().contains("visits"));
+    assert_eq!(actor.status(), Status::Failed(Fault::Handler));
+    assert!(!w.is_running());
+    stop.send(()).unwrap();
+    gateway_task.await?
+}
