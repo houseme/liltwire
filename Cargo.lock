@@ -1937,6 +1937,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "liltwire-actor"
+version = "0.1.0-beta.1"
+dependencies = [
+ "futures-util",
+ "tokio",
+]
+
+[[package]]
 name = "liltwire-adapters"
 version = "0.1.0-beta.1"
 dependencies = [

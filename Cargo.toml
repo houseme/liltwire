@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/liltwire-actor",
     "crates/liltwire-profile",
     "crates/liltwire-economy",
     "crates/liltwire-matchmaking",
@@ -37,6 +38,7 @@ rust-version = "1.100.1"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+liltwire-actor = { path = "crates/liltwire-actor" }
 liltwire-profile = { path = "crates/liltwire-profile", default-features = false }
 liltwire-economy = { path = "crates/liltwire-economy", default-features = false }
 liltwire-matchmaking = { path = "crates/liltwire-matchmaking", default-features = false }
