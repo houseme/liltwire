@@ -119,6 +119,11 @@ pub struct QuicEndpoint {
 
 impl QuicEndpoint {
     /// Binds a server using the host's TLS certificates and client verification policy.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid transport limits and incompatible TLS settings. Propagates UDP socket
+    /// binding errors.
     pub fn bind(
         addr: SocketAddr,
         tls: rustls::ServerConfig,
@@ -135,6 +140,12 @@ impl QuicEndpoint {
 
     /// Replace the identity and verifier for new server handshakes. Established
     /// connections, the bound socket and admission quotas remain in place.
+    ///
+    /// # Errors
+    ///
+    /// A client endpoint or incompatible TLS configuration returns `InvalidInput`. Build and
+    /// validate the replacement before publishing it. Existing connections must be drained
+    /// separately to retire their credentials.
     pub fn reload_tls(&self, tls: rustls::ServerConfig) -> io::Result<()> {
         if !self.server {
             return Err(invalid_config("cannot reload a client endpoint"));
@@ -160,6 +171,10 @@ impl QuicEndpoint {
     }
 
     /// Bind the local UDP address for outbound connections. Supply TLS policy at connect time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the limits are invalid or the local UDP socket cannot be bound.
     pub fn client(addr: SocketAddr, config: QuicConfig) -> io::Result<Self> {
         config.validate()?;
         Ok(Self::new(quinn::Endpoint::client(addr)?, config, false))
@@ -176,11 +191,20 @@ impl QuicEndpoint {
     }
 
     /// Return the local UDP socket address shared by this endpoint's connections.
+    ///
+    /// # Errors
+    ///
+    /// Propagates socket inspection errors.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.endpoint.local_addr()
     }
 
     /// Completes a TLS handshake and validates the named server before exposing any stream.
+    ///
+    /// # Errors
+    ///
+    /// Fails on invalid TLS configuration, exhausted admission capacity, timeout, certificate
+    /// rejection or transport failure.
     pub async fn connect(
         &self,
         addr: SocketAddr,
@@ -204,6 +228,11 @@ impl QuicEndpoint {
 
     /// Accepts one connection. Poll concurrent calls to service multiple handshakes.
     /// Incoming connections above the configured quotas are refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the endpoint closes or the selected handshake fails. An individual
+    /// connection error does not close the listener.
     pub async fn accept(&self) -> io::Result<QuicConnection> {
         let incoming = self
             .endpoint
@@ -317,6 +346,11 @@ impl QuicConnection {
     /// Keep this connection alive while using the session. TcpConfig sets frame limits.
     /// A full session quota rejects the request before consuming the only stream.
     /// Stream setup is bounded by both the session handshake and QUIC admission deadlines.
+    ///
+    /// # Errors
+    ///
+    /// Rejects incompatible framing or exhausted quotas. An already consumed stream returns
+    /// `AlreadyExists`. Stream acquisition can time out or fail with the transport.
     #[cfg(feature = "tcp")]
     pub async fn session(&mut self, config: crate::TcpConfig) -> io::Result<crate::TcpSession> {
         config.ensure_plain()?;
@@ -354,6 +388,11 @@ impl QuicConnection {
     }
 
     /// Takes the sole control stream. The client opens it and must send the first message.
+    ///
+    /// # Errors
+    ///
+    /// Returns `AlreadyExists` if the stream was taken. Propagates failures opening or
+    /// accepting the stream.
     pub async fn control_stream(&mut self) -> io::Result<QuicControl> {
         let (send, recv) = self.take_stream().await?;
         let max = self.config.max_control_frame_size;
@@ -370,6 +409,11 @@ impl QuicConnection {
     /// The host must include the admitted generation in application messages and validate
     /// it on receive. Datagrams already buffered at admission are discarded, while packets
     /// in flight can arrive later.
+    ///
+    /// # Errors
+    ///
+    /// Requires the control stream first. Stream-only sessions return `Unsupported`. A closed
+    /// connection or failed admission prevents datagram use.
     pub async fn enable_datagrams(&mut self) -> io::Result<()> {
         if !self.control_opened {
             return Err(io::Error::new(
@@ -411,6 +455,10 @@ impl QuicConnection {
     }
 
     /// Returns the smaller of the configured ceiling and the current path and peer limits.
+    ///
+    /// # Errors
+    ///
+    /// Requires an admitted, live connection and peer support for datagrams.
     pub fn max_datagram_size(&self) -> io::Result<usize> {
         self.require_admission()?;
         self.conn
@@ -420,6 +468,11 @@ impl QuicConnection {
     }
 
     /// Queues one unreliable DATAGRAM. When full, Quinn can discard older unsent datagrams.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a payload above the current limit, disabled datagrams and connections that are
+    /// closed or awaiting admission.
     pub fn send_datagram(&self, bytes: Bytes) -> io::Result<()> {
         if bytes.len() > self.max_datagram_size()? {
             return Err(io::Error::new(
@@ -438,6 +491,10 @@ impl QuicConnection {
 
     /// Wait for an admitted datagram, silently discarding packets above the configured cap.
     /// The application must still validate the generation and tolerate loss and reordering.
+    ///
+    /// # Errors
+    ///
+    /// Requires admission. Propagates connection termination while waiting.
     pub async fn recv_datagram(&self) -> io::Result<Bytes> {
         self.max_datagram_size()?;
         loop {
@@ -524,11 +581,20 @@ pub struct QuicControl {
 
 impl QuicControl {
     /// Write and flush one nonempty control message under the configured frame deadline.
+    ///
+    /// # Errors
+    ///
+    /// Fails for invalid lengths, expired deadlines or stream write errors. A partial write
+    /// cannot be safely replayed on the same stream.
     pub async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.writer.send(bytes).await
     }
 
     /// Read one reliable message. Only a clean stream end between frames returns `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on malformed framing, truncated input, timeout or transport failure.
     pub async fn recv(&mut self) -> io::Result<Option<Bytes>> {
         self.reader.recv().await
     }

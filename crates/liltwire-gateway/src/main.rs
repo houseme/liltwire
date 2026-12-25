@@ -362,6 +362,8 @@ async fn serve(settings: Settings, policies: Policies, path: PathBuf) -> io::Res
                             || next.discovery.is_some() != settings.discovery.is_some() {
                             return Err(invalid("restart to change listeners, limits, watch or TLS paths"));
                         }
+                        // Routes and identities have separate publication paths. Never
+                        // switch routing as a side effect of refreshing trust roots.
                         if rotate {
                             if let Some(config)=fresh.front.as_deref().or(fresh.legacy.as_ref()) {
                                 datagrams.reload(config)?;

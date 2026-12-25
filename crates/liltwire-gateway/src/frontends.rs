@@ -48,7 +48,10 @@ pub(super) fn conflict(a: SocketAddr, b: SocketAddr) -> bool {
 }
 
 impl Ports {
-    /// Check socket conflicts and the TLS identity before binding any endpoints.
+    /// Validate endpoints and load the legacy datagram identity once.
+    /// A shared frontend policy supplies its own identity and forbids raw UDP.
+    /// Returning the parsed configuration avoids reopening files between
+    /// validation and binding.
     pub fn validate(
         &self,
         tcp: SocketAddr,
@@ -117,6 +120,9 @@ fn web_config(addr: SocketAddr, mut tls: rustls::ServerConfig) -> wt::ServerConf
 }
 
 impl SecureDatagrams {
+    /// Prepare HTTP/3 settings before changing either listener. The two
+    /// protocol configurations are installed sequentially on the original
+    /// sockets. Keep overlapping trust roots throughout the transition.
     pub(super) fn reload(&self, tls: &rustls::ServerConfig) -> io::Result<()> {
         let web = self
             .wt
