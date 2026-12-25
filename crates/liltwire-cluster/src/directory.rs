@@ -1,9 +1,15 @@
 //! Synchronous transitions under the coordinator lock. One monotonic timestamp
 //! drives expiry and admission for each request, including a fresh registration.
 
-use super::{Delivery, Failure, Failure::*, Limits, Owner, Reply, Request, Transfer};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use super::{
+    Delivery, DirectorySnapshot, Failure, Failure::*, Limits, Owner, Reply, Request, Transfer,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io,
+};
 use tokio::time::Instant;
+pub(super) mod journal;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct Lease {
@@ -24,6 +30,7 @@ struct Room {
     // numeric node ID must still obtain a fresh epoch through recovery.
     holder: Lease,
     inbox: VecDeque<Delivery>,
+    value: (u64, Vec<u8>),
     // Last accepted sequence for each active source lease.
     seen: BTreeMap<u64, (u64, u64)>,
 }
@@ -34,6 +41,7 @@ impl Room {
             owner,
             holder,
             inbox: VecDeque::new(),
+            value: (0, Vec::new()),
             seen: BTreeMap::new(),
         }
     }
@@ -48,6 +56,10 @@ struct Reservation {
 
 pub(super) struct Directory {
     limits: Limits,
+    sealed: bool,
+    revision: u64,
+    overlay: Option<journal::Overlay>,
+    rejected: u64,
     epoch: u64,
     serial: u64,
     bytes: usize,
@@ -64,6 +76,10 @@ impl Directory {
     pub(super) fn new(limits: Limits) -> Self {
         Self {
             limits,
+            sealed: false,
+            revision: 0,
+            overlay: None,
+            rejected: 0,
             epoch: limits.first_epoch - 1,
             serial: 0,
             bytes: 0,
@@ -73,6 +89,52 @@ impl Directory {
             node_deadlines: BTreeSet::new(),
             transfer_deadlines: BTreeSet::new(),
         }
+    }
+
+    pub(super) fn seal(&mut self, realm: u32) -> io::Result<DirectorySnapshot> {
+        if self.revision != 0 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        self.expire(Instant::now());
+        if !self.pending.is_empty() || self.bytes != 0 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.sealed = true;
+        Ok(DirectorySnapshot {
+            realm,
+            last_epoch: self.epoch,
+            serial: self.serial,
+            owners: self.rooms.values().map(|room| room.owner).collect(),
+        })
+    }
+
+    pub(super) fn install(&mut self, realm: u32, snapshot: &DirectorySnapshot) -> io::Result<()> {
+        // Recovery consumes a fresh epoch for every room, even on the same node.
+        let available = self.limits.last_epoch - self.limits.first_epoch + 1;
+        if realm != snapshot.realm
+            || self.limits.first_epoch <= snapshot.last_epoch
+            || snapshot.owners.len() > self.limits.max_rooms
+            || snapshot.owners.len() as u64 > available
+            || snapshot.serial == u64::MAX
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.serial = snapshot.serial;
+        for &owner in &snapshot.owners {
+            // Lease IDs start at one. Even registering the old node cannot
+            // authorize its previous rooms until an explicit recovery.
+            self.rooms.insert(
+                owner.room,
+                Room::new(
+                    owner,
+                    Lease {
+                        node: owner.node,
+                        id: 0,
+                    },
+                ),
+            );
+        }
+        Ok(())
     }
 
     fn epoch(&mut self) -> Result<u64, Failure> {
@@ -152,6 +214,9 @@ impl Directory {
         deadline: &mut Instant,
         request: Request,
     ) -> Result<Reply, Failure> {
+        if self.sealed {
+            return Err(Expired);
+        }
         let now = Instant::now();
         self.expire(now);
         let Some(caller) = *session else {
@@ -301,8 +366,10 @@ impl Directory {
                 if commit {
                     // The destination already paid for its slot in prepare.
                     // Only a commit replaces the generation's deduplication state.
-                    self.rooms
-                        .insert(t.from.room, Room::new(t.to, pending.target));
+                    let room = self.rooms.get_mut(&t.from.room).unwrap();
+                    room.owner = t.to;
+                    room.holder = pending.target;
+                    room.seen.clear();
                     self.nodes.get_mut(&caller.node).unwrap().used -= 1;
                     return Ok(Reply::Owner(t.to));
                 }
@@ -329,11 +396,14 @@ impl Directory {
                     node: caller.node,
                     epoch: self.epoch()?,
                 };
-                let orphan = self
-                    .rooms
-                    .insert(old.room, Room::new(owner, caller))
-                    .unwrap();
-                self.bytes -= orphan.inbox.iter().map(|d| d.payload.len()).sum::<usize>();
+                let room = self.rooms.get_mut(&old.room).unwrap();
+                room.owner = owner;
+                room.holder = caller;
+                room.seen.clear();
+                if self.revision == 0 {
+                    self.bytes -= room.inbox.iter().map(|d| d.payload.len()).sum::<usize>();
+                    room.inbox.clear();
+                }
                 self.nodes.get_mut(&caller.node).unwrap().used += 1;
                 return Ok(Reply::Owner(owner));
             }
@@ -355,6 +425,7 @@ impl Directory {
                 if room.inbox.len() >= self.limits.messages_per_room
                     || payload.len() > self.limits.max_queued_bytes - self.bytes
                 {
+                    self.rejected = self.rejected.saturating_add(1);
                     return Err(Busy);
                 }
                 let receipt = self.serial()?;
@@ -377,6 +448,24 @@ impl Directory {
                     payload,
                 });
                 return Ok(Reply::Queued(true));
+            }
+            Request::ReadValue(owner) => {
+                if self.revision == 0 {
+                    return Err(Invalid);
+                }
+                let (revision, bytes) = &self.verify(owner, caller)?.value;
+                return Ok(Reply::Value(*revision, bytes.clone()));
+            }
+            Request::WriteValue(owner, expected, bytes) => {
+                if self.revision == 0 || bytes.len() > super::MAX_PAYLOAD {
+                    return Err(Invalid);
+                }
+                if self.verify(owner, caller)?.value.0 != expected {
+                    return Err(Duplicate);
+                }
+                let revision = expected.checked_add(1).ok_or(Exhausted)?;
+                self.rooms.get_mut(&owner.room).unwrap().value = (revision, bytes);
+                return Ok(Reply::Written(revision));
             }
             Request::Poll(owner) => {
                 return Ok(Reply::Message(

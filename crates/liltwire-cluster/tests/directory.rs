@@ -404,3 +404,273 @@ async fn conflicting_network_writers_cannot_both_win() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn seal_requires_drain_and_restore_never_revives_old_leases() -> io::Result<()> {
+    use liltwire_cluster::DirectorySnapshot;
+    let directory = Coordinator::new(Limits::default())?;
+    let mut a = node(&directory, 1, 3).await?;
+    let mut b = node(&directory, 2, 2).await?;
+    let old = a.assign(42).await?;
+    let other = b.assign(3).await?;
+    let transfer = a.prepare(old, 2).await?;
+    assert_eq!(directory.seal().unwrap_err().kind(), WouldBlock);
+    a.abort(transfer).await?;
+    b.send(old, 1, b"settle").await?;
+    assert_eq!(directory.seal().unwrap_err().kind(), WouldBlock);
+    let receipt = a.poll(old).await?.unwrap().receipt;
+    a.ack(old, receipt).await?;
+
+    let snapshot = directory.clone().seal()?;
+    assert_eq!(snapshot.owners(), &[other, old]);
+    assert_eq!(snapshot.last_epoch(), transfer.to.epoch);
+    assert_eq!(a.check(old).await.unwrap_err().kind(), NotConnected);
+    assert_eq!(b.heartbeat().await.unwrap_err().kind(), NotConnected);
+    assert_eq!(
+        node(&directory, 3, 1).await.err().unwrap().kind(),
+        NotConnected
+    );
+    let bytes = snapshot.encode()?;
+    assert_eq!(directory.seal()?.encode()?, bytes);
+    assert!(DirectorySnapshot::decode(&bytes, 1).is_err());
+    for end in 0..bytes.len() {
+        assert!(DirectorySnapshot::decode(&bytes[..end], 2).is_err());
+    }
+    let mut corrupt = bytes.clone();
+    corrupt[5] ^= 1;
+    assert_eq!(
+        DirectorySnapshot::decode(&corrupt, 2).unwrap_err().kind(),
+        InvalidData
+    );
+    let saved = DirectorySnapshot::decode(&bytes, 2)?;
+    let limits = Limits {
+        first_epoch: saved.last_epoch() + 1,
+        ..Default::default()
+    };
+    // A successful startup must leave at least one new epoch per restored room.
+    let short = Limits {
+        last_epoch: limits.first_epoch,
+        ..limits
+    };
+    assert_eq!(
+        Coordinator::restore(short, &saved).err().unwrap().kind(),
+        InvalidInput
+    );
+    assert!(
+        Coordinator::restore(
+            Limits {
+                first_epoch: transfer.to.epoch,
+                ..limits
+            },
+            &saved
+        )
+        .is_err()
+    );
+    assert!(
+        Coordinator::restore(
+            Limits {
+                max_rooms: 1,
+                ..limits
+            },
+            &saved
+        )
+        .is_err()
+    );
+    let replacement = Coordinator::restore(limits, &saved)?;
+    let mut current = node(&replacement, 1, 1).await?;
+    assert_eq!(current.inspect(42).await?, old);
+    assert_eq!(current.lookup(42).await.unwrap_err().kind(), NotConnected);
+    assert_eq!(current.check(old).await.unwrap_err().kind(), NotConnected);
+    assert_eq!(current.assign(42).await.unwrap_err().kind(), AlreadyExists);
+    let new = current.recover(old).await?;
+    assert_eq!(new.epoch, limits.first_epoch);
+    assert_eq!(current.recover(other).await.unwrap_err().kind(), WouldBlock);
+    assert_eq!(
+        current.check(old).await.unwrap_err().kind(),
+        PermissionDenied
+    );
+    current.send(new, 1, b"new").await?;
+    assert!(current.poll(new).await?.unwrap().receipt > receipt);
+    Ok(())
+}
+
+#[test]
+fn valid_checksum_does_not_override_invalid_directory_records() -> io::Result<()> {
+    use liltwire_cluster::{DirectorySnapshot, Owner};
+    let first = Owner {
+        room: 1,
+        node: 2,
+        epoch: 3,
+    };
+    for owners in [
+        vec![first, first],
+        vec![first, Owner { room: 2, ..first }],
+        vec![Owner { node: 0, ..first }],
+        vec![Owner { epoch: 0, ..first }],
+        vec![Owner { epoch: 4, ..first }],
+    ] {
+        let mut data = postcard::to_allocvec(&(*b"LWD1", 0u32, 3u64, 2u64, owners)).unwrap();
+        data.extend_from_slice(blake3::hash(&data).as_bytes());
+        assert_eq!(
+            DirectorySnapshot::decode(&data, 2).unwrap_err().kind(),
+            InvalidData
+        );
+    }
+    let snapshot = Coordinator::new(Limits::default())?.seal()?;
+    let bytes = snapshot.encode()?;
+    assert!(DirectorySnapshot::decode(&bytes, 1)?.owners().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn persistent_directory_survives_an_abrupt_exit() -> io::Result<()> {
+    use liltwire_cluster::OpenMode;
+    if let Some(path) = std::env::var_os("LILTWIRE_CRASH_CHILD") {
+        let directory = Coordinator::persistent(&path, Limits::default(), OpenMode::Create)?;
+        assert!(Coordinator::persistent(&path, Limits::default(), OpenMode::Resume(1)).is_err());
+        let mut a = node(&directory, 1, 4).await?;
+        let mut b = node(&directory, 2, 4).await?;
+        let old = a.assign(10).await?;
+        assert_eq!(a.write_value(old, 0, b"first").await?, 1);
+        assert!(b.write_value(old, 1, b"other").await.is_err());
+        assert!(a.write_value(old, 0, b"late").await.is_err());
+        let t = a.prepare(old, 2).await?;
+        assert!(a.write_value(old, 1, b"frozen").await.is_err());
+        b.ready(t).await?;
+        let moved = a.commit(t).await?;
+        assert!(a.write_value(old, 1, b"stale").await.is_err());
+        assert_eq!(b.write_value(moved, 1, b"confirmed").await?, 2);
+        a.send(moved, 1, b"unacked").await?;
+        let unfinished = a.assign(11).await?;
+        let t = a.prepare(unfinished, 2).await?;
+        b.ready(t).await?;
+        assert_eq!(t.to.epoch, 4);
+        // Exit with open leases and no Drop, seal or graceful-shutdown path.
+        std::process::exit(0);
+    }
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("directory");
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "persistent_directory_survives_an_abrupt_exit"])
+        .env("LILTWIRE_CRASH_CHILD", &path)
+        .status()?;
+    assert!(status.success());
+    assert!(Coordinator::persistent(&path, Limits::default(), OpenMode::Create).is_err());
+    assert!(Coordinator::persistent(&path, Limits::default(), OpenMode::Resume(u64::MAX)).is_err());
+    let directory = Coordinator::persistent(&path, Limits::default(), OpenMode::Resume(1))?;
+    let mut current = node(&directory, 2, 4).await?;
+    let old = current.inspect(10).await?;
+    assert_eq!((old.node, old.epoch), (2, 2));
+    assert_eq!(current.inspect(11).await?.node, 1);
+    assert!(current.write_value(old, 2, b"stale").await.is_err());
+    let fresh = current.recover(old).await?;
+    assert_eq!(fresh.epoch, 5);
+    assert_eq!(current.read_value(fresh).await?, (2, b"confirmed".to_vec()));
+    let delivery = current.poll(fresh).await?.unwrap();
+    assert_eq!(delivery.payload, b"unacked");
+    current.ack(fresh, delivery.receipt).await?;
+    assert!(current.poll(fresh).await?.is_none());
+    assert!(directory.stats()?.revision > 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn incremental_reopen_keeps_only_committed_values_and_unacked_messages() -> io::Result<()> {
+    use liltwire_cluster::OpenMode;
+    if let Some(path) = std::env::var_os("LW_OVERLAY_CHILD") {
+        let d = Coordinator::incremental(&path, Limits::default(), OpenMode::Create)?;
+        let mut client = node(&d, 1, 64).await?;
+        let a = client.assign(1).await?;
+        let b = client.assign(2).await?;
+        client.write_value(a, 0, b"before").await?;
+        client.send(b, 1, b"done").await?;
+        client.send(b, 2, b"pending").await?;
+        let ack = client.poll(b).await?.unwrap();
+        client.ack(b, ack.receipt).await?;
+        client.write_value(a, 1, b"after").await?;
+        assert_eq!(d.stats()?.revision, 9);
+        std::process::exit(0);
+    }
+    let tmp = tempfile::tempdir()?;
+    assert!(
+        std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "incremental_reopen_keeps_only_committed_values_and_unacked_messages"
+            ])
+            .env("LW_OVERLAY_CHILD", tmp.path())
+            .status()?
+            .success()
+    );
+    assert!(Coordinator::persistent(tmp.path(), Limits::default(), OpenMode::Resume(1)).is_err());
+    assert!(Coordinator::incremental(tmp.path(), Limits::default(), OpenMode::Resume(10)).is_err());
+    let d = Coordinator::incremental(tmp.path(), Limits::default(), OpenMode::Resume(9))?;
+    let mut current = node(&d, 1, 64).await?;
+    let a = current.inspect(1).await?;
+    let b = current.inspect(2).await?;
+    let first = current.recover(a).await?;
+    assert!(current.write_value(a, 2, b"stale").await.is_err());
+    assert_eq!(current.read_value(first).await?, (2, b"after".to_vec()));
+    let second = current.recover(b).await?;
+    let head = current.poll(second).await?.unwrap();
+    assert_eq!(&head.payload, b"pending");
+    current.ack(second, head.receipt).await?;
+    assert!(current.poll(second).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn incremental_rollover_and_release_do_not_resurrect_dirty_rooms() -> io::Result<()> {
+    use liltwire::{Role, TcpConfig};
+    use liltwire_cluster::OpenMode;
+    let tmp = tempfile::tempdir()?;
+    let mut revision = 0;
+    for pass in 0..2 {
+        let d = Coordinator::incremental(
+            tmp.path(),
+            Limits::default(),
+            if pass == 0 {
+                OpenMode::Create
+            } else {
+                OpenMode::Resume(revision)
+            },
+        )?;
+        let (a, b) = tokio::io::duplex(65536);
+        let server = TcpSession::from_io(a, TcpConfig::plain(), Role::Server)?;
+        let peer = TcpSession::from_io(b, TcpConfig::plain(), Role::Client)?;
+        let service = d.clone();
+        let task = tokio::spawn(async move { service.serve_as(server, 1).await });
+        let mut c = Client::register(peer, 1, 64).await?;
+        if pass == 0 {
+            let mut owners = vec![];
+            for id in 1..=34 {
+                owners.push(c.assign(id).await?);
+            }
+            for owner in &owners {
+                c.write_value(*owner, 0, &owner.room.to_le_bytes()).await?;
+            }
+            c.release(owners[33]).await?;
+            c.write_value(owners[0], 1, b"new").await?;
+            revision = d.stats()?.revision;
+        } else {
+            assert_eq!(d.owners()?.len(), 33);
+            assert_eq!(c.inspect(34).await.unwrap_err().kind(), NotFound);
+            for room in [1, 2, 32, 33] {
+                let old = c.inspect(room).await?;
+                let holder = c.recover(old).await?;
+                let expected = if room == 1 {
+                    (2, b"new".to_vec())
+                } else {
+                    (1, room.to_le_bytes().to_vec())
+                };
+                assert_eq!(c.read_value(holder).await?, expected);
+            }
+        }
+        drop(c);
+        task.await??;
+    }
+    // An unreadable second head must not silently restore the old base.
+    std::fs::write(tmp.path().join("2.room"), b"bad")?;
+    assert!(Coordinator::incremental(tmp.path(), Limits::default(), OpenMode::Resume(1)).is_err());
+    Ok(())
+}

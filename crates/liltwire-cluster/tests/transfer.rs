@@ -244,3 +244,43 @@ async fn loss_of_node_requires_a_new_epoch_and_an_authoritative_head() -> io::Re
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn planned_restart_reopens_directory_and_game_before_reactivating() -> io::Result<()> {
+    use liltwire_cluster::DirectorySnapshot;
+    let tmp = tempfile::tempdir()?;
+    let original = Coordinator::new(Limits::default())?;
+    let mut first = node(&original, 1).await?;
+    let owner = first.assign(8).await?;
+    let store = SnapshotStore::open(tmp.path(), LIMIT)?;
+    store.save(&snapshot(owner, 31))?;
+    let sealed = original.seal()?;
+    let path = tmp.path().join("directory");
+    std::fs::write(&path, sealed.encode()?)?;
+    drop((first, original, store, sealed));
+
+    let limits = Limits {
+        first_epoch: 1000,
+        ..Default::default()
+    };
+    let saved = DirectorySnapshot::decode(&std::fs::read(path)?, limits.max_rooms)?;
+    let directory = Coordinator::restore(limits, &saved)?;
+    let mut next = node(&directory, 1).await?;
+    let store = SnapshotStore::open(tmp.path(), LIMIT)?;
+    let config = RoomConfig::default();
+    assert!(
+        transfer::recover_expired(&mut next, &store, owner, 32, config, Match::decode)
+            .await
+            .is_err()
+    );
+    assert!(next.lookup(8).await.is_err());
+    let staged =
+        transfer::recover_expired(&mut next, &store, owner, 31, config, Match::decode).await?;
+    assert_eq!(staged.owner().epoch, 1000);
+    assert_eq!(store.load(8)?.unwrap().epoch, 1000);
+    let (room, mut task) = staged.start(&mut next).await?;
+    assert_eq!(room.subscribe().latest().tick, 31);
+    room.try_send((17, 1)).unwrap();
+    assert_eq!(room.freeze(&mut task).await?.game().members[0], (17, 1, 1));
+    Ok(())
+}

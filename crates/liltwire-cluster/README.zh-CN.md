@@ -2,7 +2,7 @@
 
 [English](README.md) · [项目首页](../../README.zh-CN.md) · [Workspace](../../README.md)
 
-在多个 World 节点间调度房间、迁移整局游戏，并向当前房间所有者投递有界消息。每个目录由一个驻留内存的协调器管理。游戏宿主负责运行模拟、验证服务身份、续租，并在外部系统提交写入时核对归属。
+在多个 World 节点间调度房间、迁移整局游戏，并向当前房间所有者投递有界消息。每个目录由单个协调器管理，默认驻留内存，也可启用本地持久化。游戏宿主负责运行模拟、验证服务身份、续租，并在外部系统提交写入时核对归属。
 
 ## 运行示例
 
@@ -76,7 +76,7 @@ async fn consume_one(
 }
 ```
 
-未确认消息会阻止正常迁移和释放。撤销迁移保留原序号历史。提交后目标房间使用新代次和空信箱。过期接管会丢弃旧代次未确认的消息，必须跨越这些状态变更保留的事件需要独立的持久化日志。
+未确认消息会阻止正常迁移和释放。撤销迁移保留原序号历史。提交后目标房间使用新代次和空信箱。内存模式在过期接管时丢弃旧代次未确认消息。持久模式保留未确认投递，但发送者换租约后仍需按业务号去重。
 
 ## 整房迁移与恢复
 
@@ -114,7 +114,37 @@ cargo +stable run --locked --release -p liltwire-cluster --example directory_loa
 | `TimedOut` / 意外断开 | 取消或超时会使客户端失效，发起下一次写操作前核对上一次操作的结果 |
 | `StorageFull` | 代次区间或内部序号空间耗尽时停止分配，禁止回绕复用 |
 
-协调器重启会丢失内存目录和信箱。恢复写入前，隔离旧协调器，分配不与历史重叠的代次区间，从可信外部记录重建归属。本 crate 未提供多副本共识、自动主从切换或跨租约去重。
+### 持久目录与异常恢复
+
+使用 [Coordinator::persistent](src/directory/journal.rs) 或 `Realm::persistent`，在阻塞线程上打开可信独占目录。首次选 `OpenMode::Create`，重启选 `OpenMode::Resume(min_revision)`。最低可信修订号应由独立记录提供。持久模式不使用 `seal`，无法打开最新数据时保持停写。禁止自动创建替代目录或强行回退上一份文件。
+
+目录在应答前同步包含房间归属、序号水位、信箱和房间值的完整记录。崩溃后所有租约到期，未提交的迁移自动撤销，已分配的代次仍被消耗。重新注册后核对 `owners()` 和 `inspect`，再调用 `recover`。同一房间的 `write_value(owner, expected, bytes)` 检查所有者、在场租约和版本，限 16 KiB，随房间释放而删除。更大的存档请使用 [RoomArchive](../liltwire-app/src/recovery.rs)，为其独占该房间值。其他外部业务写入仍需独立隔离。
+
+默认的 `persistent` 格式每次持久变更都会重写整份有界目录。多机仲裁、磁盘掉电保证和高频写入吞吐应在部署环境单独验收。见[异常退出测试](tests/directory.rs)和[提交前后测试](src/directory/journal.rs)。
+
+### 可选增量模式
+
+热点房间的值或信箱频繁变化时，可在**全新专用目录**调用 `Coordinator::incremental(path, limits, OpenMode::Create)` 或 `Realm::incremental`。重启用同一入口和 `OpenMode::Resume(min_revision)`。全量和增量两种格式互不兼容，禁止用空目录代替故障目录。既有实例保持原模式，切换前离线核对并迁移业务状态。
+
+完整归属、代次和信箱保存在基础快照。写入房间值、入队及确认只替换上次基础快照以来发生变化的房间集合。集合超过 32 个房间，或者注册、分配、迁移预留、提交、释放、接管时，写入新的基础快照。旧增量按修订号失效。每次持久变更在确认前同步。任何一个当前文件缺失、损坏、低于可信修订号或与基础快照不匹配都会阻止恢复。停写后将整个目录作为一组备份。
+
+[基准程序](examples/durable_load.rs) 使用临时目录，预热 10 次，每组测量 100 次写入，最后重开并核对目录修订号、房间数和信箱字节。输出的 `head_bytes` 是本次写入对应的快照文件长度。磁盘实际写入量还受同步和文件系统行为影响。
+
+```sh
+cargo +stable build --locked --release -p liltwire-cluster --example durable_load
+target/release/examples/durable_load full
+target/release/examples/durable_load incremental
+```
+
+### 计划重启
+
+1. 停止准入、投递和迁移。排空信箱、核对迁移结果，冻结房间并保存权威状态、最低 tick 与归属。保持旧写入者停写。
+2. 调用 `Coordinator::seal()` 或 `Realm::seal()`。未确认消息或有效预留使封存返回 `WouldBlock`。成功后所有克隆和已有连接永久停止受理目录操作。可重复取回相同快照。
+3. 调用 [DirectorySnapshot::encode](src/snapshot.rs)，将完整字节和对应的存档版本原子发布到可信存储。写入失败时保持停服并重试。快照只含区服、归属、代次和序号水位。校验和可检测内容损坏，无法识别历史快照回退。
+4. 隔离旧协调器，确认读到最新快照。限制读取大小后调用 `DirectorySnapshot::decode(&bytes, limits.max_rooms)`。从可信分配器取得不重叠的新代次区间，`first_epoch` 必须大于 `snapshot.last_epoch()`，撤销的迁移也消耗代次。预留的代次数至少覆盖全部存量房间，完成接管后再开新房。
+5. 调用 `Coordinator::restore(limits, &snapshot)`，或 `Realm::restore(id, limits, nodes, &snapshot)`。区服和原节点必须匹配。重新注册节点，按 `snapshot.owners()` 逐房核对 `inspect` 结果。此时旧租约全部失效，按[存档恢复测试](tests/transfer.rs)使用 `recover_expired` 和 `Staged::start`，确认归属后开放流量。
+
+意外宕机会丢失未封存的内存目录和信箱。旧快照不能证明当时的最新归属。本 crate 未提供多副本共识、自动主从切换或跨租约去重。
 
 [目录](tests/directory.rs)、[区服](tests/realm.rs) 和[迁移](tests/transfer.rs) 测试使用 Rust、回环套接字、虚拟时间和临时存储。可以运行完整套件，也可按测试目标单独运行。
 

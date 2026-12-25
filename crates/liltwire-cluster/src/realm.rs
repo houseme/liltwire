@@ -15,8 +15,8 @@
 //! and fencing external writes remain the responsibility of the host.
 
 use super::{
-    Client, Coordinator, Delivery, Limits, MAX_PACKET, Owner, RPC_TIMEOUT, Request, Transfer,
-    VERSION, recv, send,
+    Client, Coordinator, Delivery, DirectorySnapshot, Limits, MAX_PACKET, Owner, RPC_TIMEOUT,
+    Request, Transfer, VERSION, recv, send,
 };
 use liltwire::TcpSession;
 use serde::{Deserialize, Serialize};
@@ -87,6 +87,57 @@ pub struct Realm {
 }
 
 impl Realm {
+    /// Open an exclusive persistent realm. Retain all historical owner IDs in
+    /// the roster until their rooms have been reconciled. This performs blocking I/O.
+    pub fn persistent(
+        id: u32,
+        limits: Limits,
+        nodes: impl IntoIterator<Item = WorldNode>,
+        path: impl AsRef<std::path::Path>,
+        mode: super::OpenMode,
+    ) -> io::Result<Self> {
+        Self::new(id, limits, nodes)?.with_journal(path.as_ref(), mode, false)
+    }
+
+    /// Open a persistent realm with the bounded [Coordinator::incremental] format.
+    pub fn incremental(
+        id: u32,
+        limits: Limits,
+        nodes: impl IntoIterator<Item = WorldNode>,
+        path: impl AsRef<std::path::Path>,
+        mode: super::OpenMode,
+    ) -> io::Result<Self> {
+        Self::new(id, limits, nodes)?.with_journal(path.as_ref(), mode, true)
+    }
+
+    fn with_journal(
+        mut self,
+        path: &std::path::Path,
+        mode: super::OpenMode,
+        incremental: bool,
+    ) -> io::Result<Self> {
+        let id = self.id;
+        self.directory = self.directory.with_journal(path, id, mode, incremental)?;
+        if self.directory.owners()?.iter().any(|owner| {
+            !scoped(id, owner.room)
+                || !scoped(id, owner.node)
+                || !self.nodes.contains_key(&(owner.node as u32))
+        }) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(self)
+    }
+
+    /// Enumerate the realm's global ownership records for recovery.
+    pub fn owners(&self) -> io::Result<Vec<Owner>> {
+        self.directory.owners()
+    }
+
+    /// Aggregate directory metrics for this realm.
+    pub fn stats(&self) -> io::Result<super::DirectoryStats> {
+        self.directory.stats()
+    }
+
     /// Validate the node roster and ensure it fits in one bounded registration frame.
     ///
     /// # Errors
@@ -127,6 +178,32 @@ impl Realm {
             nodes: Arc::new(roster),
             directory: Coordinator::new(limits)?,
         })
+    }
+
+    /// Permanently stop this realm after draining it. See [Coordinator::seal].
+    pub fn seal(&self) -> io::Result<DirectorySnapshot> {
+        self.directory.lock()?.seal(self.id)
+    }
+
+    /// Rebuild expired assignments from the latest trusted snapshot of this realm.
+    /// Keep every previous owner's node ID in the roster for reconciliation.
+    /// The fencing and epoch requirements of [Coordinator::restore] also apply.
+    pub fn restore(
+        id: u32,
+        limits: Limits,
+        nodes: impl IntoIterator<Item = WorldNode>,
+        snapshot: &DirectorySnapshot,
+    ) -> io::Result<Self> {
+        let realm = Self::new(id, limits, nodes)?;
+        if snapshot.owners().iter().any(|owner| {
+            !scoped(id, owner.room)
+                || !scoped(id, owner.node)
+                || !realm.nodes.contains_key(&(owner.node as u32))
+        }) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        realm.directory.lock()?.install(id, snapshot)?;
+        Ok(realm)
     }
 
     /// Use an already authenticated channel. The caller cannot change its
@@ -259,7 +336,7 @@ impl WorldClient {
     }
 
     /// Claim an expired owner after reconciling its game state. As with
-    /// [Client::recover], unacknowledged messages in the stale epoch are lost.
+    /// [Client::recover], only persistent mode retains pending deliveries.
     pub async fn recover(&mut self, route: &Route) -> io::Result<Route> {
         let owner = self.client.recover(self.validate(route)?).await?;
         self.route(owner)

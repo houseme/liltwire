@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [Workspace](../../README.md) · [项目首页](../../README.zh-CN.md)
 
-Schedule multiplayer rooms across World nodes, move a complete match between servers and deliver bounded messages to its current owner. Each directory has a single in-memory authority. The host runs the game, authenticates peers, renews leases and checks ownership when writing to external systems.
+Schedule multiplayer rooms across World nodes, move a complete match between servers and deliver bounded messages to its current owner. Each directory has a single authority with optional local persistence. The host runs the game, authenticates peers, renews leases and checks ownership when writing to external systems.
 
 ## Run the examples
 
@@ -76,7 +76,7 @@ async fn consume_one(
 }
 ```
 
-Unacknowledged mail blocks normal transfer and release. An abort preserves sequence history. A commit creates a new destination epoch with an empty mailbox. Recovering an expired room discards old unacknowledged deliveries. Use a separate durable log when events must survive these transitions.
+Unacknowledged mail blocks normal transfer and release. An abort preserves sequence history. A commit creates a new destination epoch with an empty mailbox. Memory-only recovery discards unacknowledged deliveries. Persistent recovery retains them. Deduplicate by business ID across leases.
 
 ## Transfer and recovery
 
@@ -114,7 +114,29 @@ cargo +stable run --locked --release -p liltwire-cluster --example directory_loa
 | `TimedOut` / unexpected disconnect | A cancelled or timed-out RPC invalidates the client. Reconcile the result before issuing another mutation |
 | `StorageFull` | Stop allocating when the epoch range or serial space is exhausted. Never wrap identifiers |
 
-A coordinator restart loses directory state and mailboxes. Isolate the previous authority, allocate a disjoint epoch range and reconstruct ownership from trusted external records before allowing writes. The crate provides no replica consensus, automatic failover or cross-lease deduplication.
+### Persistent directory
+
+Open [Coordinator::persistent](src/directory/journal.rs) or `Realm::persistent` on a blocking thread with a dedicated trusted directory. Use `OpenMode::Create` once and `OpenMode::Resume(min_revision)` with an independent trusted revision floor on restart. Persistent directories reject `seal`. Stop on a missing, stale or damaged head.
+
+The original persistent format syncs the entire bounded directory before replying. Uncommitted transfers abort on reopen and their allocated epochs stay consumed. All leases expire. Register, compare `owners()` with `inspect`, then recover. Use `write_value(owner, expected, bytes)` for one lease-fenced value of up to 16 KiB per room. Release deletes this value. For larger snapshots reserve it for [RoomArchive](../liltwire-app/src/recovery.rs). Fence unrelated external effects separately. Validate disk durability and throughput in the deployment environment. The local lock grants no cross-host quorum.
+
+### Optional incremental mode
+
+Use `Coordinator::incremental` or `Realm::incremental` with a fresh dedicated directory. Reopen through the same API with `OpenMode::Resume(min_revision)`. Full and incremental formats are distinct. Keep existing deployments on the original API until an offline migration has been reconciled.
+
+Room value writes, sends and acknowledgements replace a single overlay containing the rooms changed since the last full checkpoint. A 33rd dirty room or an ownership or registration change publishes a new full checkpoint. An older overlay becomes obsolete. Both heads must exist, with valid checksums and a matching base for newer deltas. Retain an independent trusted minimum revision and back up the complete quiesced directory.
+
+Run `cargo +stable run --locked --release -p liltwire-cluster --example durable_load -- incremental`, then repeat with `full`. The [benchmark](examples/durable_load.rs) measures 100 writes after warmup and verifies reopen. The reported file length excludes filesystem write amplification.
+
+### Planned restart
+
+1. Stop admissions, sends and migrations. Drain deliveries, resolve transfers, freeze rooms and save their authoritative state, minimum tick and owner. Keep old writers quiescent.
+2. Call `Coordinator::seal()` or `Realm::seal()`. Unacknowledged mail or live reservations return `WouldBlock`. Success permanently fences all clones and existing connections at the directory. Repeating the call returns the same snapshot.
+3. Atomically publish [DirectorySnapshot::encode](src/snapshot.rs) bytes and the matching checkpoint versions in trusted storage. Stay offline and retry on write failure. The snapshot carries only the realm, owners, epoch and serial watermarks. The checksum detects damage. The host must detect rollback.
+4. Isolate the old authority, verify freshness, bound the read and call `DirectorySnapshot::decode(&bytes, limits.max_rooms)`. Allocate a fresh disjoint range with `first_epoch` above `snapshot.last_epoch()`. Aborted migrations consume epochs too. Allow at least one epoch per restored room and finish recovery before scheduling new rooms.
+5. Call `Coordinator::restore(limits, &snapshot)` or `Realm::restore(id, limits, nodes, &snapshot)`. Keep the same realm and previous owner IDs. Register new nodes and compare `snapshot.owners()` with `inspect`. All old leases have expired. Use `recover_expired` and `Staged::start` as in the [checkpoint test](tests/transfer.rs) before opening traffic.
+
+A crash loses unsealed state and mailboxes. Earlier snapshots cannot establish the latest owner. The crate provides no replica consensus, automatic failover or cross-lease deduplication.
 
 The [directory](tests/directory.rs), [realm](tests/realm.rs) and [transfer](tests/transfer.rs) tests use Rust, loopback sockets, virtual time and temporary stores. Run the full suite or select an individual test target.
 

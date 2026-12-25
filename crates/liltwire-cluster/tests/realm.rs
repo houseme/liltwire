@@ -252,3 +252,55 @@ async fn expired_owner_is_unroutable_until_explicit_recovery() -> io::Result<()>
     );
     b.check(&restored).await
 }
+
+#[tokio::test]
+async fn sealed_roster_must_restore_with_the_same_scope_and_known_owners() -> io::Result<()> {
+    let realm = Realm::new(7, Limits::default(), [world(1, 2)])?;
+    let mut old = node(&realm, 7, 1).await?;
+    let route = old.assign(42).await?;
+    let snapshot = realm.seal()?;
+    let limits = Limits {
+        first_epoch: 100,
+        ..Default::default()
+    };
+    assert!(liltwire_cluster::Coordinator::restore(limits, &snapshot).is_err());
+    assert!(Realm::restore(8, limits, [world(1, 2)], &snapshot).is_err());
+    assert!(Realm::restore(7, limits, [world(2, 2)], &snapshot).is_err());
+    let fresh = Realm::restore(7, limits, [world(1, 2), world(2, 2)], &snapshot)?;
+    let mut current = node(&fresh, 7, 2).await?;
+    assert_eq!(current.inspect(42).await?, route);
+    let replacement = current.recover(&route).await?;
+    assert_eq!((replacement.epoch, replacement.node), (100, 2));
+    current.check(&replacement).await
+}
+
+#[tokio::test]
+async fn incremental_realm_keeps_scope_and_fences_reused_node_ids() -> io::Result<()> {
+    use liltwire_cluster::OpenMode;
+    let tmp = tempfile::tempdir()?;
+    let open =
+        |id, mode| Realm::incremental(id, Limits::default(), [world(1, 3)], tmp.path(), mode);
+    let r = open(7, OpenMode::Create)?;
+    let (client, server) = link().await?;
+    let service = r.clone();
+    let task = tokio::spawn(async move { service.serve_as(server, 1).await });
+    let mut c = WorldClient::register(client, 7, 1).await?;
+    let route = c.assign(5).await?;
+    c.client_mut()
+        .write_value(route.owner(), 0, b"state")
+        .await?;
+    let at = r.stats()?.revision;
+    drop(c);
+    task.await??;
+    drop(r);
+    assert!(open(8, OpenMode::Resume(at)).is_err());
+    let restored = open(7, OpenMode::Resume(at))?;
+    let mut fresh = node(&restored, 7, 1).await?;
+    assert!(fresh.check(&route).await.is_err());
+    let assignment = fresh.recover(&route).await?;
+    assert_eq!(
+        fresh.client_mut().read_value(assignment.owner()).await?,
+        (1, b"state".to_vec())
+    );
+    Ok(())
+}

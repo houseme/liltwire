@@ -7,9 +7,12 @@
 //! Stop issuing writes on heartbeat failure and check the exact epoch at each
 //! external write boundary. The coordinator fences its own operations only.
 //!
-//! State is in memory. This is not a consensus protocol or a durable queue.
-//! A coordinator restart requires quiescing the old authority and using a new
-//! non-overlapping epoch range from the host before restoring authoritative state.
+//! [Coordinator::new] uses memory. [Coordinator::persistent] syncs ownership,
+//! inboxes and a bounded room value before replying. Both use a single authority.
+//! Fence the old process before restarting. For memory-only snapshots supply
+//! a fresh disjoint epoch range. Persistent mode resumes the saved watermark.
+//! For a planned restart, drain traffic and persist [Coordinator::seal]'s
+//! snapshot alongside the corresponding authoritative room checkpoints.
 //! Never start a second independent coordinator for the same live rooms.
 //!
 //! Choose [realm::Realm] for isolated World rosters and gateway backend names.
@@ -20,13 +23,16 @@ use liltwire::{Policy, TcpSession};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, ErrorKind},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 use tokio::time::{Instant, timeout};
 
 mod directory;
+pub use directory::journal::{DirectoryStats, OpenMode};
 pub mod realm;
+mod snapshot;
+pub use snapshot::DirectorySnapshot;
 pub mod transfer;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -130,6 +136,8 @@ enum Request {
     Poll(Owner),
     Ack(Owner, u64),
     ValidateTransfer(Transfer),
+    ReadValue(Owner),
+    WriteValue(Owner, u64, Vec<u8>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -139,6 +147,8 @@ enum Reply {
     Transfer(Transfer),
     Queued(bool),
     Message(Option<Delivery>),
+    Value(u64, Vec<u8>),
+    Written(u64),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -192,7 +202,10 @@ async fn recv<T: serde::de::DeserializeOwned>(stream: &mut TcpSession) -> io::Re
 /// All clones serialize changes against the same directory. No network I/O
 /// occurs while its mutex is held.
 #[derive(Clone)]
-pub struct Coordinator(Arc<Mutex<directory::Directory>>);
+pub struct Coordinator(
+    Arc<Mutex<directory::Directory>>,
+    Option<Arc<directory::journal::Journal>>,
+);
 
 impl Coordinator {
     /// Create an independent in-memory authority after validating capacities and deadline ranges.
@@ -213,9 +226,39 @@ impl Coordinator {
         {
             return Err(ErrorKind::InvalidInput.into());
         }
-        Ok(Self(Arc::new(Mutex::new(directory::Directory::new(
-            limits,
-        )))))
+        Ok(Self(
+            Arc::new(Mutex::new(directory::Directory::new(limits))),
+            None,
+        ))
+    }
+
+    /// Permanently stop all memory-only clones and take a snapshot for a planned restart.
+    /// Persistent coordinators return [ErrorKind::Unsupported] and use their own head.
+    ///
+    /// Quiesce external writers and save their checkpoints first. Outstanding
+    /// deliveries or transfers return [ErrorKind::WouldBlock] without sealing.
+    /// On success even existing connections lose their authority. Retrying
+    /// after a failed snapshot write yields the same state.
+    pub fn seal(&self) -> io::Result<DirectorySnapshot> {
+        self.lock()?.seal(0)
+    }
+
+    fn lock(&self) -> io::Result<MutexGuard<'_, directory::Directory>> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("directory poisoned"))
+    }
+
+    /// Rebuild a standalone directory with all owners expired and no live leases.
+    ///
+    /// Use only the latest trusted snapshot, after fencing the previous authority.
+    /// Supply a fresh range starting above [DirectorySnapshot::last_epoch]
+    /// with at least one new epoch per room. Recover before assigning new rooms.
+    /// Reconcile each checkpoint with [transfer::recover_expired] before use.
+    pub fn restore(limits: Limits, snapshot: &DirectorySnapshot) -> io::Result<Self> {
+        let directory = Self::new(limits)?;
+        directory.lock()?.install(0, snapshot)?;
+        Ok(directory)
     }
 
     /// Trusted test networks only. The connection declares its own node ID.
@@ -243,13 +286,31 @@ impl Coordinator {
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(()),
                 other => other?,
             };
-            let result = if allow(&request) {
-                self.0
-                    .lock()
-                    .map_err(|_| io::Error::other("directory poisoned"))?
-                    .apply(expected, &mut lease, &mut deadline, request)
-            } else {
+            let result = if !allow(&request) {
                 Err(Failure::Stale)
+            } else if let Some(journal) = self.1.clone() {
+                let coordinator = self.clone();
+                // Never block a runtime worker behind a disk sync. Cancellation
+                // can lose the reply, but cannot detach the sync from the change.
+                let (out, next, at) = tokio::task::spawn_blocking(move || {
+                    let mut directory = coordinator.lock()?;
+                    let out = directory.commit_request(
+                        &journal,
+                        expected,
+                        &mut lease,
+                        &mut deadline,
+                        request,
+                    )?;
+                    io::Result::Ok((out, lease, deadline))
+                })
+                .await
+                .map_err(io::Error::other)??;
+                lease = next;
+                deadline = at;
+                out
+            } else {
+                self.lock()?
+                    .apply(expected, &mut lease, &mut deadline, request)
             };
             send(&mut stream, result)?;
             if lease.is_none() {
@@ -267,6 +328,34 @@ impl Coordinator {
 pub struct Client(Option<TcpSession>);
 
 impl Client {
+    /// Read the persistent value of the exact room lease. Revision zero is empty.
+    pub async fn read_value(&mut self, owner: Owner) -> io::Result<(u64, Vec<u8>)> {
+        match self.call(Request::ReadValue(owner)).await? {
+            Reply::Value(revision, value) => Ok((revision, value)),
+            _ => Err(ErrorKind::InvalidData.into()),
+        }
+    }
+
+    /// Compare and replace a room value at the same serialization point as
+    /// ownership changes. Requires a persistent coordinator. Reconcile a lost
+    /// reply by reading the revision and content. Release deletes this value.
+    pub async fn write_value(
+        &mut self,
+        owner: Owner,
+        expected: u64,
+        value: &[u8],
+    ) -> io::Result<u64> {
+        if value.len() > MAX_PAYLOAD {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        match self
+            .call(Request::WriteValue(owner, expected, value.to_vec()))
+            .await?
+        {
+            Reply::Written(revision) => Ok(revision),
+            _ => Err(ErrorKind::InvalidData.into()),
+        }
+    }
     /// Bind this connection to a nonzero node ID and its number of room slots.
     pub async fn register(stream: TcpSession, node: u64, capacity: u32) -> io::Result<Self> {
         let mut this = Self(Some(stream));
@@ -361,7 +450,8 @@ impl Client {
     }
 
     /// Explicitly claim an expired room on this node after host recovery.
-    /// Unacknowledged deliveries for the expired epoch are discarded.
+    /// Memory-only recovery discards unacknowledged deliveries. Persistent
+    /// recovery retains them for idempotent processing by the new holder.
     pub async fn recover(&mut self, expired: Owner) -> io::Result<Owner> {
         self.owner(Request::Recover(expired)).await
     }
