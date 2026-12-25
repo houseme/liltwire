@@ -71,7 +71,7 @@ liltwire-scheduler = { workspace = true, optional = true }
 liltwire-flags = { workspace = true, optional = true }
 liltwire-analytics = { workspace = true, optional = true }
 liltwire-api = { workspace = true, optional = true }
-liltwire = { workspace = true, features = ["tcp"] }
+liltwire = { workspace = true, features = ["tcp", "tls"] }
 liltwire-adapters = { workspace = true, optional = true }
 liltwire-cluster.workspace = true
 liltwire-game.workspace = true
@@ -91,6 +91,7 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+rcgen = { workspace = true, features = ["pem"] }
 liltwire-protocol.workspace = true
 sqlx.workspace = true
 async-trait.workspace = true

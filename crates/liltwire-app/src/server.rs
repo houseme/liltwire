@@ -121,6 +121,7 @@ pub struct Server {
     capacity_metrics: Option<crate::capacity::CapacityMetrics>,
     listener: TcpListener,
     admin: tokio::net::TcpListener,
+    admin_tls: Option<admin::AdminTls>,
     service: Service,
     discovery: Option<Discovery>,
     #[cfg(feature = "adapters")]
@@ -132,6 +133,23 @@ pub struct Server {
 }
 
 impl Server {
+    /// Require TLS on the main socket of a monolith, Gateway or World. Set
+    /// client_ca in the policy for mandatory mTLS. Load before serving.
+    pub fn with_tls(mut self, policy: &liltwire_gateway::tls::ServerTls) -> io::Result<Self> {
+        let limit = std::num::NonZeroUsize::new(self.capacity.min(64))
+            .ok_or_else(|| invalid("invalid TLS capacity"))?;
+        self.listener
+            .set_tls(Arc::new(policy.build()?), limit, DEADLINE)?;
+        Ok(self)
+    }
+
+    /// Protect the separate loopback diagnostics server using a dedicated
+    /// server identity and mandatory client certificate verification.
+    pub fn with_admin_tls(mut self, policy: &liltwire_gateway::tls::ServerTls) -> io::Result<Self> {
+        self.admin_tls = Some(admin::AdminTls::new(policy)?);
+        Ok(self)
+    }
+
     /// Add a pre-sampled capacity snapshot to the existing metrics listener.
     #[cfg(feature = "adapters")]
     pub fn with_capacity_metrics(mut self, metrics: crate::capacity::CapacityMetrics) -> Self {
@@ -270,7 +288,7 @@ impl Server {
     }
 
     /// Configure verified upstream TLS for probes, admission and handoff.
-    /// Serve the World using a TLS listener and [World::serve_backend].
+    /// Configure the World with [Self::with_tls] or use a TLS listener and [World::serve_backend].
     pub fn with_backend_tls(self, client: liltwire::tls::TlsClient) -> io::Result<Self> {
         let Service::Gateway(gateway) = &self.service else {
             return Err(invalid("upstream TLS requires a gateway"));
@@ -352,6 +370,7 @@ impl Server {
             #[cfg(feature = "adapters")]
             capacity_metrics: None,
             admin,
+            admin_tls: None,
             service,
             discovery: None,
             #[cfg(feature = "adapters")]
@@ -428,8 +447,9 @@ impl Server {
         let service = self.service.clone();
         let stats = self.service.clone();
         let readiness = Arc::new(self.readiness);
-        let admin = admin::serve(
+        let admin = admin::serve_with_policy(
             self.admin,
+            self.admin_tls,
             move || {
                 let revision = check.load(Relaxed);
                 revision != 0
@@ -539,6 +559,13 @@ impl Server {
                 accepted=self.listener.accept_with_addr(), if !registering && connections.len()<self.capacity=>{
                     let (stream, _peer)=match accepted {
                         Ok(stream)=>stream,
+                        Err(e) if self.listener.requires_tls()=>{
+                            tracing::debug!(kind=?e.kind(),"TLS connection rejected");
+                            if !matches!(e.kind(),ErrorKind::InvalidData|ErrorKind::UnexpectedEof|ErrorKind::TimedOut|ErrorKind::ConnectionReset){
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                            continue;
+                        }
                         Err(e)=>break Err(e),
                     };
                     let service=self.service.clone();
