@@ -121,6 +121,88 @@ async fn reopen_after_credit_before_delivery() -> io::Result<()> {
     finish(open().await?).await
 }
 
+#[cfg(feature = "ops")]
+#[tokio::test]
+async fn audited_replays_reserve_the_operator_request_before_dispatch() -> io::Result<()> {
+    use liltwire_app::{
+        adapters::outbox::OutboxEvent,
+        ops::{OperatorIdentity, Permission},
+        repair::{ReplayBook, ReplayStatus},
+    };
+    use std::{sync::Arc, time::Duration};
+    let q = Arc::new(MemoryOutbox::new());
+    let event = OutboxEvent::new("shop.delivered", vec![7])?;
+    let id = event.id;
+    q.append(event).await?;
+    let lease = q.claim("worker", Duration::from_secs(1)).await?.unwrap();
+    q.dead_letter(&lease).await?;
+    let store = Store::memory();
+    let audit = ReplayBook::new(store.clone(), q.clone(), "delivery")?;
+    let admin = OperatorIdentity {
+        id: 9,
+        permission: Permission::Admin,
+    };
+    assert!(
+        audit
+            .replay(
+                OperatorIdentity {
+                    permission: Permission::Support,
+                    ..admin
+                },
+                7,
+                id,
+                20
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        audit.replay(admin, 7, id, 20).await?,
+        ReplayStatus::Replayed
+    );
+    let lease = q.claim("worker", Duration::from_secs(1)).await?.unwrap();
+    q.dead_letter(&lease).await?;
+    let restarted = ReplayBook::new(store.clone(), q.clone(), "delivery")?;
+    assert_eq!(
+        restarted.replay(admin, 7, id, 21).await?,
+        ReplayStatus::Replayed
+    );
+    assert_eq!(q.stats().await?.dead, 1);
+    assert_eq!(restarted.history(admin, 0, 10).await?[0].operator, 9);
+    assert_eq!(restarted.replayed().await?, 1);
+    // Simulate a crash immediately after recording the next replay intent.
+    use liltwire_app::repair::ReplayRecord;
+    store
+        .update(
+            "repair:v1:delivery",
+            |log: &mut std::collections::BTreeMap<u64, ReplayRecord>| {
+                log.insert(
+                    8,
+                    ReplayRecord {
+                        request: 8,
+                        operator: 9,
+                        event: id,
+                        at: 22,
+                        status: ReplayStatus::Pending,
+                    },
+                );
+                Ok(())
+            },
+        )
+        .await?;
+    assert!(restarted.replay(admin, 9, id, 23).await.is_err());
+    assert!(restarted.resolve(admin, 8, 42).await.is_err());
+    let reviewer = OperatorIdentity { id: 10, ..admin };
+    assert!(restarted.resolve(reviewer, 8, 42).await?);
+    assert!(!restarted.resolve(reviewer, 8, 42).await?);
+    assert_eq!(q.stats().await?.dead, 1);
+    assert_eq!(
+        restarted.replay(admin, 9, id, 25).await?,
+        ReplayStatus::Replayed
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn terminal_archive_keeps_receipts_and_all_three_uniqueness_checks() -> io::Result<()> {
     let store = Store::memory();
