@@ -186,7 +186,7 @@ pub async fn run(monolith: bool) -> io::Result<()> {
     let result = server
         .run_until(async {
             tokio::select! {
-                signal = tokio::signal::ctrl_c() => signal,
+                signal = liltwire_app::gateway::shutdown_signal() => signal,
                 outcome = rules.watch("rules.toml", Duration::from_secs(1), |change| match change {
                     Ok(revision)=>tracing::info!("applied rules revision {revision}"),
                     Err(error)=>tracing::warn!(kind=?error.kind(), "rules unchanged"),

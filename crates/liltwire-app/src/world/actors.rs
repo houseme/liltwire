@@ -108,7 +108,7 @@ impl World {
 
     /// Started and all required actors running. This does not reserve capacity.
     pub fn is_ready(&self) -> bool {
-        self.is_running() && self.actors_ready()
+        self.is_running() && !self.admissions_closed() && self.actors_ready()
     }
 
     pub(super) fn actors_ready(&self) -> bool {

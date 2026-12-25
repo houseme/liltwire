@@ -607,3 +607,67 @@ async fn supervised_actor_affects_world_and_gateway_readiness_and_fails_closed()
     stop.send(()).unwrap();
     gateway_task.await?
 }
+
+#[tokio::test]
+async fn drain_closes_pending_login_but_an_authenticated_session_can_finish() -> io::Result<()> {
+    let w = world();
+    let server = Server::monolith(&config(), w.clone()).await?;
+    let addr = server.local_addr()?;
+    let admin = server.admin_addr()?;
+    let (stop, task) = run(server);
+    let mut existing = Client::login(Tcp::connect(addr, TcpConfig::plain()).await?, b"one").await?;
+    let mut events = w.subscribe_sessions();
+    let mut pending = Tcp::connect(addr, TcpConfig::plain()).await?;
+    let connected = timeout(Duration::from_secs(1), events.recv())
+        .await?
+        .unwrap();
+    assert_eq!(connected.phase, liltwire_app::SessionPhase::Connected);
+
+    stop.send(()).unwrap();
+    expect_ready(admin, 503).await?;
+    assert!(!w.is_ready());
+    assert!(w.start().await.is_err());
+    assert!(w.local_client(b"two").await.is_err());
+    assert!(!matches!(
+        timeout(Duration::from_secs(1), pending.recv()).await?,
+        Ok(Some(_))
+    ));
+    assert_eq!(existing.call::<Greet>(1).await?, (12, 1));
+    existing.logout().await?;
+    timeout(Duration::from_secs(2), task).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn closing_admissions_is_permanent_and_stops_ticket_issue_and_resume() -> io::Result<()> {
+    let w = World::ticketed(7, TicketPolicy::default())
+        .mount(Friends)?
+        .build(3, Duration::from_secs(10))?;
+    let id = Identity {
+        account_id: 1,
+        user_id: 1,
+        region_id: 1,
+        realm_id: 1,
+        generation: 1,
+    };
+    let grant = w.issue_login(id, 0)?;
+    let client = w.local_client(grant.as_bytes()).await?;
+    let ticket = client.disconnect();
+    let next = w.issue_login(
+        Identity {
+            account_id: 2,
+            user_id: 2,
+            ..id
+        },
+        0,
+    )?;
+    w.clone().close_admissions();
+    w.close_admissions();
+    assert!(w.admissions_closed());
+    assert!(!w.is_ready());
+    assert!(w.issue_login(id, 0).is_err());
+    assert!(w.local_client(next.as_bytes()).await.is_err());
+    assert!(Client::resume(w.local_stream()?, ticket).await.is_err());
+    assert!(w.start().await.is_err());
+    w.stop().await
+}

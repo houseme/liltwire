@@ -29,6 +29,7 @@ use tokio::{
     sync::{broadcast, mpsc},
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 
 /// A nonzero stable ID, a diagnostic name and the two sides of a command.
 pub trait Route {
@@ -414,6 +415,7 @@ impl WorldBuilder {
                 ..Default::default()
             }),
             sessions: OnceLock::new(),
+            admissions_closed: CancellationToken::new(),
             next_connection: AtomicU64::new(1),
             phase: tokio::sync::Mutex::new(if accepting {
                 Phase::Running
@@ -431,6 +433,7 @@ impl WorldBuilder {
 
 struct Runtime {
     app: WorldBuilder,
+    admissions_closed: CancellationToken,
     registry: SessionRegistry,
     peers: Mutex<Presence>,
     sessions: OnceLock<broadcast::Sender<SessionEvent>>,
@@ -600,6 +603,9 @@ impl World {
     /// Rejects malformed, stale and mismatched login or reconnect frames.
     #[cfg(feature = "adapters")]
     pub fn verify_ticket(&self, frame: &[u8]) -> io::Result<crate::infrastructure::VerifiedLogin> {
+        if self.admissions_closed() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         let (player, ticket) = match frame {
             [1, ticket @ ..] if ticket.len() == 32 => (None, ticket),
             [2, rest @ ..] if rest.len() == 40 => (Some((&rest[..8]).get_u64_le()), &rest[8..]),
@@ -629,6 +635,9 @@ impl World {
     /// revoked identity and [io::ErrorKind::WouldBlock] when pending grants
     /// reach capacity. A grant alone does not reserve a player seat.
     pub fn issue_login(&self, identity: Identity, last_sequence: u64) -> io::Result<LoginTicket> {
+        if self.admissions_closed() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         self.0
             .registry
             .issue_login(identity, self.0.app.room, last_sequence)
@@ -685,15 +694,50 @@ impl World {
     /// remains valid without explicit startup. On failure the World is retired.
     pub async fn start(&self) -> io::Result<()> {
         let mut phase = self.0.phase.lock().await;
+        if self.admissions_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if matches!(*phase, Phase::Running) {
+            return Ok(());
+        }
         if let Err(error) = phase.start(&self.0.app.routes.hooks).await {
+            self.close_admissions();
             self.close_pending_actors().await;
             return Err(error);
+        }
+        if self.admissions_closed() {
+            phase.stop(&self.0.app.routes.hooks).await?;
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
         self.0.peers.lock().unwrap().accepting = true;
         Ok(())
     }
 
-    /// True after startup and before shutdown. Does not imply free player slots.
+    /// Permanently close new logins, resumes and ticket issuance on every clone.
+    /// Pending handshakes wake up immediately. Already admitted players can finish
+    /// commands and log out. Call [Self::stop] after they have left.
+    pub fn close_admissions(&self) {
+        self.0.admissions_closed.cancel();
+    }
+
+    /// True once this World has started draining or stopped.
+    pub fn admissions_closed(&self) -> bool {
+        self.0.admissions_closed.is_cancelled()
+    }
+
+    pub(crate) async fn handshake<T>(
+        &self,
+        operation: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<T> {
+        tokio::select! {
+            biased;
+            () = self.0.admissions_closed.cancelled() => Err(io::ErrorKind::NotConnected.into()),
+            result = timeout(DEADLINE, operation) => result?,
+        }
+    }
+
+    /// Lifecycle hooks are running, including while existing sessions drain.
+    /// Use [Self::is_ready] for current admission availability.
     pub fn is_running(&self) -> bool {
         self.0.peers.lock().unwrap().accepting
     }
@@ -710,6 +754,7 @@ impl World {
             }
             peers.accepting = false;
         }
+        self.close_admissions();
         self.close_pending_actors().await;
         phase.stop(&self.0.app.routes.hooks).await
     }
@@ -760,7 +805,7 @@ impl World {
         // No player is visible and no hook is fired until verification succeeds.
         {
             let mut peers = self.0.peers.lock().unwrap();
-            if !peers.accepting || !self.actors_ready() {
+            if !peers.accepting || self.admissions_closed() || !self.actors_ready() {
                 return Err(io::ErrorKind::NotConnected.into());
             }
             peers.active += 1;

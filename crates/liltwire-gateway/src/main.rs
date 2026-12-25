@@ -255,7 +255,7 @@ async fn serve(settings: Settings, path: PathBuf) -> io::Result<()> {
             }
         }
     });
-    let interrupt = tokio::signal::ctrl_c();
+    let interrupt = liltwire_gateway::shutdown_signal();
     tokio::pin!(interrupt);
     loop {
         tokio::select! {

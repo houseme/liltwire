@@ -20,5 +20,5 @@ async fn serve() -> std::io::Result<()> {
         server.local_addr()?,
         server.admin_addr()?
     );
-    server.run_until(tokio::signal::ctrl_c()).await
+    server.run_until(liltwire_app::gateway::shutdown_signal()).await
 }

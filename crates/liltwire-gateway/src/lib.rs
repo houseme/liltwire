@@ -40,6 +40,22 @@ use tokio::{
 };
 use wire::{MAX_TOTAL, Message};
 
+/// Wait for Ctrl+C or, on Unix, SIGTERM. Use this in process entry points
+/// to give the server's normal drain and cleanup path a chance to finish.
+pub async fn shutdown_signal() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            signal = terminate.recv() => signal.ok_or_else(|| io::Error::other("termination signal stream closed")),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
 /// One instance of the configured service. Capacity includes reservations.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

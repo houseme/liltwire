@@ -18,13 +18,13 @@ ops = ["dep:liltwire-ops", "economy", "moderation"]
 eventbus = ["dep:liltwire-eventbus", "adapters", "profile"]
 progression = ["dep:liltwire-progression", "economy", "eventbus"]
 mailbox = ["dep:liltwire-mailbox", "economy"]
-scheduler = ["dep:liltwire-scheduler", "economy", "dep:tokio-util"]
+scheduler = ["dep:liltwire-scheduler", "economy"]
 flags = ["dep:liltwire-flags"]
 flags-http = ["flags", "liltwire-flags/http"]
 analytics = ["dep:liltwire-analytics"]
 api = ["dep:async-trait", "dep:serde_json", "dep:liltwire-api", "profile", "mailbox", "economy", "leaderboard"]
 default = []
-adapters = ["dep:liltwire-adapters", "dep:tokio-util"]
+adapters = ["dep:liltwire-adapters"]
 kubernetes = ["adapters", "liltwire-adapters/kubernetes"]
 sql = ["postgres", "mysql"]
 providers = ["liltwire-providers/providers"]
@@ -82,7 +82,7 @@ postcard.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "net", "io-util", "fs"] }
 toml.workspace = true
-tokio-util = { workspace = true, optional = true }
+tokio-util.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
 

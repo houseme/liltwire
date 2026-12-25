@@ -519,8 +519,9 @@ impl Server {
             }
         };
         ready.store(false, Relaxed);
-        if let Service::Gateway(gateway) = self.service {
-            gateway.close_admissions();
+        match &self.service {
+            Service::Gateway(gateway) => gateway.close_admissions(),
+            Service::World(world) | Service::Monolith(world) => world.close_admissions(),
         }
         drop(self.listener);
         #[cfg(feature = "adapters")]
@@ -655,8 +656,9 @@ impl World {
 
     /// The existing Gateway connects with its versioned Attach/Data protocol.
     pub async fn serve_backend(&self, mut link: TcpSession) -> io::Result<()> {
-        let first = timeout(DEADLINE, link.recv())
-            .await??
+        let first = self
+            .handshake(link.recv())
+            .await?
             .ok_or(ErrorKind::UnexpectedEof)?;
         let reply = if !self.is_ready() {
             Message::Rejected.encode()?
@@ -681,20 +683,21 @@ impl World {
 
     async fn session(&self, mut peer: Peer) -> io::Result<()> {
         let mut connection = self.connected()?;
-        let login = timeout(DEADLINE, async {
-            loop {
-                match peer.recv().await? {
-                    Some(Message::Data(login)) => {
-                        #[cfg(feature = "moderation")]
-                        self.check_moderation(&login).await?;
-                        return io::Result::Ok(login);
+        let login = self
+            .handshake(async {
+                loop {
+                    match peer.recv().await? {
+                        Some(Message::Data(login)) => {
+                            #[cfg(feature = "moderation")]
+                            self.check_moderation(&login).await?;
+                            return io::Result::Ok(login);
+                        }
+                        Some(Message::Freeze) => peer.reject_freeze().await?,
+                        _ => return Err(ErrorKind::InvalidData.into()),
                     }
-                    Some(Message::Freeze) => peer.reject_freeze().await?,
-                    _ => return Err(ErrorKind::InvalidData.into()),
                 }
-            }
-        })
-        .await??;
+            })
+            .await?;
         let (mut player, reply) = match self.authenticate(login, &mut connection) {
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 // The retry delay is a hint in milliseconds. It grants no seat
