@@ -275,3 +275,124 @@ async fn partitioned_awards_resume_after_the_first_credit_and_reopen() -> io::Re
     }
     Ok(())
 }
+
+#[cfg(feature = "fjall")]
+#[tokio::test]
+async fn live_split_resumes_after_partial_copy_without_replaying_awards() -> io::Result<()> {
+    use io::ErrorKind::{AlreadyExists, WouldBlock};
+    use liltwire_app::leaderboard::League;
+    let tmp = tempfile::tempdir()?;
+    let open = async || {
+        liltwire_app::storage::Database::fjall(tmp.path(), "split", Default::default())
+            .await
+            .map(Store::database)
+    };
+    let season = Season {
+        id: 31,
+        revision: 1,
+        start: 1,
+        end: 20,
+        currency: 1,
+        rewards: vec![10],
+    };
+    let row = |id| ScoreEntry {
+        player: (1, 2, id),
+        score: id as i64,
+        achieved_at: 5,
+        revision: 1,
+    };
+    // Inject a conflicting last destination. Both slots 2 and 3 should be empty.
+    let conflict = "league:v1:31:split:4:3";
+    {
+        let store = open().await?;
+        let league = League::open(store.clone(), season.clone(), 2, 2, 0).await?;
+        league.submit(row(4), 6).await?;
+        league.submit(row(1), 6).await?;
+        assert!(store.compare_exchange(conflict, None, b"conflict").await?);
+        assert_eq!(league.expand(4).await.err().unwrap().kind(), AlreadyExists);
+        assert_eq!(league.top(2).await?, [row(4), row(1)]);
+        assert_eq!(
+            league.submit(row(3), 7).await.unwrap_err().kind(),
+            WouldBlock
+        );
+        assert_eq!(
+            league
+                .settle(1, 20, &Bank::memory())
+                .await
+                .unwrap_err()
+                .kind(),
+            WouldBlock
+        );
+        assert!(League::open(store, season.clone(), 4, 2, 0).await.is_err());
+    }
+    {
+        let store = open().await?;
+        assert_eq!(League::partitions(&store, 31).await?, (2, Some(4)));
+        let source = League::open(store.clone(), season.clone(), 2, 2, 0).await?;
+        assert!(source.expand(8).await.is_err());
+        let empty = store.get("league:v1:31:split:4:2").await?.unwrap();
+        assert!(
+            store
+                .compare_exchange(conflict, Some(b"conflict"), &empty)
+                .await?
+        );
+        let (a, b) = tokio::try_join!(source.expand(4), source.expand(4))?;
+        assert!(a.submit(row(7), 7).await?);
+        assert_eq!(b.top(3).await?, [row(7), row(4), row(1)]);
+        assert_eq!(source.expand(4).await?.top(1).await?, [row(7)]);
+    }
+    let store = open().await?;
+    assert_eq!(League::partitions(&store, 31).await?, (4, None));
+    let league = League::open(store.clone(), season, 4, 2, 0).await?;
+    let bank = Bank::new(store);
+    league.settle(1, 20, &bank).await?;
+    league.settle(1, 21, &bank).await?;
+    assert_eq!(bank.balance((1, 2, 7), 1).await?, 10);
+    assert_eq!(bank.balance((1, 2, 4), 1).await?, 0);
+    Ok(())
+}
+
+#[cfg(feature = "fjall")]
+#[tokio::test]
+async fn racing_score_and_settlement_cannot_bypass_the_expansion_barrier() -> io::Result<()> {
+    use io::ErrorKind::{AlreadyExists, WouldBlock};
+    use liltwire_app::leaderboard::League;
+    let tmp = tempfile::tempdir()?;
+    let db = liltwire_app::storage::Database::fjall(tmp.path(), "race", Default::default()).await?;
+    let store = Store::database(db);
+    let rules = Season {
+        id: 99,
+        revision: 1,
+        start: 1,
+        end: 20,
+        currency: 1,
+        rewards: vec![5],
+    };
+    let league = League::open(store.clone(), rules, 1, 4, 0).await?;
+    let score = ScoreEntry {
+        player: PLAYER,
+        score: 19,
+        achieved_at: 4,
+        revision: 1,
+    };
+    let (submitted, expanded) = tokio::join!(league.submit(score, 5), league.expand(2));
+    let current = expanded?;
+    match submitted {
+        Ok(true) => assert_eq!(current.top(1).await?, [score]),
+        Err(e) if matches!(e.kind(), WouldBlock | AlreadyExists) => {
+            assert!(current.submit(score, 5).await?)
+        }
+        _ => panic!("score must commit or return a retryable layout error"),
+    }
+    let bank = Bank::new(store.clone());
+    let (paid, split) = tokio::join!(current.settle(1, 20, &bank), current.expand(4));
+    let winner = match (paid, split) {
+        (Ok(()), Err(e)) if e.kind() == AlreadyExists => current,
+        (Err(e), Ok(next)) if matches!(e.kind(), WouldBlock | AlreadyExists) => next,
+        _ => panic!("only one of expansion or settlement can own the barrier"),
+    };
+    winner.settle(1, 20, &bank).await?;
+    assert_eq!(bank.balance(PLAYER, 1).await?, 5);
+    assert_eq!(winner.top(1).await?, [score]);
+    Ok(())
+}

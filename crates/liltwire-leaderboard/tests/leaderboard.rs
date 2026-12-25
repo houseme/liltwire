@@ -259,3 +259,68 @@ async fn archive_expansion_publishes_only_complete_frozen_results() -> io::Resul
     assert_eq!(bank.balance((1, 2, 9), 1).await?, 3);
     Ok(())
 }
+
+#[tokio::test]
+async fn growing_a_live_season_preserves_revisions_and_fences_old_writers() -> io::Result<()> {
+    use liltwire_leaderboard::League;
+    use liltwire_profile::Store;
+    let store = Store::memory();
+    let rules = Season {
+        id: 41,
+        revision: 1,
+        start: 1,
+        end: 20,
+        currency: 2,
+        rewards: vec![10, 4],
+    };
+    let initial = League::open(store.clone(), rules.clone(), 2, 2, 2).await?;
+    let row = |n| ScoreEntry {
+        player: (1, 1, n),
+        score: n as i64,
+        achieved_at: 4,
+        revision: 1,
+    };
+    for id in [1, 2, 3, 4] {
+        assert!(initial.submit(row(id), 5).await?);
+    }
+    assert_eq!(
+        initial.submit(row(5), 5).await.unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+    for invalid in [0, 1, 3, 258] {
+        assert!(initial.expand(invalid).await.is_err());
+    }
+    let before = initial.top(10).await?;
+    let (expanded, retry) = tokio::try_join!(initial.expand(4), initial.expand(4))?;
+    assert_eq!(retry.top(10).await?, before);
+    assert_eq!(expanded.top(10).await?, before);
+    assert!(initial.submit(row(7), 6).await.is_err());
+    assert!(initial.top(10).await.is_err());
+    assert!(initial.settle(1, 23, &Bank::memory()).await.is_err());
+    assert!(
+        League::open(store.clone(), rules.clone(), 2, 2, 2)
+            .await
+            .is_err()
+    );
+    assert!(expanded.submit(row(5), 6).await?);
+    let updated = ScoreEntry {
+        score: 10,
+        revision: 2,
+        ..row(1)
+    };
+    assert!(expanded.submit(updated, 6).await?);
+    assert!(!expanded.submit(row(1), 6).await?);
+    let final_league = expanded.expand(8).await?;
+    let reopened = League::open(store, rules, 8, 2, 2).await?;
+    assert_eq!(reopened.top(2).await?, [updated, row(5)]);
+    let bank = Bank::memory();
+    final_league.settle(1, 22, &bank).await?;
+    reopened.settle(1, 23, &bank).await?;
+    assert!(reopened.expand(16).await.is_err());
+    assert_eq!(bank.balance(row(1).player, 2).await?, 10);
+    assert_eq!(bank.balance(row(5).player, 2).await?, 4);
+    let archive = reopened.export_archive(&Store::memory(), 16).await?;
+    assert_eq!(archive.len(), 5);
+    assert_eq!(archive.partition(1).await?, [updated]);
+    Ok(())
+}

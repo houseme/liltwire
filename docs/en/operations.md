@@ -50,6 +50,8 @@ Check `liltwire_capacity_sample_available` and `liltwire_capacity_sample_age_ms`
 
 ## 4. Recovery order
 
+For interrupted expansion use `League::partitions` to check the source count and pending target. Reopen the source and retry the same `expand` if pending. Rankings remain available while writes and settlement pause. After publication refresh replicas and replay unacknowledged scores in revision order with original arrival times before settlement. Investigate conflicting keys and preserve frozen source partitions. See [expanding an open season](../../crates/liltwire-leaderboard/README.md#expanding-an-open-season).
+
 Check the [independent revision floor](../../crates/liltwire-cluster/README.md#independent-revision-floor) before recovery. Follow the [partition migration steps](../../crates/liltwire-leaderboard/README.md#read-only-migration-of-settled-seasons) for copying settled seasons.
 
 | Incident | Recovery | Evidence before readmission |

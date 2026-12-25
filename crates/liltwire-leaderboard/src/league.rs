@@ -1,4 +1,4 @@
-//! Fixed seasonal partitions. Each shard closes before any global reward is issued.
+//! Expandable seasonal partitions. Each shard closes before any global reward is issued.
 use super::{Board, Economy, ScoreEntry, Season, SeasonState, Store, validate};
 use serde::{Deserialize, Serialize};
 use std::io::{self, ErrorKind::*};
@@ -17,6 +17,44 @@ struct Manifest {
     state: SeasonState,
 }
 
+// Tags 0 and 1 preserve the original Postcard Option<Manifest> encoding.
+// Older readers reject new layouts rather than writing the original keys.
+#[derive(Default, Serialize, Deserialize)]
+enum Layout {
+    #[default]
+    Missing,
+    Original(Manifest),
+    Expanded(Manifest),
+    Splitting {
+        source: Plan,
+        expanded: bool,
+        target: u16,
+    },
+}
+
+impl Layout {
+    fn pending_target(&self, league: &League) -> Option<u16> {
+        match self {
+            Self::Splitting {
+                source,
+                expanded,
+                target,
+            } if *source == league.plan && *expanded == league.expanded => Some(*target),
+            _ => None,
+        }
+    }
+
+    fn active(&mut self, league: &League) -> io::Result<&mut Manifest> {
+        match self {
+            Self::Original(m) if !league.expanded && m.plan == league.plan => Ok(m),
+            Self::Expanded(m) if league.expanded && m.plan == league.plan => Ok(m),
+            Self::Splitting { .. } => Err(WouldBlock.into()),
+            Self::Missing => Err(InvalidData.into()),
+            _ => Err(AlreadyExists.into()),
+        }
+    }
+}
+
 /// Deterministically partition a season by character number and settle one
 /// global ranking. Use separate season IDs from unpartitioned competitions.
 #[derive(Clone)]
@@ -24,9 +62,10 @@ pub struct League {
     store: Store,
     key: String,
     plan: Plan,
+    expanded: bool,
 }
 impl League {
-    /// Create or verify an immutable plan. Grace is in Unix seconds after the
+    /// Create or verify the current plan. Grace is in Unix seconds after the
     /// exclusive season end. Only results achieved inside the season qualify.
     pub async fn open(
         store: Store,
@@ -47,25 +86,48 @@ impl League {
             capacity,
             close,
         };
-        store
-            .update(&key, |item: &mut Option<Manifest>| {
-                if let Some(old) = item {
-                    if old.plan != plan {
-                        return Err(AlreadyExists.into());
-                    }
-                } else {
-                    *item = Some(Manifest {
+        let expanded = store
+            .update(&key, |layout: &mut Layout| match layout {
+                Layout::Missing => {
+                    *layout = Layout::Original(Manifest {
                         plan: plan.clone(),
                         state: SeasonState::Open,
                     });
+                    Ok(false)
                 }
-                Ok(())
+                Layout::Original(m) if m.plan == plan => Ok(false),
+                Layout::Expanded(m) if m.plan == plan => Ok(true),
+                Layout::Splitting {
+                    source, expanded, ..
+                } if *source == plan => Ok(*expanded),
+                _ => Err(AlreadyExists.into()),
             })
             .await?;
-        Ok(Self { store, key, plan })
+        Ok(Self {
+            store,
+            key,
+            plan,
+            expanded,
+        })
     }
+
+    /// Return the active partition count and any unfinished expansion target.
+    /// After a lost reply, reopen the reported source plan and retry the same
+    /// target only when it is still pending. This never creates a season.
+    pub async fn partitions(store: &Store, season: u64) -> io::Result<(u16, Option<u16>)> {
+        match store.read::<Layout>(&format!("league:v1:{season}")).await? {
+            Layout::Missing => Err(NotFound.into()),
+            Layout::Original(m) | Layout::Expanded(m) => Ok((m.plan.shards, None)),
+            Layout::Splitting { source, target, .. } => Ok((source.shards, Some(target))),
+        }
+    }
+
     fn shard(&self, n: u16) -> String {
-        format!("{}:{n}", self.key)
+        if self.expanded {
+            format!("{}:split:{}:{n}", self.key, self.plan.shards)
+        } else {
+            format!("{}:{n}", self.key)
+        }
     }
     fn empty(&self) -> Board {
         Board {
@@ -75,17 +137,25 @@ impl League {
         }
     }
 
-    /// Read the durable barrier guarding this settlement.
-    pub async fn state(&self) -> io::Result<SeasonState> {
-        let manifest = self
-            .store
-            .read::<Option<Manifest>>(&self.key)
-            .await?
-            .ok_or(InvalidData)?;
-        if manifest.plan != self.plan {
+    fn board<'a>(&self, board: &'a mut Option<Board>) -> io::Result<&'a mut Board> {
+        if self.expanded && board.is_none() {
             return Err(InvalidData.into());
         }
-        Ok(manifest.state)
+        let board = board.get_or_insert_with(|| self.empty());
+        if board.rules != self.plan.season {
+            return Err(InvalidData.into());
+        }
+        Ok(board)
+    }
+
+    /// Read the durable barrier guarding this settlement.
+    pub async fn state(&self) -> io::Result<SeasonState> {
+        Ok(self
+            .store
+            .read::<Layout>(&self.key)
+            .await?
+            .active(self)?
+            .state)
     }
 
     /// Submit with trusted receipt time. A full shard rejects new players
@@ -100,11 +170,22 @@ impl League {
         let shard = (entry.player.2 % u64::from(self.plan.shards)) as u16;
         self.store
             .update(&self.shard(shard), |board: &mut Option<Board>| {
-                board
-                    .get_or_insert_with(|| self.empty())
-                    .submit(entry, self.plan.capacity)
+                let board = self.board(board)?;
+                if board.state == SeasonState::Settling(0) {
+                    return Err(WouldBlock.into());
+                }
+                board.submit(entry, self.plan.capacity)
             })
             .await
+    }
+
+    // Reads can use the old layout until publication, even as it freezes.
+    async fn check_read(&self) -> io::Result<()> {
+        let mut layout = self.store.read::<Layout>(&self.key).await?;
+        if layout.pending_target(self).is_some() {
+            return Ok(());
+        }
+        layout.active(self).map(|_| ())
     }
 
     /// Merge per-shard prefixes in canonical order. Open seasons have no
@@ -113,14 +194,21 @@ impl League {
         if !(1..=1024).contains(&limit) {
             return Err(InvalidInput.into());
         }
+        self.check_read().await?;
         let mut top = Vec::new();
         for n in 0..self.plan.shards {
             if let Some(b) = self.store.read::<Option<Board>>(&self.shard(n)).await? {
+                if b.rules != self.plan.season {
+                    return Err(InvalidData.into());
+                }
                 top.extend(b.scores.into_iter().take(limit));
                 top.sort_unstable_by_key(ScoreEntry::order);
                 top.truncate(limit);
+            } else if self.expanded {
+                return Err(InvalidData.into());
             }
         }
+        self.check_read().await?;
         Ok(top)
     }
 
@@ -132,11 +220,8 @@ impl League {
         }
         let done = self
             .store
-            .update(&self.key, |m: &mut Option<Manifest>| {
-                let m = m.as_mut().ok_or(InvalidData)?;
-                if m.plan != self.plan {
-                    return Err(InvalidData.into());
-                }
+            .update(&self.key, |layout: &mut Layout| {
+                let m = layout.active(self)?;
                 match m.state {
                     SeasonState::Open => m.state = SeasonState::Settling(id),
                     SeasonState::Settling(n) if n == id => {}
@@ -155,10 +240,8 @@ impl League {
             let prefix = self
                 .store
                 .update(&self.shard(n), |b: &mut Option<Board>| {
-                    let b = b.get_or_insert_with(|| self.empty());
-                    if b.rules != *season
-                        || !matches!(b.state, SeasonState::Open)
-                            && b.state != SeasonState::Settling(id)
+                    let b = self.board(b)?;
+                    if !matches!(b.state, SeasonState::Open) && b.state != SeasonState::Settling(id)
                     {
                         return Err(InvalidData.into());
                     }
@@ -185,8 +268,8 @@ impl League {
             .await?;
         }
         self.store
-            .update(&self.key, |m: &mut Option<Manifest>| {
-                let m = m.as_mut().ok_or(InvalidData)?;
+            .update(&self.key, |layout: &mut Layout| {
+                let m = layout.active(self)?;
                 if !matches!(m.state,SeasonState::Settling(n)|SeasonState::Settled(n) if n==id) {
                     return Err(InvalidData.into());
                 }
@@ -248,6 +331,109 @@ async fn publish(store: &Store, key: &str, data: &[u8]) -> io::Result<()> {
 }
 
 impl League {
+    fn split_rows(
+        &self,
+        n: u16,
+        shards: u16,
+        rows: Vec<ScoreEntry>,
+    ) -> io::Result<impl Iterator<Item = (u16, Vec<ScoreEntry>)>> {
+        let source = self.plan.shards;
+        if rows.len() > self.plan.capacity || !rows.is_sorted_by_key(ScoreEntry::order) {
+            return Err(InvalidData.into());
+        }
+        let mut buckets = vec![Vec::new(); usize::from(shards / source)];
+        for row in rows {
+            let slot = (row.player.2 % u64::from(shards)) as u16;
+            if slot % source != n {
+                return Err(InvalidData.into());
+            }
+            buckets[usize::from(slot / source)].push(row);
+        }
+        Ok((n..shards).step_by(source.into()).zip(buckets))
+    }
+
+    /// Start or resume expansion of an open season to an integer multiple
+    /// of its current partition count, up to 256. A retry after publication
+    /// returns the current handle. Retain the original plan until completion.
+    ///
+    /// During migration, rankings remain readable. Retry submissions and settlement after cutover.
+    /// The host must keep unacknowledged inputs. Old handles reject operations
+    /// after cutover. Old partitions stay frozen to fence in-flight writers.
+    pub async fn expand(&self, shards: u16) -> io::Result<Self> {
+        if shards <= self.plan.shards || shards > 256 || !shards.is_multiple_of(self.plan.shards) {
+            return Err(InvalidInput.into());
+        }
+        let mut next = self.clone();
+        next.plan.shards = shards;
+        next.expanded = true;
+        let begin = self
+            .store
+            .update(&self.key, |layout: &mut Layout| {
+                match layout {
+                    Layout::Expanded(m) if m.plan == next.plan => return Ok(false),
+                    record if record.pending_target(self) == Some(shards) => {
+                        return Ok(true);
+                    }
+                    _ => {}
+                }
+                let m = layout.active(self)?;
+                if m.state != SeasonState::Open {
+                    return Err(AlreadyExists.into());
+                }
+                *layout = Layout::Splitting {
+                    source: self.plan.clone(),
+                    expanded: self.expanded,
+                    target: shards,
+                };
+                Ok(true)
+            })
+            .await?;
+        if !begin {
+            return Ok(next);
+        }
+        for n in 0..self.plan.shards {
+            // Zero is reserved: a real settlement always has a nonzero ID.
+            // Finalize the old board by CAS before copying its last accepted score.
+            let rows = self
+                .store
+                .update(&self.shard(n), |slot: &mut Option<Board>| {
+                    let board = self.board(slot)?;
+                    if !matches!(board.state, SeasonState::Open | SeasonState::Settling(0)) {
+                        return Err(InvalidData.into());
+                    }
+                    board.state = SeasonState::Settling(0);
+                    Ok(board.scores.clone())
+                })
+                .await?;
+            for (slot, scores) in self.split_rows(n, shards, rows)? {
+                let board = Some(Board {
+                    scores,
+                    ..next.empty()
+                });
+                let bytes = postcard::to_allocvec(&board).map_err(io::Error::other)?;
+                if let Err(err) = publish(&self.store, &next.shard(slot), &bytes).await {
+                    // A concurrent retry may have published and already admitted new scores.
+                    if err.kind() == AlreadyExists && next.state().await.is_ok() {
+                        return Ok(next);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.store
+            .update(&self.key, |layout: &mut Layout| {
+                if layout.pending_target(self) == Some(shards) {
+                    *layout = Layout::Expanded(Manifest {
+                        plan: next.plan.clone(),
+                        state: SeasonState::Open,
+                    });
+                }
+                layout.active(&next).map(|_| ())
+            })
+            .await?;
+        Ok(next)
+    }
+
     /// Copy frozen results to a trusted archive store. Choose the original
     /// partition count or a multiple up to 256. Each source partition can
     /// then be split independently without changing score order.
@@ -270,19 +456,8 @@ impl League {
         let source = self.plan.shards;
         for n in 0..source {
             let rows = self.archive(n).await?;
-            if rows.len() > self.plan.capacity || !rows.is_sorted_by_key(ScoreEntry::order) {
-                return Err(InvalidData.into());
-            }
             index.rows += rows.len();
-            let mut buckets = vec![Vec::new(); usize::from(shards / source)];
-            for row in rows {
-                let slot = (row.player.2 % u64::from(shards)) as u16;
-                if slot % source != n {
-                    return Err(InvalidData.into());
-                }
-                buckets[usize::from(slot / source)].push(row);
-            }
-            for (slot, part) in (n..shards).step_by(source.into()).zip(buckets) {
+            for (slot, part) in self.split_rows(n, shards, rows)? {
                 let bytes = postcard::to_allocvec(&part).map_err(io::Error::other)?;
                 let hash = *blake3::hash(&bytes).as_bytes();
                 publish(target, &part_key(hash), &bytes).await?;
@@ -352,6 +527,46 @@ impl LeagueArchive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn legacy_manifest_round_trips_until_the_first_split() -> io::Result<()> {
+        let rules = Season {
+            id: 15,
+            revision: 1,
+            start: 1,
+            end: 6,
+            currency: 1,
+            rewards: vec![7],
+        };
+        let store = Store::memory();
+        let key = "league:v1:15";
+        let raw = postcard::to_allocvec(&Some(Manifest {
+            plan: Plan {
+                season: rules.clone(),
+                shards: 2,
+                capacity: 4,
+                close: 7,
+            },
+            state: SeasonState::Open,
+        }))
+        .unwrap();
+        assert!(store.compare_exchange(key, None, &raw).await?);
+        let league = League::open(store.clone(), rules, 2, 4, 1).await?;
+        assert_eq!(store.get(key).await?.unwrap(), raw);
+        let next = league.expand(4).await?;
+        assert!(postcard::from_bytes::<Option<Manifest>>(&store.get(key).await?.unwrap()).is_err());
+        let part = next.shard(0);
+        let saved = store.get(&part).await?.unwrap();
+        assert!(store.compare_exchange(&part, Some(&saved), &[0]).await?);
+        assert_eq!(next.top(1).await.unwrap_err().kind(), InvalidData);
+        assert_eq!(
+            next.settle(1, 7, &liltwire_economy::Bank::memory())
+                .await
+                .unwrap_err()
+                .kind(),
+            InvalidData
+        );
+        Ok(())
+    }
     #[tokio::test]
     async fn missing_source_blocks_publication_and_damaged_parts_fail_closed() -> io::Result<()> {
         let source = Store::memory();

@@ -18,9 +18,20 @@ cargo +stable run --locked -p liltwire-leaderboard --example close_season
 
 ## Partitioned seasons
 
-[League](src/league.rs) fixes the rules, shard count, capacity and late-result grace window. Route by character number modulo up to 256 partitions of at most 16,384 players each. The server checks both achievement and arrival times. Capacity rejects new players explicitly.
+[League](src/league.rs) fixes the rules, per-shard capacity and late-result grace window. Shard count can grow before settlement. Route by character number modulo up to 256 partitions of at most 16,384 players each. The server checks both achievement and arrival times. Capacity rejects new players explicitly.
 
 `top` merges ordered prefixes up to 1024 entries. Live reads span multiple snapshots. After grace, freeze all partitions and retry awards with the original global settlement ID. Export each complete settled partition with `archive`. See the [tests](tests/leaderboard.rs).
+
+## Expanding an open season
+
+Upgrade all readers and writers first. Existing manifests remain readable. Older binaries cannot read the new layout after expansion starts. Retain unacknowledged results. Use a larger integer multiple of the current count up to 256. Capacity per partition stays fixed. Skewed character numbers may still concentrate on one shard.
+
+1. Read `League::partitions(&store, season_id).await?` for the current count and optional target. A two-shard season starts at `(2, None)`.
+2. Call `let next = league.expand(4).await?;`. The manifest records `(2, Some(4))`. Each original shard freezes before copying into separate keys by the new modulus. Ranking order and player revisions survive. Reads use the old standings. Writes and settlement temporarily return `WouldBlock`. Replay with trusted original arrival times in revision order before settlement.
+3. Publication switches to `(4, None)`. Use the returned handle. Other replicas must refresh their handles after `AlreadyExists`. Expansion issues no awards. Retain frozen source records to fence delayed writes.
+4. After interruption or a lost reply, query the layout. For a pending target reopen the source and retry the same target. Otherwise open the published count. Investigate conflicting destination content before any repair. Missing published shards fail closed.
+
+[Durability tests](../liltwire-app/tests/settlement.rs) cover destination conflicts, reopening, concurrent retries and settlement races. Write pause duration depends on the workload and storage.
 
 ## Read-only migration of settled seasons
 

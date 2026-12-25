@@ -50,6 +50,8 @@ cargo +stable run --locked -p liltwire-cli -- protocol release \
 
 ## 4. 事故处理顺序
 
+进行中的赛季扩容中断时，先调用 `League::partitions`，核对当前分区数与待完成目标。若仍有目标，按源分区数打开，重试同一 `expand`。迁移期间可继续查榜，计分和结算需要暂停。切换后各副本重新打开新布局，按原到达时间和修订顺序补交未确认成绩，再结算。遇到目标键冲突时先核对存储，禁止删除冻结源分区。详见[进行中赛季扩分区](../../crates/liltwire-leaderboard/README.zh-CN.md#进行中赛季扩分区)。
+
 恢复时先核对[独立修订号记录](../../crates/liltwire-cluster/README.zh-CN.md#独立最低修订号)。已结算赛季可按[分区迁移流程](../../crates/liltwire-leaderboard/README.zh-CN.md#已结算赛季的只读迁移)复制到独立存储。
 
 | 故障 | 恢复操作 | 恢复准入前的证据 |
