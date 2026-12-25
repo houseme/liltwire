@@ -56,6 +56,37 @@ Create a single authority with `Coordinator::persistent(path, limits, OpenMode::
 
 The [process-loss test](../../crates/liltwire-app/tests/crash_recovery.rs) exits two children without graceful cleanup, recovers a 90 KB checkpoint and an unacknowledged delivery and verifies continued simulation. The directory has one authority. Its file lock provides no cross-host quorum. Only committed checkpoints are recoverable.
 
+### Fenced publication of room records
+
+Use [RoomArchive](../../crates/liltwire-app/src/recovery.rs) to publish complete room-scoped values such as inventory replicas, scores and round state together with an optional simulation checkpoint. Reserve one directory value per room. Every writer must use the protocol and readers must follow the published index. Direct SQL updates, ledger operations and provider calls still need their own transactions or idempotency.
+
+```rust
+async fn update_room(
+    archive: &liltwire_app::recovery::RoomArchive,
+    client: &mut liltwire_app::cluster::Client,
+    owner: liltwire_app::cluster::Owner,
+    expected: u64,
+    tick: u64,
+    snapshot: Vec<u8>,
+    inventory: &[u8],
+    score: &[u8],
+) -> std::io::Result<u64> {
+    let pending = archive.stage(
+        client, owner, expected, Some((tick, snapshot)),
+        &[("inventory", inventory), ("score", score)],
+    ).await?;
+    pending.publish(client).await
+}
+```
+
+1. Read `read_record(client, owner, "score")` for the shared revision and optional bytes. Missing names return `None`, empty values return `Some(vec![])`. Combine reads only when their revisions match. New rooms start at revision zero. Separate room revisions, owner epochs, ticks and global directory revisions.
+2. `stage` uploads immutable data without changing the published version. Update 1–64 names per batch with at most 64 distinct names per room. Use 1–64 ASCII letters, digits, dots, underscores or hyphens per name. Values and the encoded checkpoint share the database max_payload budget. Omitted names and an omitted checkpoint retain previous values. A supplied checkpoint must advance the tick.
+3. `publish` checks the original writer, live lease, epoch and expected revision in one durable directory write. A reservation returns WouldBlock. After transfer, the previous owner loses access. On AlreadyExists re-read before merging. Retrying the same staged object confirms success only when the identical index is still current at exactly the next revision.
+4. After lost replies or process exit, recover under the actual owner and reconcile revision and application operation ID before retrying. Stop on data loss or digest conflicts. Keep backups and pending uploads. Never infer publication from upload time. Check references across rooms before collecting shared content.
+5. Checkpoint-only writes retain LWA1. First publication of named records switches to LWA2. Subsequent saves preserve these records. Upgrade all readers, writers and recovery tools first. Older versions cannot read LWA2. Maintain heartbeats and use the new owner on takeover. Room release removes the index.
+
+Run `cargo +stable test --locked -p liltwire-app --features fjall --test crash_recovery`. For a disposable database set the matching LILTWIRE_TEST_POSTGRES, LILTWIRE_TEST_MYSQL or LILTWIRE_TEST_REDIS variable. Run `cargo +stable test --locked -p liltwire-app --features fjall,postgres --test crash_recovery postgres -- --ignored`, replacing both occurrences of postgres for another backend. Never use production databases.
+
 ### Payment settlement
 
 Enable `commerce`, the required payment channel and persistent storage. [Shop](../../crates/liltwire-app/src/commerce.rs) holds up to 256 products and 1,024 active orders per merchant journal. Reserve inventory against a trusted player, product revision, quantity, provider, payer and environment. Cancel only after the provider confirms that the checkout cannot settle.

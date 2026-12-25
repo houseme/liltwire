@@ -174,6 +174,7 @@ curl -fsS http://127.0.0.1:17001/metrics
 
 - [`ConfigCenter`](src/config.rs) 发布完整且不可变的版本。每个 tick 只读取一次 `ConfigReader::current`。`changed` 允许跳过中间版本。使用原子替换发布最大 256 KiB 的 TOML 文件，读取限时 3 秒。示例每秒轮询一次，修改 `values.damage` 时将 `revision` 提高，伤害范围为 1 至 100。旧版本、同版本冲突和校验失败均保留上一份有效规则。
 - 在生成的 Gateway 上通过 `LILTWIRE_DISCOVERY` 指向可信的文件快照，或直接调用 `Server::gateway_with_source`。开发模式最多允许 64 个不同的回环后端。仅对可互换实例自动均衡，已接入的会话继续使用原有归属。参见[服务发现](../liltwire-providers/README.zh-CN.md)。
+- [房间业务记录](../../docs/zh/production-readiness.md#房间业务记录的提交隔离)可通过 `RoomArchive::stage` 暂存多个值和可选快照。`PendingRoomWrite::publish` 在持久目录一次核对租约、归属代次和房间修订号。只通过已提交索引读取，使用前先升级读写端。
 - [`Authority::world`](src/authority.rs) 在启动和应用中间件执行前校验房间租约。宿主仍要验证玩家资格，维护心跳并在外部写入时核对归属代次。多个房间复用同一节点连接时集中续约。普通 TCP 示例只用于受信本机。跨主机接入时，由宿主建立并验证 TLS、QUIC 或 WebTransport 有序会话，再使用 `World::serve` 和 `Client::login`。
 
 | Cargo 特性 | 能力 |

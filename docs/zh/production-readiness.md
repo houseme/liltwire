@@ -58,6 +58,37 @@
 
 [故障测试](../../crates/liltwire-app/tests/crash_recovery.rs)在两个子进程中分别于发布 90 KB 存档后和接管后直接退出，第三次启动验证旧写入者被拒绝、消息保留和 tick 连续。另测孤立数据、损坏数据和重复保存。此路径只恢复已发布状态。其他外部副作用仍需独立在提交点校验代次。单机独占锁不提供多机仲裁。
 
+### 房间业务记录的提交隔离
+
+使用 [RoomArchive](../../crates/liltwire-app/src/recovery.rs) 将一组房间业务值与可选的模拟快照作为同一版本发布。适用于库存副本、比分、回合进度等按房间归属的完整值。每个房间只使用一个目录值槽位。所有写入方必须遵循这一协议，所有读端只通过已发布的索引取值。直接更新其他数据库表、账本入账和渠道调用仍需各自的事务或幂等机制。
+
+```rust
+async fn update_room(
+    archive: &liltwire_app::recovery::RoomArchive,
+    client: &mut liltwire_app::cluster::Client,
+    owner: liltwire_app::cluster::Owner,
+    expected: u64,
+    tick: u64,
+    snapshot: Vec<u8>,
+    inventory: &[u8],
+    score: &[u8],
+) -> std::io::Result<u64> {
+    let pending = archive.stage(
+        client, owner, expected, Some((tick, snapshot)),
+        &[("inventory", inventory), ("score", score)],
+    ).await?;
+    pending.publish(client).await
+}
+```
+
+1. 通过 `read_record(client, owner, "score")` 获取共享修订号和可选字节。没有该名称时返回 `None`，空字节值返回 `Some(vec![])`。读取多个值或快照时，核对所有修订号一致再组合，不一致就重新读取。新房间初始修订号为 0。房间修订号、归属代次、模拟 tick 和全局目录修订号分别维护。
+2. `stage` 只上传不可变数据，索引仍指向旧版本。每批更新 1–64 个名称，房间累计最多 64 个。名称长度为 1–64 字节，只接受 ASCII 字母、数字、点、下划线和连字符。值的总长度与可选快照编码长度之和不得超过数据库的 `max_payload`。省略的记录保持原值，快照为 `None` 时保留原快照。提供快照时 tick 必须递增。
+3. `publish` 通过持久目录的条件写检查原写入者、有效租约、代次和期望修订号，一次切换所有指针。迁移预留期间返回 `WouldBlock`，提交后旧持有者失去权限。竞争发布返回 `AlreadyExists` 时重读再决定如何合并。使用同一暂存对象重试，只有当前版本恰好是预期版本加一且内容完全一致时才确认前次成功。
+4. 丢失应答或进程退出后按实际归属恢复，核对当前修订号和业务请求号。不要把旧操作直接套用到新修订号。存储故障或摘要冲突时停止相关业务，保留旧版本、待发布数据与恢复所需的备份。不可根据上传时间推断已提交状态。不同房间可引用相同内容，清理孤立数据前必须核对所有引用。
+5. 只保存快照时沿用 `LWA1`。首次发布命名记录后改为 `LWA2`，后续 `save` 会保留业务记录。启用前升级所有读写进程和恢复工具，旧程序无法解析新索引。迁移前保持心跳，房间接管时使用新的 owner。释放房间会移除整个索引。
+
+在仓库根目录执行 `cargo +stable test --locked -p liltwire-app --features fjall --test crash_recovery`。针对专用临时库，设置对应的 `LILTWIRE_TEST_POSTGRES`、`LILTWIRE_TEST_MYSQL` 或 `LILTWIRE_TEST_REDIS`，再运行 `cargo +stable test --locked -p liltwire-app --features fjall,postgres --test crash_recovery postgres -- --ignored`。使用其他后端时同步替换两处 postgres。不要使用生产库。
+
 ### 支付与履约恢复
 
 启用 `commerce`、所需支付渠道和持久存储。[Shop](../../crates/liltwire-app/src/commerce.rs) 使用每商户单独的存储空间，商品上限 256、活跃订单上限 1,024。预留前核实角色归属，固定商品版本、玩家、数量、渠道、付款人和环境。保留原始订单号，预留时锁定库存、应付总价和发放单位。确认订单不可能再成功扣款后才允许取消。
