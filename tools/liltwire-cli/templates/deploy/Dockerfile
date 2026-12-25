@@ -8,8 +8,9 @@ COPY --parents --from=liltwire /Cargo.toml /crates/*/Cargo.toml /crates/*/build.
 WORKDIR /game
 COPY Cargo.toml Cargo.lock ./
 COPY src/ src/
+ARG GAME_FEATURES=""
 RUN sed -i 's|^liltwire-app = .*|liltwire-app = { path = "/framework/crates/liltwire-app" }|' Cargo.toml \
-    && cargo build --locked --release --bins -j 4 \
+    && cargo build --locked --release --bins -j 4 --features "$GAME_FEATURES" \
     && mkdir /out \
     && for bin in play monolith gateway world; do \
          if [ -f "target/release/$bin" ]; then install "target/release/$bin" /out/; fi; \

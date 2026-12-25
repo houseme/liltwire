@@ -7,6 +7,10 @@ publish = false
 [workspace]
 
 [features]
+commerce = ["liltwire-app/commerce"]
+social = ["liltwire-app/social"]
+adapters = ["liltwire-app/adapters"]
+tellus = ["liltwire-app/tellus"]
 profile = ["liltwire-app/profile"]
 economy = ["liltwire-app/economy"]
 matchmaking = ["liltwire-app/matchmaking"]

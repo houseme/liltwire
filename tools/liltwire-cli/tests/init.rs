@@ -132,6 +132,12 @@ fn project_modes_include_only_requested_servers_and_fresh_local_credentials() {
             .parse::<toml::Table>()
             .unwrap();
         let shared = manifest["workspace"]["dependencies"].as_table().unwrap();
+        for feature in ["tellus", "adapters"] {
+            assert_eq!(
+                manifest["features"][feature][0].as_str().unwrap(),
+                format!("liltwire-app/{feature}")
+            );
+        }
         assert_eq!(shared.len(), 5);
         for name in ["serde", "subtle", "zeroize", "tokio", "tracing"] {
             assert_eq!(shared[name], root["workspace"]["dependencies"][name]);

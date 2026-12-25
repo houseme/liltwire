@@ -16,6 +16,8 @@ FRAMEWORK_CONTEXT=$(mktemp -d)
 docker buildx build --load --build-context liltwire="$FRAMEWORK_CONTEXT" -t liltwire-coop:local .
 ```
 
+若游戏已通过 `Routes::tellus` 挂载原生 actor，先运行 `cargo +stable test --features tellus`，再为上面的构建命令追加 `--build-arg GAME_FEATURES=tellus`（放在最后的 `.` 前）。多个特性以逗号分隔。默认值为空。启动后检查 World 的 `/readyz` 以及 `liltwire_actor_ready`。模板自带的固定步长战斗继续使用 Room。
+
 构建清单包含 Cargo 清单、Rust 源码、构建脚本、Protobuf 定义及编译时嵌入的 Redis 租约脚本。保留 `crates/*/src/*/*.rs`，否则会遗漏 World 的 actor、票据和网络同步模块。Cargo 解析依赖清单时还会查找显式声明的示例，因此构建阶段需要 `crates/*/examples/*.rs`。升级框架后重新生成构建上下文，并同步更新旧项目的 Dockerfile 和 Cargo.lock。liltwire-observability 需要 build.rs 读取 proto/runtime.proto，使用 protox 生成描述符。
 
 构建器仅在容器中将本地依赖路径改为 /framework 下的路径。构建完成后可清理本次创建的临时目录。最终镜像只包含运行所需的系统文件、程序、game.toml 与 rules.toml。rules.toml 的顶层 revision 默认为 1，[values] 下 damage 默认为 1。修改镜像内的规则需重新构建部署。请保持开发凭据文件在 config/players.key，不要把凭据写入源码或配置。克隆项目后若缺少该文件，先运行 `liltwire dev-keys --dir .`。

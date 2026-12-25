@@ -68,10 +68,14 @@ The first route mounts the module in `src/lib.rs`. Edit the request, response, h
 
 ## Diagnostics and deployment
 
+On Unix, SIGTERM and Ctrl+C start normal shutdown for the monolith, World and Gateway. Budget time for sessions and modules to exit. Enable `adapters` and a storage feature for `liltwire_app::rollout::RolloutStore` with fixed routes. The host supplies trusted login and resume verification.
+
 INFO logs go to stdout by default. Set `LILTWIRE_LOG_DIR` for UTC and size rotation and `LILTWIRE_LOG_STDOUT=false` for files only. Read `GET /metrics` and `GET /observability.pb` on the admin address. For remote export, enable `--features otlp` with `LILTWIRE_OTLP_ENDPOINT` or `--features profiling` with `LILTWIRE_PYROSCOPE_URL` on a supported target.
 
 See `DEPLOY.md` in the generated project for Docker BuildKit, Compose and local Kubernetes instructions. The manifests keep traffic on loopback and mount the development key at runtime. Use one replica for this in-memory match.
 
 ## Check business modules and generate an SDK
+
+For native Tellus trees, implement an actor using `liltwire_app::tellus` and register its root with `routes.tellus("parties", 64, root)?`. Test with `cargo +stable test --features tellus`. This feature defaults to off. Call `world.start().await?` before local login and `world.stop().await?` after sessions end. Server manages both.
 
 In the generated project, run `cargo +stable test --features profile` to exercise ticket login and the profile route. With the installed CLI, run `liltwire protocol src ../game-sdk --version 1`. Keep output outside the input tree. Supply the static declarations for one application. Routes mounted from dependencies require their own source input.

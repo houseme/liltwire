@@ -94,5 +94,6 @@ mod tests {
         }
         assert!(dockerfile.contains("COPY game.toml rules.toml ./"));
         assert!(dockerfile.contains("cargo build --locked --release"));
+        assert!(dockerfile.contains(r#"--features "$GAME_FEATURES""#));
     }
 }
