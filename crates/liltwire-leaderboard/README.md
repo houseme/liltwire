@@ -15,3 +15,9 @@ Open → Settling → Settled. Once frozen, the ranked array is the permanent se
 ```sh
 cargo +stable run --locked -p liltwire-leaderboard --example close_season
 ```
+
+## Partitioned seasons
+
+[League](src/league.rs) fixes the rules, shard count, capacity and late-result grace window. Route by character number modulo up to 256 partitions of at most 16,384 players each. The server checks both achievement and arrival times. Capacity rejects new players explicitly.
+
+`top` merges ordered prefixes up to 1024 entries. Live reads span multiple snapshots. After grace, freeze all partitions and retry awards with the original global settlement ID. Export each complete settled partition with `archive`. See the [tests](tests/leaderboard.rs).

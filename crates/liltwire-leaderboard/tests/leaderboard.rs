@@ -153,3 +153,43 @@ async fn pagination_after_reranking_and_freeze_preserves_tie_order() -> io::Resu
     assert_eq!(bank.balance((1, 1, 6), 1).await?, 4);
     Ok(())
 }
+
+#[tokio::test]
+async fn partitioned_grace_archive_and_global_awards() -> io::Result<()> {
+    use liltwire_leaderboard::League;
+    let s = liltwire_profile::Store::memory();
+    let rules = Season {
+        id: 20,
+        revision: 1,
+        start: 1,
+        end: 10,
+        currency: 7,
+        rewards: vec![30, 10],
+    };
+    let league = League::open(s.clone(), rules.clone(), 2, 2, 5).await?;
+    let entry = |id| ScoreEntry {
+        player: (1, 1, id),
+        score: id as i64,
+        achieved_at: 8,
+        revision: 1,
+    };
+    for n in 1..=4 {
+        assert!(league.submit(entry(n), 12).await?);
+    }
+    assert_eq!(
+        league.submit(entry(5), 13).await.unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+    assert!(league.submit(entry(5), 15).await.is_err());
+    assert_eq!(league.top(2).await?, [entry(4), entry(3)]);
+    let bank = Bank::new(s.clone());
+    assert!(league.settle(1, 14, &bank).await.is_err());
+    league.settle(1, 15, &bank).await?;
+    let again = League::open(s, rules, 2, 2, 5).await?;
+    again.settle(1, 20, &bank).await?;
+    assert!(again.settle(2, 30, &bank).await.is_err());
+    assert_eq!(again.archive(0).await?, [entry(4), entry(2)]);
+    assert_eq!(bank.balance((1, 1, 4), 7).await?, 30);
+    assert_eq!(bank.balance((1, 1, 3), 7).await?, 10);
+    Ok(())
+}

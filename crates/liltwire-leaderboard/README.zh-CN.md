@@ -15,3 +15,9 @@ Open → Settling → Settled。CAS 冻结后榜单就是结算快照，新赛�
 ```sh
 cargo +stable run --locked -p liltwire-leaderboard --example close_season
 ```
+
+## 分区赛季
+
+[League](src/league.rs) 固定赛季规则、分区数、每区容量和迟到宽限期。按角色号取模，最多 256 个分区，每区最多 16,384 人。提交同时核对服务端达成时间和收件时间。满分区拒绝新玩家，已有玩家仍可更新。
+
+`top` 合并每区有序前缀，最多返回 1,024 名。开放期间不保证跨分区快照。宽限期结束后，以同一结算号冻结各分区并按全局名次发奖。结算完成后逐分区调用 `archive` 导出完整成绩。参见[回归测试](tests/leaderboard.rs)。

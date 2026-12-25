@@ -1,4 +1,6 @@
 //! Bounded, revisioned seasonal leaderboards with replay-safe settlement.
+mod league;
+pub use league::League;
 use liltwire_economy::Economy;
 use liltwire_profile::{Player, Store};
 use serde::{Deserialize, Serialize};
@@ -66,6 +68,47 @@ fn key(id: u64) -> String {
 fn missing() -> io::Error {
     ErrorKind::NotFound.into()
 }
+fn validate(rules: &Season) -> io::Result<()> {
+    if rules.id == 0
+        || rules.revision == 0
+        || rules.start >= rules.end
+        || rules.currency == 0
+        || rules.rewards.contains(&0)
+        || rules.rewards.len() > 1024
+    {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+
+    Ok(())
+}
+impl Board {
+    fn submit(&mut self, entry: ScoreEntry, capacity: usize) -> io::Result<bool> {
+        if self.state != SeasonState::Open
+            || !(self.rules.start..self.rules.end).contains(&entry.achieved_at)
+            || matches!(entry.player, (0, _, _) | (_, 0, _) | (_, _, 0))
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if let Some(pos) = self.scores.iter().position(|s| s.player == entry.player) {
+            let old = self.scores[pos];
+            if old.revision.checked_add(1) != Some(entry.revision) {
+                return Ok(false);
+            }
+            if old.achieved_at > entry.achieved_at {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            self.scores.remove(pos);
+        } else if entry.revision != 1 {
+            return Ok(false);
+        } else if self.scores.len() >= capacity {
+            return Err(ErrorKind::StorageFull.into());
+        }
+        let pos = self.scores.partition_point(|s| s.order() < entry.order());
+        self.scores.insert(pos, entry);
+
+        Ok(true)
+    }
+}
 impl Leaderboard {
     /// Create a local service.
     pub fn memory() -> Self {
@@ -77,15 +120,7 @@ impl Leaderboard {
     }
     /// Replace the whole configuration before freeze, preserving accepted scores.
     pub async fn publish(&self, rules: Season) -> io::Result<bool> {
-        if rules.id == 0
-            || rules.revision == 0
-            || rules.start >= rules.end
-            || rules.currency == 0
-            || rules.rewards.contains(&0)
-            || rules.rewards.len() > 1024
-        {
-            return Err(ErrorKind::InvalidInput.into());
-        }
+        validate(&rules)?;
         self.0
             .update(&key(rules.id), |current: &mut Option<Board>| {
                 if let Some(b) = current {
@@ -122,29 +157,7 @@ impl Leaderboard {
         self.0
             .update(&key(id), |current: &mut Option<Board>| {
                 let b = current.as_mut().ok_or_else(missing)?;
-                if b.state != SeasonState::Open
-                    || !(b.rules.start..b.rules.end).contains(&entry.achieved_at)
-                    || matches!(entry.player, (0, _, _) | (_, 0, _) | (_, _, 0))
-                {
-                    return Err(ErrorKind::InvalidInput.into());
-                }
-                if let Some(pos) = b.scores.iter().position(|s| s.player == entry.player) {
-                    let old = b.scores[pos];
-                    if old.revision.checked_add(1) != Some(entry.revision) {
-                        return Ok(false);
-                    }
-                    if old.achieved_at > entry.achieved_at {
-                        return Err(ErrorKind::InvalidInput.into());
-                    }
-                    b.scores.remove(pos);
-                } else if entry.revision != 1 {
-                    return Ok(false);
-                } else if b.scores.len() >= 16384 {
-                    return Err(ErrorKind::StorageFull.into());
-                }
-                let pos = b.scores.partition_point(|s| s.order() < entry.order());
-                b.scores.insert(pos, entry);
-                Ok(true)
+                b.submit(entry, 16384)
             })
             .await
     }
