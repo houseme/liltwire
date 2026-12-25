@@ -167,3 +167,125 @@ async fn retired_mail_is_not_redelivered_and_gift_cannot_be_replaced() -> io::Re
     assert_eq!(bank.balance(player, 2).await?, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn reconcile_pages_only_retry_reserved_gifts_and_isolate_ledger_conflicts() -> io::Result<()>
+{
+    use liltwire_mailbox::{Claim, Message};
+    use std::collections::BTreeMap;
+
+    let store = liltwire_profile::Store::memory();
+    let inbox = Mailbox::new(store.clone());
+    let bank = Bank::new(store.clone());
+    let player = (2, 3, 4);
+    inbox
+        .put_attachment(
+            1,
+            Attachment {
+                currency: 1,
+                amount: 17,
+            },
+        )
+        .await?;
+    for id in 1..=5 {
+        inbox
+            .send_mail(
+                Mail {
+                    id,
+                    player,
+                    title: "Gift".into(),
+                    body: String::new(),
+                    attachment: Some(1),
+                    created_at: 1,
+                    expires_at: if id == 1 { 99 } else { 10 },
+                },
+                2,
+            )
+            .await?;
+    }
+    inbox.claim(player, 5, 3, &bank).await?;
+    // A durable reservation can precede a lost response or even the credit itself.
+    store
+        .update(
+            "mail:2:3:4",
+            |(entries, _): &mut (BTreeMap<u64, Message>, BTreeMap<u64, u64>)| {
+                for id in 2..=4 {
+                    entries.get_mut(&id).unwrap().claim = Claim::Pending;
+                }
+                Ok(())
+            },
+        )
+        .await?;
+    let original = bank
+        .credit(player, 1, 17, "mail:2:3:4:2", "mail")
+        .await?
+        .operation_id;
+    bank.credit(player, 1, 1, "mail:2:3:4:3", "conflict")
+        .await?;
+    assert_eq!(inbox.purge_expired(player, 10).await?, 1);
+    let inbox = Mailbox::new(store);
+    assert!(inbox.reconcile_pending(player, 0, 0, &bank).await.is_err());
+    assert!(
+        inbox
+            .reconcile_pending((1, 3, 4), 0, 4, &bank)
+            .await?
+            .is_empty()
+    );
+    let first = inbox.reconcile_pending(player, 0, 1, &bank).await?;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].mail_id, 2);
+    assert_eq!(first[0].result.as_ref().unwrap(), &original);
+    let last = inbox.reconcile_pending(player, 2, 4, &bank).await?;
+    assert_eq!(last.len(), 2);
+    assert_eq!(last[0].mail_id, 3);
+    assert_eq!(
+        last[0].result.as_ref().unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert!(last[1].result.is_ok());
+    assert_eq!(bank.balance(player, 1).await?, 52);
+    assert_eq!(inbox.reconcile_pending(player, 0, 4, &bank).await?.len(), 1);
+    assert_eq!(inbox.purge_expired(player, 11).await?, 2);
+    let page = inbox.list(player, 0, 4, 12).await?;
+    assert_eq!(page[0].claim, Claim::Available);
+    assert_eq!(page[1].claim, Claim::Pending);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_directory_is_paged_scoped_and_only_tracks_attached_mail() -> io::Result<()> {
+    let store = liltwire_profile::Store::memory();
+    let m = Mailbox::indexed(store.clone());
+    m.put_attachment(
+        1,
+        Attachment {
+            currency: 1,
+            amount: 2,
+        },
+    )
+    .await?;
+    for user in [1, 65, 129] {
+        m.send_mail(
+            Mail {
+                id: 1,
+                player: (1, 2, user),
+                title: "Gift".into(),
+                body: String::new(),
+                attachment: (user != 65).then_some(1),
+                created_at: 1,
+                expires_at: 3,
+            },
+            2,
+        )
+        .await?;
+    }
+    let m = Mailbox::indexed(store);
+    assert_eq!(m.recovery_players(1, None, 1).await?, [(1, 2, 1)]);
+    assert_eq!(
+        m.recovery_players(1, Some((1, 2, 1)), 10).await?,
+        [(1, 2, 129)]
+    );
+    assert!(m.recovery_players(64, None, 1).await.is_err());
+    assert!(m.recovery_players(1, None, 65).await.is_err());
+    Ok(())
+}

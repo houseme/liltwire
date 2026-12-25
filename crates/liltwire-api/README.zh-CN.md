@@ -9,7 +9,12 @@
 | POST | /login | 空正文 | 签发给 Client::login 使用的 32 字节数组 |
 | GET | /profile | 空正文 | 当前角色号和档案版本 |
 | POST | /leaderboard | JSON 字段 season、offset、limit（1–100） | 当前服务榜单的公开分数 |
+| POST | /mail/list | JSON 字段 after、limit（1–4），从 after=0 开始 | 以邮件号升序返回当前玩家的邮件，排除游标本身 |
+| POST | /mail/read | JSON 字段 mail_id，十进制 X-Request-Id 必须相同 | 标记已读并返回邮件，不自动领取 |
 | POST | /mail/claim | JSON 字段 mail_id，十进制 X-Request-Id 必须相同 | 经济流水 operation_id |
+| POST | /mail/delete | JSON 字段 mail_id，十进制 X-Request-Id 必须相同 | 首次删除返回 deleted=true，删除标记仍在时重试返回 false |
+
+`GameApi` 通过 [MailView](../liltwire-app/src/business.rs) 返回 mail_id、title、body、created_at、expires_at、read、has_attachment、pending 和 operation_id。按最后一个 mail_id 翻页。pending 表示领取结果仍待核对，确认后 operation_id 为流水号。附件未到账时删除返回 409，先核对原请求。已有的自定义 Router 默认对新增三项返回 404。
 
 读请求可重试。每次成功登录签发新短期票据。领奖使用已验证的区服角色与不可复用的邮件号去重，超时保持原请求号重试。GameApi 与长连接路由共享邮箱和账本。JSON 客户端需保留 64 位整数精度。客户端不得指定目标账号或玩家。实时操作继续走对局通道。
 

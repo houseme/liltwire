@@ -60,7 +60,7 @@ mod endpoints {
         economy::Economy,
         gateway::identity::LoginTicket,
         leaderboard::{Leaderboard, ScoreEntry},
-        mailbox::Mailbox,
+        mailbox::{Claim, Mailbox, Message},
     };
     use async_trait::async_trait;
     use serde_json::json;
@@ -104,6 +104,82 @@ mod endpoints {
         type Response = Vec<ScoreView>;
     }
 
+    /// Recipient view without player identifiers or internal gift references.
+    #[derive(Serialize, Deserialize)]
+    pub struct MailView {
+        /// Stable ID within the authenticated player's inbox.
+        pub mail_id: u64,
+        /// Delivery subject.
+        pub title: String,
+        /// Private message text.
+        pub body: String,
+        /// Creation time in Unix seconds.
+        pub created_at: u64,
+        /// Exclusive deadline for new claims in Unix seconds.
+        pub expires_at: u64,
+        /// Whether the player has marked the message as read.
+        pub read: bool,
+        /// Whether a reward was attached at delivery.
+        pub has_attachment: bool,
+        /// An attempt needs reconciliation with the original mail ID.
+        pub pending: bool,
+        /// Confirmed ledger receipt if the reward has been posted.
+        pub operation_id: Option<u64>,
+    }
+
+    impl From<Message> for MailView {
+        fn from(Message { mail, read, claim }: Message) -> Self {
+            Self {
+                mail_id: mail.id,
+                title: mail.title,
+                body: mail.body,
+                created_at: mail.created_at,
+                expires_at: mail.expires_at,
+                read,
+                has_attachment: mail.attachment.is_some(),
+                pending: claim == Claim::Pending,
+                operation_id: match claim {
+                    Claim::Posted(id) => Some(id),
+                    _ => None,
+                },
+            }
+        }
+    }
+
+    /// Page by exclusive mail ID and a limit of one to four. Start at zero.
+    pub struct ListMail;
+    impl Route for ListMail {
+        const ID: u16 = 60004;
+        const NAME: &'static str = "mail.list";
+        type Request = (u64, u8);
+        type Response = Vec<MailView>;
+    }
+
+    /// Mark a message read without claiming its attachment.
+    pub struct ReadMail;
+    impl Route for ReadMail {
+        const ID: u16 = 60005;
+        const NAME: &'static str = "mail.read";
+        type Request = u64;
+        type Response = MailView;
+    }
+
+    /// Delete by mail ID. Returns false when a deletion marker already exists.
+    pub struct DeleteMail;
+    impl Route for DeleteMail {
+        const ID: u16 = 60006;
+        const NAME: &'static str = "mail.delete";
+        type Request = u64;
+        type Response = bool;
+    }
+
+    fn now() -> Result<u64, ApiError> {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .map_err(|_| ApiError::Unavailable)
+    }
+
     fn error(e: io::Error) -> ApiError {
         match e.kind() {
             io::ErrorKind::PermissionDenied => ApiError::Denied,
@@ -122,6 +198,12 @@ mod endpoints {
     }
 
     impl Services {
+        async fn verified(&self, identity: Option<Identity>) -> Result<Identity, Failure> {
+            let id = identity.ok_or(Failure::Denied)?;
+            owned_profile(&self.profiles, id).await?;
+            Ok(id)
+        }
+
         async fn scores(
             &self,
             season: u64,
@@ -135,14 +217,42 @@ mod endpoints {
                 .collect())
         }
         async fn claim(&self, id: Identity, mail: u64) -> Result<u64, ApiError> {
-            let now = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_err(|_| ApiError::Unavailable)?
-                .as_secs();
             self.mailbox
-                .claim(player(id), mail, now, &*self.economy)
+                .claim(player(id), mail, now()?, &*self.economy)
                 .await
                 .map_err(error)
+        }
+
+        async fn list_mail(
+            &self,
+            id: Identity,
+            after: u64,
+            limit: u8,
+        ) -> Result<Vec<MailView>, ApiError> {
+            let page = self
+                .mailbox
+                .list(player(id), after, usize::from(limit), now()?)
+                .await
+                .map_err(error)?;
+            Ok(page.into_iter().map(MailView::from).collect())
+        }
+
+        async fn read_mail(&self, id: Identity, mail: u64) -> Result<MailView, ApiError> {
+            self.mailbox
+                .read(player(id), mail, now()?)
+                .await
+                .map(MailView::from)
+                .map_err(error)
+        }
+
+        async fn delete_mail(&self, id: Identity, mail: u64) -> Result<bool, ApiError> {
+            self.mailbox.delete(player(id), mail).await.map_err(|e| {
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    ApiError::Conflict
+                } else {
+                    error(e)
+                }
+            })
         }
     }
     impl Module for Arc<Services> {
@@ -152,15 +262,38 @@ mod endpoints {
             routes.register::<ClaimMail, _, _>(move |ctx, mail| {
                 let services = services.clone();
                 async move {
-                    let id = ctx.identity.ok_or(Failure::Denied)?;
-                    owned_profile(&services.profiles, id).await?;
+                    let id = services.verified(ctx.identity).await?;
                     services.claim(id, mail).await.map_err(failure)
+                }
+            })?;
+            let services = self.clone();
+            routes.register::<ListMail, _, _>(move |ctx, (after, limit)| {
+                let services = services.clone();
+                async move {
+                    let id = services.verified(ctx.identity).await?;
+                    services.list_mail(id, after, limit).await.map_err(failure)
+                }
+            })?;
+            let services = self.clone();
+            routes.register::<ReadMail, _, _>(move |ctx, mail| {
+                let services = services.clone();
+                async move {
+                    let id = services.verified(ctx.identity).await?;
+                    services.read_mail(id, mail).await.map_err(failure)
+                }
+            })?;
+            let services = self.clone();
+            routes.register::<DeleteMail, _, _>(move |ctx, mail| {
+                let services = services.clone();
+                async move {
+                    let id = services.verified(ctx.identity).await?;
+                    services.delete_mail(id, mail).await.map_err(failure)
                 }
             })?;
             routes.register::<Scores, _, _>(move |ctx, (season, offset, limit)| {
                 let services = self.clone();
                 async move {
-                    owned_profile(&services.profiles, ctx.identity.ok_or(Failure::Denied)?).await?;
+                    services.verified(ctx.identity).await?;
                     services
                         .scores(season, offset as usize, limit as usize)
                         .await
@@ -234,6 +367,15 @@ mod endpoints {
         }
         async fn claim(&self, id: Identity, mail: u64) -> ApiResponse {
             Ok(json!({"operation_id":self.services.claim(id,mail).await?}))
+        }
+        async fn list_mail(&self, id: Identity, after: u64, limit: u8) -> ApiResponse {
+            Ok(json!(self.services.list_mail(id, after, limit).await?))
+        }
+        async fn read_mail(&self, id: Identity, mail: u64) -> ApiResponse {
+            Ok(json!(self.services.read_mail(id, mail).await?))
+        }
+        async fn delete_mail(&self, id: Identity, mail: u64) -> ApiResponse {
+            Ok(json!({"deleted":self.services.delete_mail(id, mail).await?}))
         }
     }
 }

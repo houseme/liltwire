@@ -4,7 +4,7 @@ use liltwire_economy::Economy;
 use liltwire_profile::{Player, Store};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, ErrorKind},
 };
 
@@ -44,6 +44,14 @@ pub enum Claim {
     /// Confirmed economy operation.
     Posted(u64),
 }
+/// Outcome of retrying one durable reservation during inbox reconciliation.
+#[derive(Debug)]
+pub struct ClaimRecovery {
+    /// Exclusive cursor for the next page after processing this entry.
+    pub mail_id: u64,
+    /// Original ledger operation number or the individual failure to reconcile.
+    pub result: io::Result<u64>,
+}
 /// Stored mail, returned only to the verified recipient.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Message {
@@ -72,15 +80,62 @@ fn active(message: &Message, player: Player, now: u64) -> bool {
 }
 /// Supply a trusted, scoped player from the authenticated session on all user calls.
 #[derive(Clone)]
-pub struct Mailbox(Store);
+pub struct Mailbox(Store, bool);
 impl Mailbox {
     /// Start a local mailbox.
     pub fn memory() -> Self {
-        Self(Store::memory())
+        Self::new(Store::memory())
     }
     /// Reuse a store and its connection limits.
     pub fn new(store: Store) -> Self {
-        Self(store)
+        Self(store, false)
+    }
+    /// Enable the append-only recipient index on all delivery replicas.
+    /// Backfill existing recipients with [Self::track_player] before switching.
+    pub fn indexed(store: Store) -> Self {
+        Self(store, true)
+    }
+
+    /// Record a trusted recipient before publishing any attachment. A crash
+    /// between these operations leaves a harmless extra scan candidate.
+    pub async fn track_player(&self, player: Player) -> io::Result<bool> {
+        if matches!(player, (0, _, _) | (_, 0, _) | (_, _, 0)) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.0
+            .update(
+                &format!("mail-index:v1:{}", player.2 % 64),
+                |players: &mut BTreeSet<Player>| {
+                    if players.contains(&player) {
+                        return Ok(false);
+                    }
+                    if players.len() >= 16384 {
+                        return Err(ErrorKind::StorageFull.into());
+                    }
+                    Ok(players.insert(player))
+                },
+            )
+            .await
+    }
+
+    /// Scan one of 64 shards with an exclusive player cursor. Run
+    /// [Self::reconcile_pending] for each candidate. Never treat index
+    /// membership as permission to read or claim another player's mail.
+    pub async fn recovery_players(
+        &self,
+        shard: u8,
+        after: Option<Player>,
+        limit: usize,
+    ) -> io::Result<Vec<Player>> {
+        if shard >= 64 || !(1..=64).contains(&limit) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let players: BTreeSet<Player> = self.0.read(&format!("mail-index:v1:{shard}")).await?;
+        Ok(players
+            .into_iter()
+            .filter(|p| after.is_none_or(|old| *p > old))
+            .take(limit)
+            .collect())
     }
     /// Store an immutable attachment. Reusing a key with different content fails.
     pub async fn put_attachment(&self, id: u64, reward: Attachment) -> io::Result<()> {
@@ -117,6 +172,9 @@ impl Mailbox {
         }
         if let Some(id) = mail.attachment {
             self.gift(id).await?;
+            if self.1 {
+                self.track_player(mail.player).await?;
+            }
         }
         self.0
             .update(&key(mail.player), |inbox: &mut Inbox| {
@@ -228,6 +286,60 @@ impl Mailbox {
         if let Claim::Posted(receipt) = claim {
             return Ok(receipt);
         }
+        self.post_reserved(&key, player, id, gift, economy).await
+    }
+
+    /// Retry pending claims in ascending ID order, including expired reservations.
+    /// Start at zero and advance past the last returned ID. A batch can include
+    /// both successes and failures. Keep failed IDs for a later pass and start
+    /// a fresh scan at zero to cover reservations created behind the cursor.
+    ///
+    /// # Errors
+    /// Rejects limits outside 1..=128 or an unreadable inbox. Each credit uses
+    /// the original business key and is confirmed independently. A concurrent
+    /// delete after confirmation can surface as a per-entry NotFound error.
+    pub async fn reconcile_pending(
+        &self,
+        player: Player,
+        after: u64,
+        limit: usize,
+        economy: &dyn Economy,
+    ) -> io::Result<Vec<ClaimRecovery>> {
+        if !(1..=128).contains(&limit) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let key = key(player);
+        let inbox: Inbox = self.0.read(&key).await?;
+        let pending: Vec<_> = inbox
+            .active
+            .into_iter()
+            .filter(|(id, m)| *id > after && m.claim == Claim::Pending)
+            .take(limit)
+            .map(|(id, m)| {
+                if m.mail.player != player || m.mail.id != id {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                Ok((id, m.mail.attachment.ok_or(ErrorKind::InvalidData)?))
+            })
+            .collect::<io::Result<_>>()?;
+        let mut results = Vec::with_capacity(pending.len());
+        for (id, gift) in pending {
+            results.push(ClaimRecovery {
+                mail_id: id,
+                result: self.post_reserved(&key, player, id, gift, economy).await,
+            });
+        }
+        Ok(results)
+    }
+
+    async fn post_reserved(
+        &self,
+        key: &str,
+        player: Player,
+        id: u64,
+        gift: u64,
+        economy: &dyn Economy,
+    ) -> io::Result<u64> {
         let a = self.gift(gift).await?;
         // The reservation is durable before this external effect. Do not
         // include the attempt time or connection generation in the key.
@@ -237,7 +349,7 @@ impl Mailbox {
             .await?
             .operation_id;
         self.0
-            .update(&key, |inbox: &mut Inbox| {
+            .update(key, |inbox: &mut Inbox| {
                 let m = inbox.active.get_mut(&id).ok_or_else(missing)?;
                 if m.mail.player != player
                     || m.mail.attachment != Some(gift)

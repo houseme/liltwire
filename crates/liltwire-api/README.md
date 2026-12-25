@@ -9,7 +9,12 @@ Start `ApiServer::serve` on a dedicated loopback listener behind a trusted TLS p
 | POST | /login | Empty body | A fresh ticket as an array of 32 octets for Client::login |
 | GET | /profile | Empty body | Authenticated character and profile revision |
 | POST | /leaderboard | JSON season, offset, limit (1–100) | Public scores for the service's board |
+| POST | /mail/list | JSON after, limit (1–4), starting at after=0 | Messages in ascending ID order, excluding the cursor |
+| POST | /mail/read | JSON mail_id and matching decimal X-Request-Id | Mark read and return the message without claiming |
 | POST | /mail/claim | JSON mail_id and matching decimal X-Request-Id | Ledger operation_id |
+| POST | /mail/delete | JSON mail_id and matching decimal X-Request-Id | deleted=true on removal, false on retry while the marker exists |
+
+`GameApi` returns [MailView](../liltwire-app/src/business.rs) fields mail_id, title, body, created_at, expires_at, read, has_attachment, pending and operation_id. Page using the last mail_id. A pending claim requires reconciliation. A posted claim carries its ledger operation_id. Deleting before reward confirmation returns 409. Reconcile the original request first. Existing custom routers return 404 by default for the three new operations.
 
 Reads are repeatable. Each successful login creates a new short-lived grant. A claim uses the scoped player and immutable mail ID as its business key. Keep that key across retries, including timeouts. GameApi delegates to the same mailbox and ledger as the typed World route. JSON IDs are integers, so clients must preserve 64-bit precision. Account and player selectors are never accepted from clients. Use the realtime channel for gameplay.
 

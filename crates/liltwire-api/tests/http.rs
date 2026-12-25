@@ -167,3 +167,30 @@ async fn pagination_and_request_ids_are_checked_before_domain_dispatch() {
     .await;
     request(addr, "GET /profile", &format!("{AUTH}\r\n{AUTH}"), "", 401).await;
 }
+
+#[tokio::test]
+async fn inbox_contract_checks_paging_and_writes_even_on_legacy_routers() {
+    let addr = serve(50).await;
+    for body in [
+        r#"{"after":0,"limit":0}"#,
+        r#"{"after":0,"limit":5}"#,
+        r#"{"after":0,"limit":1,"player":7}"#,
+    ] {
+        request(addr, "POST /mail/list", AUTH, body, 400).await;
+    }
+    request(
+        addr,
+        "POST /mail/list",
+        AUTH,
+        r#"{"after":0,"limit":1}"#,
+        404,
+    )
+    .await;
+    let ok = format!("{AUTH}\r\nX-Request-Id: 7");
+    for path in ["POST /mail/read", "POST /mail/delete"] {
+        request(addr, path, AUTH, r#"{"mail_id":7}"#, 400).await;
+        request(addr, path, &ok, r#"{"mail_id":8}"#, 400).await;
+        request(addr, path, &ok, r#"{"mail_id":7,"account":7}"#, 400).await;
+        request(addr, path, &ok, r#"{"mail_id":7}"#, 404).await;
+    }
+}

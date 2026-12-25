@@ -79,6 +79,19 @@ pub trait Router: Authorize {
     ) -> ApiResponse;
     /// The immutable mail ID doubles as an idempotency key within the player's inbox.
     async fn claim(&self, identity: Identity, mail_id: u64) -> ApiResponse;
+    /// List up to four visible messages after an exclusive ID cursor.
+    /// Inbox management is opt-in for existing routers.
+    async fn list_mail(&self, _identity: Identity, _after: u64, _limit: u8) -> ApiResponse {
+        Err(ApiError::Missing)
+    }
+    /// Mark one message as read and return its current view.
+    async fn read_mail(&self, _identity: Identity, _mail_id: u64) -> ApiResponse {
+        Err(ApiError::Missing)
+    }
+    /// Delete a message only after any attached reward is confirmed.
+    async fn delete_mail(&self, _identity: Identity, _mail_id: u64) -> ApiResponse {
+        Err(ApiError::Missing)
+    }
 }
 
 #[derive(Deserialize)]
@@ -91,7 +104,14 @@ struct Page {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Claim {
+struct MailPage {
+    after: u64,
+    limit: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailRequest {
     mail_id: u64,
 }
 
@@ -144,23 +164,39 @@ async fn dispatch(service: &dyn Router, request: Request<Incoming>) -> ApiRespon
             }
             service.leaderboard(id, p.season, p.offset, p.limit).await
         }
-        (Method::POST, "/mail/claim") => {
-            let c: Claim = serde_json::from_slice(&bytes).map_err(|_| Invalid)?;
-            if c.mail_id == 0
-                || parts.headers.get_all("x-request-id").iter().count() != 1
-                || parts
-                    .headers
-                    .get("x-request-id")
-                    .and_then(|v| v.to_str().ok())
-                    != Some(c.mail_id.to_string().as_str())
-            {
+        (Method::POST, "/mail/list") => {
+            let p: MailPage = serde_json::from_slice(&bytes).map_err(|_| Invalid)?;
+            if !(1..=4).contains(&p.limit) {
                 return Err(Invalid);
             }
-            service.claim(id, c.mail_id).await
+            service.list_mail(id, p.after, p.limit).await
+        }
+        (Method::POST, "/mail/claim") => service.claim(id, mail_id(&bytes, &parts.headers)?).await,
+        (Method::POST, "/mail/read") => {
+            service
+                .read_mail(id, mail_id(&bytes, &parts.headers)?)
+                .await
+        }
+        (Method::POST, "/mail/delete") => {
+            service
+                .delete_mail(id, mail_id(&bytes, &parts.headers)?)
+                .await
         }
         (Method::GET, "/profile") | (Method::POST, "/login") => Err(Invalid),
         _ => Err(Missing),
     }
+}
+
+fn mail_id(bytes: &[u8], headers: &hyper::HeaderMap) -> Result<u64, ApiError> {
+    let MailRequest { mail_id } = serde_json::from_slice(bytes).map_err(|_| ApiError::Invalid)?;
+    let mut ids = headers.get_all("x-request-id").iter();
+    if mail_id == 0
+        || ids.next().and_then(|v| v.to_str().ok()) != Some(mail_id.to_string().as_str())
+        || ids.next().is_some()
+    {
+        return Err(ApiError::Invalid);
+    }
+    Ok(mail_id)
 }
 
 fn response(result: ApiResponse) -> Response<Full<Bytes>> {
