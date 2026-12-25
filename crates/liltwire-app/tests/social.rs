@@ -136,3 +136,76 @@ async fn reopen_groups_and_reports() -> io::Result<()> {
     setup(open().await?).await?;
     check(open().await?).await
 }
+
+#[tokio::test]
+async fn independent_features_preserve_exit_block_and_report_paths() -> io::Result<()> {
+    use liltwire_app::social::SocialFeatures;
+    #[track_caller]
+    fn disabled<T>(result: io::Result<T>) {
+        assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::Unsupported));
+    }
+    let store = Store::memory();
+    let service = Social::new(store.clone(), 1, 3)?;
+    let (a, b, c) = (user(1), user(2), user(3));
+    service.request(a, 2).await?;
+    service.accept(b, 1).await?;
+    service.request(a, 3).await?;
+    let party = service.create(a, GroupKind::Party, 4).await?;
+    let guild = service.create(a, GroupKind::Guild, 4).await?;
+    for group in [party, guild] {
+        service.invite(a, group, 2).await?;
+        service.join(b, group).await?;
+        service.invite(a, group, 3).await?;
+    }
+    let restricted = Social::new(store.clone(), 1, 3)?.with_features(SocialFeatures {
+        parties: false,
+        friends: false,
+        ..Default::default()
+    });
+    disabled(restricted.request(c, 2).await);
+    disabled(restricted.accept(c, 1).await);
+    disabled(restricted.friends(b).await);
+    disabled(restricted.requests(c).await);
+    disabled(restricted.create(c, GroupKind::Party, 2).await);
+    disabled(restricted.invite(a, party, 3).await);
+    disabled(restricted.join(c, party).await);
+    disabled(restricted.members(b, party).await);
+    disabled(restricted.match_request(a, party, 1, &[1, 2]).await);
+    for channel in [Channel::Direct(2), Channel::Group(party)] {
+        disabled(restricted.send(a, channel, 1, "blocked", 10).await);
+    }
+    assert!(restricted.join(c, guild).await?);
+    let msg = restricted
+        .send(a, Channel::Group(guild), 1, "guild", 10)
+        .await?;
+    let party_only = Social::new(store.clone(), 1, 3)?.with_features(SocialFeatures {
+        guilds: false,
+        ..Default::default()
+    });
+    disabled(party_only.members(a, guild).await);
+    disabled(party_only.send(a, Channel::Group(guild), 2, "no", 11).await);
+    assert_eq!(
+        party_only
+            .match_request(a, party, 1, &[1, 2])
+            .await?
+            .members
+            .len(),
+        2
+    );
+    assert_eq!(party_only.friends(b).await?, [1]);
+    let quiet = Social::new(store, 1, 3)?.with_features(SocialFeatures {
+        chat: false,
+        ..Default::default()
+    });
+    disabled(quiet.messages(b, 0, 10).await);
+    disabled(quiet.send(a, Channel::Direct(2), 2, "no", 11).await);
+    restricted.remove(a, 2).await?;
+    restricted.leave(b, party).await?;
+    assert!(restricted.block(b, 1).await?);
+    assert!(quiet.report(b, msg, 1).await?);
+    assert_eq!(service.reports(0, 10).await?.len(), 1);
+    assert_eq!(service.members(a, party).await?, [1]);
+    assert!(service.friends(a).await?.is_empty());
+    assert!(service.request(a, 2).await.is_err());
+    Ok(())
+}

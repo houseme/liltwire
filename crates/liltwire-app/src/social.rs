@@ -110,12 +110,52 @@ impl State {
     }
 }
 
+/// Per-host switches for social activity. Existing relationships and evidence
+/// survive changes. Use the same policy on all replicas serving the realm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SocialFeatures {
+    /// Friend requests, lists and direct messaging.
+    pub friends: bool,
+    /// Party membership, group sends and matchmaking.
+    pub parties: bool,
+    /// Guild membership and group sends.
+    pub guilds: bool,
+    /// Sending and reading chat. Reporting and review remain available.
+    pub chat: bool,
+}
+
+impl Default for SocialFeatures {
+    fn default() -> Self {
+        Self {
+            friends: true,
+            parties: true,
+            guilds: true,
+            chat: true,
+        }
+    }
+}
+
+impl SocialFeatures {
+    fn require_friends(self) -> io::Result<()> {
+        self.friends.then_some(()).ok_or_else(|| Unsupported.into())
+    }
+
+    fn require_group(self, kind: GroupKind) -> io::Result<()> {
+        match kind {
+            GroupKind::Party if self.parties => Ok(()),
+            GroupKind::Guild if self.guilds => Ok(()),
+            _ => Err(Unsupported.into()),
+        }
+    }
+}
+
 /// Realm-local service. Use a dedicated Store shared with moderation.
 pub struct Social {
     store: Store,
     scope: (u32, u32),
     key: String,
     moderation: ModerationService,
+    features: SocialFeatures,
 }
 impl Social {
     /// Bind to one nonzero region and realm.
@@ -124,12 +164,21 @@ impl Social {
             return Err(InvalidInput.into());
         }
         Ok(Self {
+            features: SocialFeatures::default(),
             moderation: ModerationService::new(store.clone()),
             store,
             scope: (region, realm),
             key: format!("social:v1:{region}:{realm}"),
         })
     }
+    /// Restrict the default full service. Disabled operations return
+    /// `Unsupported`. Players can always remove a friendship, leave, block
+    /// or report an earlier delivery. Chat history retains its audience.
+    pub fn with_features(mut self, features: SocialFeatures) -> Self {
+        self.features = features;
+        self
+    }
+
     fn user(&self, id: Identity) -> io::Result<u64> {
         id.validate()?;
         if (id.region_id, id.realm_id) != self.scope {
@@ -153,6 +202,7 @@ impl Social {
 
     /// Request friendship without adding the recipient until acceptance.
     pub async fn request(&self, id: Identity, target: u64) -> io::Result<bool> {
+        self.features.require_friends()?;
         let me = self.peers(id, target)?;
         self.update(|s| {
             if s.blocked(me, target) {
@@ -170,6 +220,7 @@ impl Social {
     }
     /// Accept a pending request addressed to this player.
     pub async fn accept(&self, id: Identity, from: u64) -> io::Result<bool> {
+        self.features.require_friends()?;
         let me = self.peers(id, from)?;
         self.update(|s| {
             if s.friends.contains(&pair(me, from)) {
@@ -188,6 +239,7 @@ impl Social {
     }
     /// Read pending senders in this realm.
     pub async fn requests(&self, id: Identity) -> io::Result<Vec<u64>> {
+        self.features.require_friends()?;
         let me = self.user(id)?;
         Ok(self
             .read()
@@ -199,6 +251,7 @@ impl Social {
     }
     /// Return both directions of accepted relationships.
     pub async fn friends(&self, id: Identity) -> io::Result<Vec<u64>> {
+        self.features.require_friends()?;
         let me = self.user(id)?;
         Ok(self
             .read()
@@ -253,6 +306,7 @@ impl Social {
 
     /// Start a group as its first member and leader.
     pub async fn create(&self, id: Identity, kind: GroupKind, limit: usize) -> io::Result<u64> {
+        self.features.require_group(kind)?;
         let me = self.user(id)?;
         if !(2..=match kind {
             GroupKind::Party => 8,
@@ -289,6 +343,7 @@ impl Social {
         let me = self.peers(id, target)?;
         self.update(|s| {
             let g = s.groups.get(&group).ok_or(NotFound)?;
+            self.features.require_group(g.kind)?;
             if g.owner != me || g.members.iter().any(|m| s.blocked(*m, target)) {
                 return Err(PermissionDenied.into());
             }
@@ -311,6 +366,7 @@ impl Social {
         let me = self.user(id)?;
         self.update(|s| {
             let g = s.groups.get(&group).ok_or(NotFound)?;
+            self.features.require_group(g.kind)?;
             if g.members.contains(&me) {
                 return Ok(false);
             }
@@ -354,6 +410,7 @@ impl Social {
         let me = self.user(id)?;
         let mut s = self.read().await?;
         let g = s.groups.remove(&group).ok_or(NotFound)?;
+        self.features.require_group(g.kind)?;
         if !g.members.contains(&me) {
             return Err(PermissionDenied.into());
         }
@@ -367,6 +424,7 @@ impl Social {
         mode: u32,
         roles: &[u16],
     ) -> io::Result<MatchRequest> {
+        self.features.require_group(GroupKind::Party)?;
         let me = self.user(id)?;
         let s = self.read().await?;
         let g = s.groups.get(&group).ok_or(NotFound)?;
@@ -403,6 +461,9 @@ impl Social {
         now: u64,
     ) -> io::Result<u64> {
         let me = self.user(id)?;
+        if !self.features.chat || matches!(channel, Channel::Direct(_)) && !self.features.friends {
+            return Err(Unsupported.into());
+        }
         if sequence == 0
             || now == 0
             || body.trim().is_empty()
@@ -434,6 +495,7 @@ impl Social {
                 }
                 Channel::Group(group) => {
                     let g = s.groups.get(&group).ok_or(NotFound)?;
+                    self.features.require_group(g.kind)?;
                     if !g.members.contains(&me) {
                         return Err(PermissionDenied.into());
                     }
@@ -484,6 +546,9 @@ impl Social {
 
     /// Read at most 64 visible messages after the exclusive cursor.
     pub async fn messages(&self, id: Identity, after: u64, limit: usize) -> io::Result<Vec<Chat>> {
+        if !self.features.chat {
+            return Err(Unsupported.into());
+        }
         let me = self.user(id)?;
         if !(1..=64).contains(&limit) {
             return Err(InvalidInput.into());
