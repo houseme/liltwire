@@ -49,6 +49,23 @@ impl Subscription {
             serial: Mutex::new(()),
         })
     }
+    fn cursor_key(&self, producer: &str) -> String {
+        let stream = format!("{}/{}/{}", self.name, self.topic, producer);
+        format!("bus:cursor:{}", blake3::hash(stream.as_bytes()))
+    }
+
+    /// First missing sequence for a producer. Check it before repairing a
+    /// blocked stream. This read never advances the durable cursor.
+    pub async fn next_sequence(&self, producer: &str) -> io::Result<u64> {
+        if !valid(producer) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let cursor: Cursor = self.store.read(&self.cursor_key(producer)).await?;
+        cursor
+            .sequence
+            .checked_add(1)
+            .ok_or(ErrorKind::StorageFull.into())
+    }
     /// Skip replays and return WouldBlock for sequence gaps.
     pub async fn dispatch(&self, event: &EventEnvelope) -> io::Result<Outcome> {
         event.validate()?;
@@ -56,8 +73,7 @@ impl Subscription {
             return Err(ErrorKind::InvalidData.into());
         }
         let _guard = self.serial.lock().await;
-        let stream = format!("{}/{}/{}", self.name, self.topic, event.producer);
-        let key = format!("bus:cursor:{}", blake3::hash(stream.as_bytes()));
+        let key = self.cursor_key(&event.producer);
         let current: Cursor = self.store.read(&key).await?;
         if current.sequence == event.sequence && current.id != event.id {
             return Err(ErrorKind::InvalidData.into());

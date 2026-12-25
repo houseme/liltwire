@@ -21,3 +21,7 @@ Run `cargo +stable test -p liltwire-eventbus` with local loopback access.
 ```sh
 cargo +stable run --locked -p liltwire-eventbus --example consume_score
 ```
+
+## Gaps and dead letters
+
+Use `Subscription::next_sequence(producer)` to inspect the next required sequence. Restore missing events from the source journal before [audited replay](../liltwire-app/src/repair.rs). Keep business effects idempotent.

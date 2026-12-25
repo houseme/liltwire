@@ -19,3 +19,7 @@
 ```sh
 cargo +stable run --locked -p liltwire-eventbus --example consume_score
 ```
+
+## 缺号与死信
+
+先调用 `Subscription::next_sequence(producer)` 查询持久消费水位所对应的下一个序号。按源日志补齐缺口后，使用[受审计重放](../liltwire-app/src/repair.rs)恢复死信。外部副作用仍需去重。

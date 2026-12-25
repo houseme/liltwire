@@ -48,10 +48,8 @@ impl OutboxBus {
         deadline: Duration,
         stop: CancellationToken,
     ) -> io::Result<()> {
-        if deadline.is_zero() || deadline > Duration::from_secs(86400) {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        let d = OutboxDispatcher::new(self.0.clone(), worker, config)?;
+        let d = OutboxDispatcher::new(self.0.clone(), worker, config)?
+            .with_handler_timeout(deadline)?;
         d.run(stop, |raw| async move {
             let Ok(event) = EventEnvelope::decode(&raw.event.payload) else {
                 return Delivery::DeadLetter;
@@ -59,11 +57,9 @@ impl OutboxBus {
             if raw.event.id != event.id || raw.event.topic != event.topic {
                 return Delivery::DeadLetter;
             }
-            match tokio::time::timeout(deadline, subscription.dispatch(&event)).await {
-                Ok(Ok(_)) => Delivery::Ack,
-                Ok(Err(e))
-                    if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::InvalidData) =>
-                {
+            match subscription.dispatch(&event).await {
+                Ok(_) => Delivery::Ack,
+                Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::InvalidData) => {
                     Delivery::DeadLetter
                 }
                 _ => Delivery::Retry,

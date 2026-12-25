@@ -24,7 +24,10 @@ use async_trait::async_trait;
 use std::{
     fmt,
     io::{self, ErrorKind},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::Duration,
 };
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
@@ -218,6 +221,8 @@ pub struct OutboxDispatcher {
     queue: Arc<dyn OutboxStore>,
     worker: String,
     config: DispatcherConfig,
+    handler_timeout: Option<Duration>,
+    handler_timeouts: AtomicU64,
 }
 
 impl OutboxDispatcher {
@@ -239,11 +244,30 @@ impl OutboxDispatcher {
             queue,
             worker,
             config,
+            handler_timeout: None,
+            handler_timeouts: AtomicU64::new(0),
         })
     }
 
+    /// Bound each handler attempt independently of lease renewals. An elapsed
+    /// deadline drops the future and follows the normal retry/dead-letter
+    /// policy. A remote side effect may still complete. Deduplicate by event ID.
+    /// Store calls have separate deadlines. The default preserves unbounded waits.
+    pub fn with_handler_timeout(mut self, limit: Duration) -> io::Result<Self> {
+        if limit.is_zero() || limit > Duration::from_secs(86400) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.handler_timeout = Some(limit);
+        Ok(self)
+    }
+
+    /// Number of timed-out attempts observed by this dispatcher.
+    pub fn handler_timeouts(&self) -> u64 {
+        self.handler_timeouts.load(Relaxed)
+    }
+
     /// Stop accepting work on cancellation and finish an in-flight handler.
-    /// Bound handler latency in the application. Dropping this future aborts
+    /// Use [Self::with_handler_timeout] to bound cooperative handlers. Dropping this future aborts
     /// processing and a remaining lease will expire. Store errors or lease
     /// loss stop the worker so its supervisor can report and restart it.
     pub async fn run<F: Future<Output = Delivery> + Send>(
@@ -268,8 +292,25 @@ impl OutboxDispatcher {
                     () = sleep(self.config.poll_interval) => continue,
                 }
             };
+            if Instant::now() >= started + ttl {
+                return Err(lost());
+            }
             let lease = Arc::new(lease);
-            let delivery = handler(lease.clone());
+            let deadline = self.handler_timeout.map(|limit| Instant::now() + limit);
+            let attempt = handler(lease.clone());
+            let delivery = async move {
+                let Some(deadline) = deadline else {
+                    return attempt.await;
+                };
+                tokio::select! {
+                    biased;
+                    () = sleep_until(deadline) => {
+                        self.handler_timeouts.fetch_add(1, Relaxed);
+                        Delivery::Retry
+                    }
+                    outcome = attempt => outcome,
+                }
+            };
             tokio::pin!(delivery);
             let outcome = loop {
                 let expires = started + ttl;

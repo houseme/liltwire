@@ -214,3 +214,55 @@ async fn cluster_lifecycle() -> io::Result<()> {
     let queue = RedisOutbox::new(RedisBackend::connect_cluster(nodes.split(','), &prefix).await?);
     lifecycle(&queue, &queue).await
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_stuck_handler_times_out_across_renewals_and_reaches_dead_letters() -> io::Result<()> {
+    let queue = Arc::new(MemoryOutbox::new());
+    let original = event();
+    queue.append(original.clone()).await?;
+    let stop = CancellationToken::new();
+    let worker = OutboxDispatcher::new(
+        queue.clone(),
+        "orders",
+        DispatcherConfig {
+            lease_ttl: TTL,
+            max_attempts: 2,
+            retry_delay: Duration::ZERO,
+            ..Default::default()
+        },
+    )?
+    .with_handler_timeout(TTL * 2)?;
+    let run = worker.run(stop.clone(), |lease| {
+        assert_eq!(lease.event.id, original.id);
+        if lease.attempt == 2 {
+            stop.cancel();
+        }
+        std::future::pending()
+    });
+    tokio::time::timeout(TTL * 5, run).await??;
+    assert_eq!(worker.handler_timeouts(), 2);
+    assert_eq!(queue.dead_letters(1).await?, [original]);
+    assert_eq!(queue.stats().await?.pending, 0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatcher_deadlines_preserve_success_and_reject_invalid_budgets() -> io::Result<()> {
+    let queue = Arc::new(MemoryOutbox::new());
+    let new = || OutboxDispatcher::new(queue.clone(), "orders", DispatcherConfig::default());
+    for duration in [Duration::ZERO, Duration::MAX] {
+        assert!(new()?.with_handler_timeout(duration).is_err());
+    }
+    queue.append(event()).await?;
+    let stop = CancellationToken::new();
+    let worker = new()?.with_handler_timeout(TTL)?;
+    worker
+        .run(stop.clone(), |_| {
+            stop.cancel();
+            std::future::ready(Delivery::Ack)
+        })
+        .await?;
+    assert_eq!(worker.handler_timeouts(), 0);
+    assert_eq!(queue.stats().await?.pending, 0);
+    Ok(())
+}

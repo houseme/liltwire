@@ -63,8 +63,10 @@ async fn rejects_gaps_schema_conflicts_and_suppresses_repeated_messages() -> io:
         s.dispatch(&event(2)).await.unwrap_err().kind(),
         ErrorKind::WouldBlock
     );
+    assert_eq!(s.next_sequence("west").await?, 1);
     assert_eq!(s.dispatch(&event(1)).await?, Outcome::Applied);
     let after = sub(store, c.clone());
+    assert_eq!(after.next_sequence("west").await?, 2);
     assert_eq!(after.dispatch(&event(1)).await?, Outcome::Duplicate);
     let mut bad = event(2);
     bad.schema_version = 5;
