@@ -37,6 +37,12 @@ jobs:
           cargo +stable run --locked -p liltwire-cli -- protocol check crates/liltwire-protocol/tests/fixtures/business_v1.rs crates/liltwire-app/src/business.rs
           cargo +stable run --locked -p liltwire-cli -- protocol release crates/liltwire-protocol/tests/fixtures/encounter_v1.rs tools/liltwire-cli/templates/lib.rs tools/liltwire-cli/templates/rules.toml tools/liltwire-cli/tests/fixtures/encounter-release.toml > target/release-proof.toml
           cat target/release-proof.toml
+      - name: Keep protocol, configuration and rollback proof
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-proof-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/release-proof.toml
+          if-no-files-found: error
       - name: Check generated SDKs and reconnect in headless Chrome
         run: |
           npm install --prefix "$RUNNER_TEMP/liltwire-sdk" --no-save --ignore-scripts typescript@5.9.3
