@@ -43,9 +43,19 @@ struct Sample {
 /// Share one handle with the service and its background sampler.
 /// Keep one sample per deployment scope, without IDs or message contents.
 #[derive(Clone, Default)]
-pub struct CapacityMetrics(watch::Sender<Option<Sample>>);
+pub struct CapacityMetrics {
+    samples: watch::Sender<Option<Sample>>,
+    limits: Option<CapacityLimits>,
+}
 
 impl CapacityMetrics {
+    /// Include five fixed reason gauges on this handle's Prometheus scrapes.
+    /// Other clones share samples but keep their own thresholds.
+    pub fn with_alerts(mut self, limits: CapacityLimits) -> Self {
+        self.limits = Some(limits);
+        self
+    }
+
     /// Replace the complete sample only after all sources succeed. On error
     /// retain the previous sample and alert on its increasing age.
     pub fn record(
@@ -55,7 +65,7 @@ impl CapacityMetrics {
         views: ViewStats,
         replays: u64,
     ) {
-        self.0.send_replace(Some(Sample {
+        self.samples.send_replace(Some(Sample {
             directory,
             outbox,
             views,
@@ -67,7 +77,12 @@ impl CapacityMetrics {
     /// Evaluate one coherent snapshot without I/O. Only report data quality
     /// when the sample is missing or stale. Leases count down between samples.
     pub fn alerts(&self, limits: CapacityLimits) -> Vec<CapacityAlert> {
-        let Some(sample) = *self.0.borrow() else {
+        let sample = *self.samples.borrow();
+        Self::evaluate(sample, limits)
+    }
+
+    fn evaluate(sample: Option<Sample>, limits: CapacityLimits) -> Vec<CapacityAlert> {
+        let Some(sample) = sample else {
             return vec![CapacityAlert::Missing];
         };
         let age = sample.captured.elapsed();
@@ -94,13 +109,30 @@ impl CapacityMetrics {
 
     /// Append fixed-cardinality Prometheus text to a host scrape.
     pub fn append_metrics(&self, out: &mut String) {
+        let sample = *self.samples.borrow();
+        if let Some(limits) = self.limits {
+            let active = Self::evaluate(sample, limits);
+            for (alert, reason) in [
+                (CapacityAlert::Missing, "missing"),
+                (CapacityAlert::Stale, "stale"),
+                (CapacityAlert::LeaseExpiring, "lease_expiring"),
+                (CapacityAlert::OutboxLag, "outbox_lag"),
+                (CapacityAlert::DeadLetters, "dead_letters"),
+            ] {
+                let value = u8::from(active.contains(&alert));
+                let _ = writeln!(
+                    out,
+                    "liltwire_capacity_alert{{reason=\"{reason}\"}} {value}"
+                );
+            }
+        }
         let Some(Sample {
             directory: d,
             outbox: o,
             views: v,
             replays,
             captured,
-        }) = *self.0.borrow()
+        }) = sample
         else {
             out.push_str("liltwire_capacity_sample_available 0\n");
             return;

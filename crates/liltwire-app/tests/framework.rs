@@ -798,7 +798,12 @@ async fn capacity_metrics_are_served_without_player_labels() -> io::Result<()> {
     );
     let server = Server::monolith(&config(), world())
         .await?
-        .with_capacity_metrics(metrics);
+        .with_capacity_metrics(metrics.with_alerts(liltwire_app::capacity::CapacityLimits {
+            stale_after: Duration::from_secs(60),
+            minimum_lease: Duration::from_secs(1),
+            outbox_lag: Duration::from_millis(125),
+            tolerated_dead: 0,
+        }));
     let addr = server.admin_addr()?;
     let (stop, runner) = run(server);
     let body = http(addr, "metrics").await?;
@@ -808,6 +813,9 @@ async fn capacity_metrics_are_served_without_player_labels() -> io::Result<()> {
         "liltwire_outbox_oldest_ms 125",
         "liltwire_dead_letter_replays_total 8",
         "liltwire_view_full_ratio 0.03",
+        "liltwire_capacity_alert{reason=\"outbox_lag\"} 1",
+        "liltwire_capacity_alert{reason=\"dead_letters\"} 1",
+        "liltwire_capacity_alert{reason=\"missing\"} 0",
     ] {
         assert!(body.lines().any(|s| s == line), "{line}");
     }
@@ -840,6 +848,13 @@ async fn capacity_alerts_age_leases_suppress_stale_data_and_recover() {
         minimum_lease: Some(Duration::from_secs(3)),
     };
     assert_eq!(reader.alerts(limits), [Missing]);
+    let scrape = |reader: &CapacityMetrics| {
+        let mut text = String::new();
+        reader.clone().with_alerts(limits).append_metrics(&mut text);
+        assert_eq!(text.matches("liltwire_capacity_alert{").count(), 5);
+        text
+    };
+    assert!(scrape(&reader).contains("reason=\"missing\"} 1"));
     metrics.record(
         directory,
         OutboxStats {
@@ -858,6 +873,9 @@ async fn capacity_alerts_age_leases_suppress_stale_data_and_recover() {
     );
     tokio::time::advance(Duration::from_secs(3)).await;
     assert_eq!(reader.alerts(limits), [Stale]);
+    let stale = scrape(&reader);
+    assert!(stale.contains("reason=\"stale\"} 1"));
+    assert!(stale.contains("reason=\"dead_letters\"} 0"));
     directory.minimum_lease = None;
     metrics.record(
         directory,
@@ -869,4 +887,5 @@ async fn capacity_alerts_age_leases_suppress_stale_data_and_recover() {
         1,
     );
     assert!(reader.alerts(limits).is_empty());
+    assert!(!scrape(&reader).contains("} 1"));
 }
