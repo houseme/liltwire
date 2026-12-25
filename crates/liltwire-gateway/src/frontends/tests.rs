@@ -80,15 +80,15 @@ async fn exercise() -> io::Result<()> {
         key: Some(key.clone()),
         origin: None,
     };
-    let listeners = Listeners::bind(&p, None).await;
+    let listeners = Listeners::bind(&p, None, p.validate(addr, false)?).await;
     fs::remove_file(cert)?;
     fs::remove_file(key)?;
     fs::remove_dir(dir)?;
     let listeners = listeners?;
     let ws_addr = listeners.ws.as_ref().unwrap().local_addr()?;
     let udp_addr = listeners.udp.as_ref().unwrap().local_addr()?;
-    let quic_addr = listeners.quic.as_ref().unwrap().local_addr()?;
-    let wt_addr = listeners.wt.as_ref().unwrap().local_addr()?;
+    let quic_addr = listeners.datagrams.quic.as_ref().unwrap().local_addr()?;
+    let wt_addr = listeners.datagrams.wt.as_ref().unwrap().local_addr()?;
     let (stop, shutdown) = tokio::sync::oneshot::channel();
     let runner = tokio::spawn(listeners.run(gateway.clone(), None, shutdown));
     let tcp = Tcp::bind(addr, TcpConfig::plain()).await?;
@@ -187,7 +187,7 @@ async fn tcp_and_websocket_share_a_room_and_ignore_replayed_inputs() {
             done.await.map_err(io::Error::other)
         }));
         settings.transports.websocket = Some(addr);
-        let listeners = Listeners::bind(&settings.transports, None).await?;
+        let listeners = Listeners::bind(&settings.transports, None, None).await?;
         let ws_addr = listeners.ws.as_ref().unwrap().local_addr()?;
         let (stop, shutdown) = tokio::sync::oneshot::channel();
         let runner = tokio::spawn(listeners.run(gateway.clone(), None, shutdown));
@@ -270,60 +270,85 @@ async fn shared_client_ca_guards_quic_and_webtransport() -> io::Result<()> {
             webtransport: Some(addr),
             ..Default::default()
         };
-        let listeners = Listeners::bind(&ports, Some(config.build()?.into())).await?;
-        let quic = listeners.quic.as_ref().unwrap().local_addr()?;
-        let web = listeners.wt.as_ref().unwrap().local_addr()?;
+        let listeners = Listeners::bind(&ports, Some(config.build()?.into()), None).await?;
+        let handles = listeners.datagrams.clone();
+        let quic = listeners.datagrams.quic.as_ref().unwrap().local_addr()?;
+        let web = listeners.datagrams.wt.as_ref().unwrap().local_addr()?;
         let (stop, shutdown) = tokio::sync::oneshot::channel();
         let runner = tokio::spawn(listeners.run(gateway, None, shutdown));
-        let exchange = async |mut session: liltwire::TcpSession| -> io::Result<()> {
+        let exchange = async |session: &mut liltwire::TcpSession, count: u64| -> io::Result<()> {
             session.try_send(Bytes::from_static(b"next"), Policy::Required)?;
             let reply = session.recv().await?.ok_or(io::ErrorKind::UnexpectedEof)?;
-            assert_eq!(reply, 1u64.to_le_bytes()[..]);
+            assert_eq!(reply, count.to_le_bytes()[..]);
             Ok(())
         };
-        for authenticated in [false, true] {
+        let policy = |authority: &rcgen::CertifiedKey<rcgen::KeyPair>,
+                      identity: Option<&rcgen::CertifiedKey<rcgen::KeyPair>>| {
             let mut roots = rustls::RootCertStore::empty();
-            roots.add(server.cert.der().clone()).unwrap();
+            roots.add(authority.cert.der().clone()).unwrap();
             let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
                 rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots);
-            let mut tls = if authenticated {
-                builder
+            match identity {
+                Some(id) => builder
                     .with_client_auth_cert(
-                        vec![player.cert.der().clone()],
-                        PrivatePkcs8KeyDer::from(player.signing_key.serialize_der()).into(),
+                        vec![id.cert.der().clone()],
+                        PrivatePkcs8KeyDer::from(id.signing_key.serialize_der()).into(),
                     )
-                    .unwrap()
-            } else {
-                builder.with_no_client_auth()
-            };
-            let endpoint = QuicEndpoint::client(addr, QuicConfig::default())?;
-            let result = async {
-                let mut conn = endpoint.connect(quic, "localhost", tls.clone()).await?;
-                exchange(conn.session(TcpConfig::plain()).await?).await
+                    .unwrap(),
+                None => builder.with_no_client_auth(),
             }
-            .await;
-            assert_eq!(result.is_ok(), authenticated, "QUIC {result:?}");
+        };
+        let connect_quic = async |tls| {
+            let ep = QuicEndpoint::client(addr, QuicConfig::default())?;
+            let mut conn = ep.connect(quic, "localhost", tls).await?;
+            let mut session = conn.session(TcpConfig::plain()).await?;
+            exchange(&mut session, 1).await?;
+            io::Result::Ok((ep, conn, session))
+        };
+        let connect_web = async |mut tls: rustls::ClientConfig| {
             tls.alpn_protocols = vec![b"h3".to_vec()];
-            let endpoint = wt::Endpoint::client(
+            let ep = wt::Endpoint::client(
                 wt::ClientConfig::builder()
                     .with_bind_address(addr)
                     .with_custom_tls(tls)
                     .build(),
             )?;
-            let result = async {
-                let conn = endpoint
-                    .connect(format!("https://{web}/"))
-                    .await
-                    .map_err(io::Error::other)?;
-                exchange(wt::session(&conn, TcpConfig::plain(), Role::Client).await?).await
-            }
-            .await;
-            assert_eq!(result.is_ok(), authenticated, "WebTransport {result:?}");
-        }
+            let conn = ep
+                .connect(format!("https://{web}/"))
+                .await
+                .map_err(io::Error::other)?;
+            let mut session = wt::session(&conn, TcpConfig::plain(), Role::Client).await?;
+            exchange(&mut session, 1).await?;
+            io::Result::Ok((ep, conn, session))
+        };
+        let reject = async |tls: rustls::ClientConfig| {
+            assert!(connect_quic(tls.clone()).await.is_err());
+            assert!(connect_web(tls).await.is_err());
+        };
+        reject(policy(&server, None)).await;
+        let mut q = connect_quic(policy(&server, Some(&player))).await?;
+        let mut w = connect_web(policy(&server, Some(&player))).await?;
+        let next = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()])
+            .unwrap();
+        let replacement = rcgen::generate_simple_self_signed(vec!["new.test".into()]).unwrap();
+        fs::write(&config.cert, next.cert.pem())?;
+        fs::write(&config.key, next.signing_key.serialize_pem())?;
+        fs::write(config.client_ca.as_ref().unwrap(), replacement.cert.pem())?;
+        let fresh = config.build()?;
+        assert!(q.0.reload_tls(fresh.clone()).is_err());
+        handles.reload(&fresh)?;
+        exchange(&mut q.2, 2).await?;
+        exchange(&mut w.2, 2).await?;
+        drop((q, w));
+        reject(policy(&server, Some(&replacement))).await;
+        reject(policy(&next, Some(&player))).await;
+        reject(policy(&next, None)).await;
+        connect_quic(policy(&next, Some(&replacement))).await?;
+        connect_web(policy(&next, Some(&replacement))).await?;
         stop.send(()).unwrap();
         runner.await??;
         backend.abort();

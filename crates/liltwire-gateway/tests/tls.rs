@@ -202,6 +202,8 @@ key="admin.key"
 client_ca="operator.pem"
 [transports]
 websocket="{wss}"
+quic="127.0.0.1:0"
+webtransport="127.0.0.1:0"
 origin="https://game.test"
 [routes]
 service="game"

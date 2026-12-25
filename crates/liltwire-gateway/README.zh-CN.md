@@ -220,7 +220,7 @@ cargo +stable rustdoc --locked -p liltwire-gateway --lib -- -D missing_docs -D w
 三个方向独立启用。只有配置对应 TLS 的入口和上游可使用非回环地址。示例计数器后端使用明文，启用上游 TLS 前先替换为受保护的 World。分别使用玩家、节点、运维信任根，避免不同角色的证书互通。mTLS 校验由 [rustls](https://docs.rs/rustls/latest/rustls/server/struct.WebPkiClientVerifier.html) 执行，业务还要核对账号、票据和权限。
 
 1. 在仓库根目录执行 `cargo +stable run --locked -p liltwire-gateway -- check gateway.toml`，校验文件、密钥配对和端口约束。再用 `serve gateway.toml` 启动。实际连接时还会检查对端的证书链、服务名和有效期。
-2. 换证前先部署同时信任新旧 CA 的信任包。在相同路径替换材料，再在运行中的进程输入 `reload-tls`。加载或配对失败会保留旧配置。该命令不发布路由，`reload` 也不会换证。启用 QUIC 或 WebTransport 时需要滚动重启，更改文件路径或认证模式也要重启。
+2. 换证前先部署同时信任新旧 CA 的信任包。在相同路径替换材料，再在运行中的进程输入 `reload-tls`。加载或配对失败会保留旧配置。该命令不发布路由，`reload` 也不会换证。QUIC 和 WebTransport 在原 UDP 地址更新证书和客户端信任根，已建立的会话继续有效。旧版 `transports.cert/key` 也可在原路径轮换。更改路径、监听地址或认证模式需要重启。
 3. 用新身份逐条验证访问和就绪。已建立的会话及控制连接沿用旧身份，排空后再移除旧 CA。主 TCP 换证时会取消尚未完成的握手。测试覆盖[独立进程、迁移、证书和节点绑定](tests/tls.rs)及[上游切换](tests/handoff.rs)。
 
 库接入使用 [`ServerTls`、`ClientTls`](src/tls.rs)。应用使用 `Server::with_tls`、`Server::with_backend_tls` 和 `Server::with_admin_tls`。自定义服务可用 `Gateway::set_backend_tls` 更新拨号策略，使用 `TlsListener` 接入 `World::serve_backend`。

@@ -46,6 +46,7 @@ fn invalid(reason: &str) -> io::Error {
 }
 
 struct Policies {
+    legacy: Option<rustls::ServerConfig>,
     front: Option<std::sync::Arc<rustls::ServerConfig>>,
     backend: Option<liltwire::tls::TlsClient>,
     admin: Option<AdminTls>,
@@ -64,6 +65,7 @@ fn load(path: &std::path::Path) -> io::Result<(Settings, Policies)> {
         return Err(invalid("admin_tls requires a metrics address"));
     }
     let policies = Policies {
+        legacy: file.transports.validate(file.listen, file.tls.is_some())?,
         front: file
             .tls
             .as_ref()
@@ -108,8 +110,6 @@ fn load(path: &std::path::Path) -> io::Result<(Settings, Policies)> {
     if file.shutdown_timeout_secs == Some(0) {
         return Err(invalid("shutdown_timeout_secs must be positive"));
     }
-    file.transports
-        .validate(file.listen, policies.front.is_some())?;
     if file.routes.backends.values().any(|b| {
         (!b.addr.ip().is_loopback() && policies.backend.is_none())
             || frontends::conflict(b.addr, file.listen)
@@ -281,7 +281,9 @@ async fn serve(settings: Settings, policies: Policies, path: PathBuf) -> io::Res
     if let Some(config) = &policies.front {
         listener.set_tls(config.clone(), handshakes, handshake)?;
     }
-    let extra = frontends::Listeners::bind(&settings.transports, policies.front).await?;
+    let extra =
+        frontends::Listeners::bind(&settings.transports, policies.front, policies.legacy).await?;
+    let datagrams = extra.datagrams.clone();
     let ws_tls = extra.ws_tls.clone();
     let (stop, shutdown) = tokio::sync::oneshot::channel();
     let mut frontends = tokio::spawn(extra.run(
@@ -361,10 +363,10 @@ async fn serve(settings: Settings, policies: Policies, path: PathBuf) -> io::Res
                             return Err(invalid("restart to change listeners, limits, watch or TLS paths"));
                         }
                         if rotate {
-                            if settings.transports.quic.is_some() || settings.transports.webtransport.is_some() {
-                                return Err(invalid("restart QUIC and WebTransport to rotate their identities"));
+                            if let Some(config)=fresh.front.as_deref().or(fresh.legacy.as_ref()) {
+                                datagrams.reload(config)?;
                             }
-                            if fresh.front.is_none() && fresh.backend.is_none() && fresh.admin.is_none() {
+                            if fresh.legacy.is_none() && fresh.front.is_none() && fresh.backend.is_none() && fresh.admin.is_none() {
                                 return Err(invalid("no TLS policy configured"));
                             }
                             if let Some(config) = fresh.front {

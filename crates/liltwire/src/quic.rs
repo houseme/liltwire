@@ -111,6 +111,7 @@ impl QuicConfig {
 /// An independent QUIC endpoint. All constructors run on the host's Tokio runtime.
 pub struct QuicEndpoint {
     endpoint: quinn::Endpoint,
+    server: bool,
     config: QuicConfig,
     connections: Arc<Semaphore>,
     handshakes: Arc<Semaphore>,
@@ -120,10 +121,33 @@ impl QuicEndpoint {
     /// Binds a server using the host's TLS certificates and client verification policy.
     pub fn bind(
         addr: SocketAddr,
-        mut tls: rustls::ServerConfig,
+        tls: rustls::ServerConfig,
         config: QuicConfig,
     ) -> io::Result<Self> {
         config.validate()?;
+        let server = Self::server_config(tls, config)?;
+        Ok(Self::new(
+            quinn::Endpoint::server(server, addr)?,
+            config,
+            true,
+        ))
+    }
+
+    /// Replace the identity and verifier for new server handshakes. Established
+    /// connections, the bound socket and admission quotas remain in place.
+    pub fn reload_tls(&self, tls: rustls::ServerConfig) -> io::Result<()> {
+        if !self.server {
+            return Err(invalid_config("cannot reload a client endpoint"));
+        }
+        let server = Self::server_config(tls, self.config)?;
+        self.endpoint.set_server_config(Some(server));
+        Ok(())
+    }
+
+    fn server_config(
+        mut tls: rustls::ServerConfig,
+        config: QuicConfig,
+    ) -> io::Result<quinn::ServerConfig> {
         tls.alpn_protocols = vec![ALPN.to_vec()];
         tls.max_early_data_size = 0;
         let crypto = QuicServerConfig::try_from(tls)
@@ -132,18 +156,19 @@ impl QuicEndpoint {
         server
             .transport_config(config.transport(true))
             .max_incoming(config.max_handshakes);
-        Ok(Self::new(quinn::Endpoint::server(server, addr)?, config))
+        Ok(server)
     }
 
     /// Bind the local UDP address for outbound connections. Supply TLS policy at connect time.
     pub fn client(addr: SocketAddr, config: QuicConfig) -> io::Result<Self> {
         config.validate()?;
-        Ok(Self::new(quinn::Endpoint::client(addr)?, config))
+        Ok(Self::new(quinn::Endpoint::client(addr)?, config, false))
     }
 
-    fn new(endpoint: quinn::Endpoint, config: QuicConfig) -> Self {
+    fn new(endpoint: quinn::Endpoint, config: QuicConfig, server: bool) -> Self {
         Self {
             endpoint,
+            server,
             config,
             connections: Arc::new(Semaphore::new(config.max_connections)),
             handshakes: Arc::new(Semaphore::new(config.max_handshakes)),

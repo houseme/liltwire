@@ -49,7 +49,11 @@ pub(super) fn conflict(a: SocketAddr, b: SocketAddr) -> bool {
 
 impl Ports {
     /// Check socket conflicts and the TLS identity before binding any endpoints.
-    pub fn validate(&self, tcp: SocketAddr, secure: bool) -> io::Result<()> {
+    pub fn validate(
+        &self,
+        tcp: SocketAddr,
+        secure: bool,
+    ) -> io::Result<Option<rustls::ServerConfig>> {
         for group in [
             [Some(tcp), self.websocket, None],
             [self.udp, self.quic, self.webtransport],
@@ -75,12 +79,8 @@ impl Ports {
             if self.cert.is_some() || self.key.is_some() {
                 return Err(invalid("configure the listener identity only in [tls]"));
             }
-        } else {
-            self.tls()?;
+            return Ok(None);
         }
-        Ok(())
-    }
-    fn tls(&self) -> io::Result<Option<rustls::ServerConfig>> {
         if self.quic.is_none()
             && self.webtransport.is_none()
             && self.cert.is_none()
@@ -101,12 +101,47 @@ impl Ports {
     }
 }
 
+/// Handles to the same UDP sockets used by the accept loop.
+#[derive(Clone)]
+pub(super) struct SecureDatagrams {
+    wt: Option<Arc<wt::Endpoint<wt::endpoint::endpoint_side::Server>>>,
+    quic: Option<Arc<QuicEndpoint>>,
+}
+
+fn web_config(addr: SocketAddr, mut tls: rustls::ServerConfig) -> wt::ServerConfig {
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    wt::ServerConfig::builder()
+        .with_bind_address(addr)
+        .with_custom_tls(tls)
+        .build()
+}
+
+impl SecureDatagrams {
+    pub(super) fn reload(&self, tls: &rustls::ServerConfig) -> io::Result<()> {
+        let web = self
+            .wt
+            .as_ref()
+            .map(|ep| {
+                ep.local_addr()
+                    .map(|addr| (ep, web_config(addr, tls.clone())))
+            })
+            .transpose()?;
+        if let Some(ep) = &self.quic {
+            ep.reload_tls(tls.clone())?;
+        }
+        if let Some((ep, config)) = web {
+            // Keep the bound socket and established HTTP/3 connections.
+            ep.reload_config(config, false)?;
+        }
+        Ok(())
+    }
+}
+
 /// Optional frontend sockets, pending QUIC accepts and live UDP peer queues.
 pub struct Listeners {
     ws: Option<TcpListener>,
     pub(super) ws_tls: Option<tokio::sync::watch::Sender<TlsAcceptor>>,
-    wt: Option<wt::Endpoint<wt::endpoint::endpoint_side::Server>>,
-    quic: Option<Arc<QuicEndpoint>>,
+    pub(super) datagrams: SecureDatagrams,
     udp: Option<Arc<UdpSocket>>,
     peers: hashbrown::HashMap<SocketAddr, mpsc::Sender<Bytes>, RandomState>,
     accepting: JoinSet<io::Result<QuicConnection>>,
@@ -114,15 +149,22 @@ pub struct Listeners {
 
 impl Listeners {
     /// Open the enabled listeners together. A bind failure drops prior sockets.
-    pub async fn bind(p: &Ports, primary: Option<Arc<rustls::ServerConfig>>) -> io::Result<Self> {
+    pub async fn bind(
+        p: &Ports,
+        primary: Option<Arc<rustls::ServerConfig>>,
+        legacy: Option<rustls::ServerConfig>,
+    ) -> io::Result<Self> {
         let ws_tls = primary
             .as_ref()
             .filter(|_| p.websocket.is_some())
             .map(|cfg| tokio::sync::watch::Sender::new(TlsAcceptor::from(cfg.clone())));
         let tls = match primary {
             Some(server) => Some((*server).clone()),
-            None => p.tls()?,
+            None => legacy,
         };
+        if tls.is_none() && (p.quic.is_some() || p.webtransport.is_some()) {
+            return Err(invalid("missing QUIC or WebTransport identity"));
+        }
         let ws = match p.websocket {
             Some(addr) => Some(TcpListener::bind(addr).await?),
             None => None,
@@ -140,23 +182,14 @@ impl Listeners {
             _ => None,
         };
         let wt = match (p.webtransport, tls) {
-            (Some(addr), Some(mut tls)) => {
-                tls.alpn_protocols = vec![b"h3".to_vec()];
-                Some(wt::Endpoint::server(
-                    wt::ServerConfig::builder()
-                        .with_bind_address(addr)
-                        .with_custom_tls(tls)
-                        .build(),
-                )?)
-            }
+            (Some(addr), Some(tls)) => Some(Arc::new(wt::Endpoint::server(web_config(addr, tls))?)),
             _ => None,
         };
         Ok(Self {
             ws,
             ws_tls,
-            wt,
+            datagrams: SecureDatagrams { wt, quic },
             udp,
-            quic,
             peers: Default::default(),
             accepting: JoinSet::new(),
         })
@@ -176,7 +209,7 @@ impl Listeners {
         let mut draining = false;
         loop {
             let active = !draining && sessions.len() < MAX_PEERS;
-            if active && let Some(ep) = &self.quic {
+            if active && let Some(ep) = &self.datagrams.quic {
                 while self.accepting.len() < 8 {
                     let ep = ep.clone();
                     self.accepting.spawn(async move { ep.accept().await });
@@ -208,7 +241,7 @@ impl Listeners {
                         }
                     });
                 }
-                incoming=async{self.wt.as_ref().unwrap().accept().await},if active && self.wt.is_some()=>{
+                incoming=async{self.datagrams.wt.as_ref().unwrap().accept().await},if active && self.datagrams.wt.is_some()=>{
                     let gateway=gateway.clone();
                     let config=config.clone();
                     let origin=origin.clone();
