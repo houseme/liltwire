@@ -159,6 +159,10 @@ pub struct Social {
 }
 impl Social {
     /// Bind to one nonzero region and realm.
+    ///
+    /// # Errors
+    ///
+    /// Requires nonzero region and realm identifiers.
     pub fn new(store: Store, region: u32, realm: u32) -> io::Result<Self> {
         if region == 0 || realm == 0 {
             return Err(InvalidInput.into());
@@ -201,6 +205,11 @@ impl Social {
     }
 
     /// Request friendship without adding the recipient until acceptance.
+    ///
+    /// # Errors
+    ///
+    /// Rejects disabled friendships, invalid peers, blocked contact and an exhausted request
+    /// budget.
     pub async fn request(&self, id: Identity, target: u64) -> io::Result<bool> {
         self.features.require_friends()?;
         let me = self.peers(id, target)?;
@@ -219,6 +228,11 @@ impl Social {
         .await
     }
     /// Accept a pending request addressed to this player.
+    ///
+    /// # Errors
+    ///
+    /// Requires enabled friendships and an addressed, unblocked invitation. A full relationship
+    /// set rejects the change.
     pub async fn accept(&self, id: Identity, from: u64) -> io::Result<bool> {
         self.features.require_friends()?;
         let me = self.peers(id, from)?;
@@ -238,6 +252,11 @@ impl Social {
         .await
     }
     /// Read pending senders in this realm.
+    ///
+    /// # Errors
+    ///
+    /// Fails if friendships are disabled, the identity is outside this realm or the
+    /// relationship record cannot be read.
     pub async fn requests(&self, id: Identity) -> io::Result<Vec<u64>> {
         self.features.require_friends()?;
         let me = self.user(id)?;
@@ -250,6 +269,10 @@ impl Social {
             .collect())
     }
     /// Return both directions of accepted relationships.
+    ///
+    /// # Errors
+    ///
+    /// Rejects disabled friendships or an invalid scoped identity. Propagates store errors.
     pub async fn friends(&self, id: Identity) -> io::Result<Vec<u64>> {
         self.features.require_friends()?;
         let me = self.user(id)?;
@@ -270,6 +293,11 @@ impl Social {
             .collect())
     }
     /// Decline, withdraw or remove a friendship.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid peers and failed writes. Removal remains available when friendship
+    /// creation is disabled.
     pub async fn remove(&self, id: Identity, target: u64) -> io::Result<()> {
         let me = self.peers(id, target)?;
         self.update(|s| {
@@ -279,6 +307,11 @@ impl Social {
         .await
     }
     /// Atomically remove friendship and prevent contact in both directions.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid peers or an exhausted block list. A failed update must be reconciled
+    /// before assuming contact is blocked.
     pub async fn block(&self, id: Identity, target: u64) -> io::Result<bool> {
         let me = self.peers(id, target)?;
         self.update(|s| {
@@ -299,12 +332,22 @@ impl Social {
         .await
     }
     /// Remove only this player's block. Previous friendships remain removed.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid peers and propagates storage failures. Removing a block never restores
+    /// withdrawn invitations.
     pub async fn unblock(&self, id: Identity, target: u64) -> io::Result<bool> {
         let me = self.peers(id, target)?;
         self.update(|s| Ok(s.blocks.remove(&(me, target)))).await
     }
 
     /// Start a group as its first member and leader.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a disabled group type, invalid capacity, duplicate membership or exhausted group
+    /// storage.
     pub async fn create(&self, id: Identity, kind: GroupKind, limit: usize) -> io::Result<u64> {
         self.features.require_group(kind)?;
         let me = self.user(id)?;
@@ -339,6 +382,11 @@ impl Social {
         .await
     }
     /// Leader-only invitation to an unblocked player.
+    ///
+    /// # Errors
+    ///
+    /// Requires an enabled group and its current leader. Blocks or exhausted membership and
+    /// invitation limits prevent invitations.
     pub async fn invite(&self, id: Identity, group: u64, target: u64) -> io::Result<bool> {
         let me = self.peers(id, target)?;
         self.update(|s| {
@@ -362,6 +410,11 @@ impl Social {
         .await
     }
     /// Recheck invitation, blocks and capacity at acceptance.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a missing invitation, disabled group, blocked contact, conflicting membership or
+    /// lack of capacity.
     pub async fn join(&self, id: Identity, group: u64) -> io::Result<bool> {
         let me = self.user(id)?;
         self.update(|s| {
@@ -386,6 +439,11 @@ impl Social {
         .await
     }
     /// Leave, transferring leadership to the lowest remaining ID or disbanding.
+    ///
+    /// # Errors
+    ///
+    /// Requires a current member and an existing group. Exit remains available when new
+    /// membership is disabled.
     pub async fn leave(&self, id: Identity, group: u64) -> io::Result<()> {
         let me = self.user(id)?;
         self.update(|s| {
@@ -406,6 +464,10 @@ impl Social {
         .await
     }
     /// Read the roster only as a current member.
+    ///
+    /// # Errors
+    ///
+    /// Fails for disabled or missing groups and for callers outside the current roster.
     pub async fn members(&self, id: Identity, group: u64) -> io::Result<Vec<u64>> {
         let me = self.user(id)?;
         let mut s = self.read().await?;
@@ -417,6 +479,11 @@ impl Social {
         Ok(g.members.into_iter().collect())
     }
     /// Build a whole-party ticket with roles in ascending member order.
+    ///
+    /// # Errors
+    ///
+    /// Rejects disabled parties, invalid mode or role counts and unauthorized rosters.
+    /// Revalidate the roster when the host accepts the ticket.
     pub async fn match_request(
         &self,
         id: Identity,
@@ -452,6 +519,12 @@ impl Social {
 
     /// Deliver to a snapshot of authorized recipients. Use trusted Unix seconds
     /// and a strictly increasing per-sender sequence, retrying identical inputs.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid text, disabled channels, unauthorized recipients and moderation
+    /// restrictions. Rate limiting returns `WouldBlock`. Reuse the same sequence and content
+    /// only for an identical retry.
     pub async fn send(
         &self,
         id: Identity,
@@ -545,6 +618,10 @@ impl Social {
     }
 
     /// Read at most 64 visible messages after the exclusive cursor.
+    ///
+    /// # Errors
+    ///
+    /// Requires enabled chat, a scoped identity and a page size in 1..=64.
     pub async fn messages(&self, id: Identity, after: u64, limit: usize) -> io::Result<Vec<Chat>> {
         if !self.features.chat {
             return Err(Unsupported.into());
@@ -562,6 +639,11 @@ impl Social {
             .collect())
     }
     /// Preserve evidence once per participant and message, even after a later block.
+    ///
+    /// # Errors
+    ///
+    /// Requires a positive reason and a retained message addressed to the reporter by another
+    /// player. A conflicting reason or full queue fails.
     pub async fn report(&self, id: Identity, message: u64, reason: u16) -> io::Result<bool> {
         let me = self.user(id)?;
         if reason == 0 {
@@ -606,6 +688,11 @@ impl Social {
         .await
     }
     /// Restricted staff-only review queue. The host must authenticate staff first.
+    ///
+    /// # Errors
+    ///
+    /// Requires a page size in 1..=64 and a readable realm record. The caller must enforce
+    /// staff authorization before invoking this method.
     pub async fn reports(&self, after: u64, limit: usize) -> io::Result<Vec<Report>> {
         if !(1..=64).contains(&limit) {
             return Err(InvalidInput.into());
@@ -620,6 +707,11 @@ impl Social {
             .collect())
     }
     /// Record a verified staff decision, retaining immutable attribution.
+    ///
+    /// # Errors
+    ///
+    /// Requires a nonzero operator and outcome and an existing report. Changing an earlier
+    /// attribution or outcome returns `AlreadyExists`.
     pub async fn review(&self, case: u64, operator: u64, outcome: u16) -> io::Result<bool> {
         if operator == 0 || outcome == 0 {
             return Err(InvalidInput.into());
