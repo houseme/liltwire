@@ -157,3 +157,17 @@ cargo +stable fmt -p liltwire-cluster --check
 cargo +stable clippy --locked -p liltwire-cluster --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings -D missing_docs" cargo +stable doc --locked -p liltwire-cluster --no-deps
 ```
+
+## 独立最低修订号
+
+全量和增量模式均可使用 `Coordinator::with_revision_floor` 或 `Realm::with_revision_floor`。在阻塞启动阶段打开目录后立即调用，再复制句柄和启动服务。首次明确初始化时两处使用 `OpenMode::Create`。为现有目录补建记录前，先从独立可信来源核对目录修订号。每次重启都要重新接入保护，示例中的两个目录、限制和最低修订号由宿主提供。
+
+```rust,ignore
+let mode = OpenMode::Resume(minimum);
+let directory = Coordinator::incremental(data_path, limits, mode)?
+    .with_revision_floor(floor_path, mode)?;
+```
+
+每次持久变更先写目录，再同步独立修订号，之后才应答。第二次同步失败会封停目录。重开时拒绝缺失、损坏、回退到前一份的记录以及低于下限的目录。若目录已提交、下限尚未更新，重启时会先推进下限，再允许服务。应答丢失时仍需按业务号核对结果。
+
+为每个权威实例固定一个单独受保护的目录，保留原区服绑定，避免和数据卷一起回滚。该记录只比较修订号，无法识别同修订号的不同内容，也无法仲裁跨主机写入。不要在恢复失败时改用 Create。启用后每次持久变更会增加文件读写和同步，应单独测量延迟。

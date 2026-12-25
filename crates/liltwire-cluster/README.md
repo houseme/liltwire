@@ -149,3 +149,17 @@ cargo +stable fmt -p liltwire-cluster --check
 cargo +stable clippy --locked -p liltwire-cluster --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings -D missing_docs" cargo +stable doc --locked -p liltwire-cluster --no-deps
 ```
+
+## Independent revision floor
+
+For full or incremental storage call `Coordinator::with_revision_floor` or `Realm::with_revision_floor` during blocking startup, before cloning or serving. Use `OpenMode::Create` only for explicit provisioning. Independently verify existing state before bootstrapping a floor. Reattach the guard on every restart with host-supplied paths, limits and trusted minimum.
+
+```rust,ignore
+let mode = OpenMode::Resume(minimum);
+let directory = Coordinator::incremental(data_path, limits, mode)?
+    .with_revision_floor(floor_path, mode)?;
+```
+
+Durable mutations sync the directory and then the floor before replying. A sync failure seals the directory. Resume rejects missing, corrupt or fallback markers and revisions below the minimum. A head ahead of its marker advances the floor before serving. Reconcile lost replies by business ID.
+
+Assign a dedicated protected path to each authority. Keep its realm binding and prevent simultaneous rollback of both volumes. Revision checks cannot distinguish different contents at equal revisions or arbitrate writers across hosts. Never retry failed recovery with Create. Measure the extra file reads, writes and syncs separately.

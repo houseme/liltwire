@@ -87,6 +87,17 @@ pub struct Realm {
 }
 
 impl Realm {
+    /// Attach a separate durable minimum revision before sharing the realm.
+    /// See [Coordinator::with_revision_floor] for startup and storage requirements.
+    pub fn with_revision_floor(
+        mut self,
+        path: impl AsRef<std::path::Path>,
+        mode: super::OpenMode,
+    ) -> io::Result<Self> {
+        self.directory = self.directory.with_revision_floor(path, mode)?;
+        Ok(self)
+    }
+
     /// Open an exclusive persistent realm. Retain all historical owner IDs in
     /// the roster until their rooms have been reconciled. This performs blocking I/O.
     pub fn persistent(

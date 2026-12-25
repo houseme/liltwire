@@ -674,3 +674,39 @@ async fn incremental_rollover_and_release_do_not_resurrect_dirty_rooms() -> io::
     assert!(Coordinator::incremental(tmp.path(), Limits::default(), OpenMode::Resume(1)).is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn independent_floor_covers_acknowledged_overlay_writes() -> io::Result<()> {
+    use liltwire_cluster::OpenMode;
+    let data = tempfile::tempdir()?;
+    let guard = tempfile::tempdir()?;
+    let open = |mode| Coordinator::incremental(data.path(), Limits::default(), mode);
+    let authority = open(OpenMode::Create)?.with_revision_floor(guard.path(), OpenMode::Create)?;
+    let (stream, peer) = sockets().await?;
+    let server = tokio::spawn(async move { authority.serve_as(peer, 1).await });
+    let mut writer = Client::register(stream, 1, 2).await?;
+    let owner = writer.assign(1).await?;
+    let delta = data.path().join("2.room");
+    let old = std::fs::read(&delta)?;
+    writer.write_value(owner, 0, b"committed").await?;
+    drop(writer);
+    server.await??;
+    let current = std::fs::read(&delta)?;
+    std::fs::write(&delta, old)?;
+    let resume =
+        || open(OpenMode::Resume(1))?.with_revision_floor(guard.path(), OpenMode::Resume(1));
+    assert_eq!(resume().err().unwrap().kind(), InvalidData);
+    std::fs::write(&delta, current)?;
+    assert_eq!(resume()?.stats()?.revision, 4);
+    assert!(
+        open(OpenMode::Resume(1))?
+            .with_revision_floor(guard.path(), OpenMode::Create)
+            .is_err()
+    );
+    assert!(
+        open(OpenMode::Resume(1))?
+            .with_revision_floor(guard.path().join("missing"), OpenMode::Resume(1))
+            .is_err()
+    );
+    Ok(())
+}

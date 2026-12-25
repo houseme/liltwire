@@ -10,7 +10,7 @@ This review covers 27 library or service packages and the CLI at `8557931` plus 
 
 | Priority | Missing capability | Acceptance check |
 | --- | --- | --- |
-| P0 | Authoritative recovery after an unplanned outage | Single-authority checkpoints and large-room recovery cover process loss. Maintain independent revision floors and rehearse cross-host fencing, storage loss and late writes |
+| P0 | Authoritative recovery after an unplanned outage | Deploy the [independent revision floor](../../crates/liltwire-cluster/README.md#independent-revision-floor) on protected storage. Rehearse cross-host fencing, storage loss and late writes |
 | P0 | Multi-node admission and account revocation | Shared floors, notification fan-out and idle checks are available. Verify that all endpoints read the same primary. Exercise partitions, issuer restarts and partial control delivery |
 | P0 | Orders and fulfillment reconciliation | Reservations, authenticated callbacks, SQL bindings and pending delivery recovery are available. Verify real providers, refunds, chargebacks, audited corrections and archival |
 | P0 | Rollout authorization and incident handling | Use two-person approval, linked history and a revision-bound failure threshold. Confirm application on every replica. Isolate one reader and verify admission stops on expiry while other replicas can accept a higher rollback revision |

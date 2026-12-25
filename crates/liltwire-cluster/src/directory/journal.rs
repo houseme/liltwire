@@ -110,6 +110,47 @@ pub(crate) struct Journal {
     _exclusive: File,
     store: SnapshotStore,
     realm: u32,
+    floor: Option<RevisionFloor>,
+}
+
+struct RevisionFloor {
+    _exclusive: File,
+    store: SnapshotStore,
+    scope: Vec<u8>,
+}
+
+fn exclusive(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.join("authority.lock"))?;
+    file.try_lock().map_err(io::Error::from)?;
+    Ok(file)
+}
+
+impl RevisionFloor {
+    fn advance(&self, tick: u64) -> io::Result<()> {
+        let saved = self.store.restore(1)?.ok_or(ErrorKind::NotFound)?;
+        if saved.used_previous
+            || saved.snapshot.epoch != 1
+            || saved.snapshot.payload != self.scope
+            || saved.snapshot.tick.checked_add(1) != Some(tick)
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        self.record(tick)
+    }
+
+    fn record(&self, tick: u64) -> io::Result<()> {
+        self.store.save(&RoomSnapshot {
+            room_id: 1,
+            epoch: 1,
+            tick,
+            payload: self.scope.clone(),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -129,6 +170,66 @@ struct SavedRoom {
 }
 
 impl Coordinator {
+    /// Attach a dedicated, independently backed revision floor before cloning
+    /// or serving this persistent authority. This performs blocking file I/O.
+    /// Use Create only for explicit provisioning and Resume on every restart.
+    /// The host must keep this path bound to the same authority and prevent
+    /// concurrent rollback of both volumes. This provides no distributed election.
+    pub fn with_revision_floor(
+        mut self,
+        path: impl AsRef<Path>,
+        mode: OpenMode,
+    ) -> io::Result<Self> {
+        let path = path.as_ref();
+        let journal = self
+            .1
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .ok_or(ErrorKind::InvalidInput)?;
+        let directory = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("directory poisoned"))?;
+        if directory.sealed {
+            return Err(ErrorKind::NotConnected.into());
+        }
+        let revision = directory.revision;
+        drop(directory);
+        if journal.floor.is_some() {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        if matches!(mode, OpenMode::Resume(_)) && !path.is_dir() {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let store = SnapshotStore::open(path, 8)?;
+        let floor = RevisionFloor {
+            _exclusive: exclusive(path)?,
+            store,
+            scope: [b"LWF1".as_slice(), &journal.realm.to_le_bytes()].concat(),
+        };
+        match (mode, floor.store.restore(1)?) {
+            (OpenMode::Create, None) => {}
+            (OpenMode::Create, Some(_)) => return Err(ErrorKind::AlreadyExists.into()),
+            (OpenMode::Resume(_), None) => return Err(ErrorKind::NotFound.into()),
+            (OpenMode::Resume(minimum), Some(saved)) => {
+                let marker = saved.snapshot;
+                if saved.used_previous
+                    || marker.epoch != 1
+                    || marker.tick == 0
+                    || marker.payload != floor.scope
+                    || revision < minimum.max(marker.tick)
+                {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+            }
+        }
+        // A crash after the directory sync but before the floor sync can leave
+        // the directory ahead. Catch up before allowing any reads or writes.
+        floor.record(revision)?;
+        journal.floor = Some(floor);
+        Ok(self)
+    }
+
     /// Open a dedicated local directory with exclusive writer locking. Run this
     /// blocking startup operation off the async executor. Resume invalidates all
     /// leases and aborts outstanding transfers. Inspect and recover before use.
@@ -168,17 +269,11 @@ impl Coordinator {
             })
             .ok_or(ErrorKind::InvalidInput)?;
         let store = SnapshotStore::open(path, bound)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path.join("authority.lock"))?;
-        file.try_lock().map_err(io::Error::from)?;
         let journal = Journal {
             store,
-            _exclusive: file,
+            _exclusive: exclusive(path)?,
             realm,
+            floor: None,
         };
         match (mode, journal.store.restore(1)?) {
             (OpenMode::Create, None) => {
@@ -411,6 +506,10 @@ impl Directory {
             Change::Checkpoint => self.persist(journal),
             Change::Room(room) => self.persist_room(journal, room),
         };
+        let synced = synced.and_then(|()| match &journal.floor {
+            Some(floor) => floor.advance(self.revision),
+            None => Ok(()),
+        });
         if let Err(error) = synced {
             // A failed sync can already have published a new head. Refuse all
             // subsequent reads and writes until an exclusive reopen reconciles it.
@@ -425,6 +524,62 @@ impl Directory {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn independent_floor_rejects_rollback_and_seals_on_write_failure() -> io::Result<()> {
+        for incremental in [false, true] {
+            let data = tempfile::tempdir()?;
+            let floor = tempfile::tempdir()?;
+            let open = |mode| {
+                Coordinator::new(Limits::default())?.with_journal(data.path(), 0, mode, incremental)
+            };
+            let create = open(OpenMode::Create)?;
+            assert!(
+                create
+                    .clone()
+                    .with_revision_floor(floor.path(), OpenMode::Create)
+                    .is_err()
+            );
+            let coordinator = create.with_revision_floor(floor.path(), OpenMode::Create)?;
+            let head = data.path().join("1.room");
+            let old = std::fs::read(&head)?;
+            let write = |c: &Coordinator| {
+                c.lock()?
+                    .commit_request(
+                        c.1.as_deref().unwrap(),
+                        None,
+                        &mut None,
+                        &mut Instant::now(),
+                        Request::Register(1, 2),
+                    )?
+                    .map_err(io::Error::from)
+            };
+            write(&coordinator)?;
+            drop(coordinator);
+            let current = std::fs::read(&head)?;
+            std::fs::write(&head, old)?;
+            let resume = || {
+                open(OpenMode::Resume(1))?.with_revision_floor(floor.path(), OpenMode::Resume(1))
+            };
+            assert_eq!(resume().err().unwrap().kind(), ErrorKind::InvalidData);
+            std::fs::write(&head, current)?;
+            let coordinator = resume()?;
+            assert_eq!(coordinator.stats()?.revision, 2);
+            let marker = floor.path().join("1.room");
+            let valid = std::fs::read(&marker)?;
+            std::fs::write(&marker, b"corrupt")?;
+            assert!(write(&coordinator).is_err());
+            assert_eq!(
+                coordinator.stats().unwrap_err().kind(),
+                ErrorKind::NotConnected
+            );
+            drop(coordinator);
+            assert!(resume().is_err());
+            std::fs::write(&marker, valid)?;
+            assert_eq!(resume()?.stats()?.revision, 3);
+        }
+        Ok(())
+    }
 
     #[test]
     fn reject_an_intact_overlay_copied_from_a_different_checkpoint() -> io::Result<()> {
