@@ -142,6 +142,10 @@ cargo +stable run --locked -p liltwire --no-default-features --features webtrans
 | [QUIC](crates/liltwire/examples/quic_echo.rs) | Reliable control stream and admission-gated datagrams |
 | [WebTransport](crates/liltwire/examples/webtransport_echo.rs) | HTTP/3 session with a client-initiated bidirectional stream |
 
+### Gateway TLS and mTLS
+
+In the [standalone configuration](gateway.toml), `[tls]` protects TCP, WSS, QUIC and WebTransport, `[backend_tls]` verifies the World and `[admin_tls]` secures loopback diagnostics. Set `client_ca` on the frontend to require mutual TLS. The default examples still use loopback. See [certificates and rotation](crates/liltwire-gateway/README.md#gateway-tls-and-mtls) and [application and template setup](crates/liltwire-app/README.md#tls-and-mtls).
+
 ## Persistence and diagnostics
 
 The [root manifest](Cargo.toml) owns dependency versions and shared features. Select `postgres`, `mysql`, `redis` or `fjall` on `liltwire-app` for storage. Share handles across players and budget the sum of all service pools. See [database setup and failure handling](docs/en/README.md#databases-and-connection-pools) and the [player score example](crates/liltwire-storage/examples/player_store.rs).

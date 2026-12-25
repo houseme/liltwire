@@ -2,9 +2,29 @@
 
 [项目首页](README.zh-CN.md) · [实现与接入](docs/zh/README.md) · [贡献与验证](docs/zh/contributing.md)
 
-本次沿用 `0.1.0-beta.1`、`97c0591` 及当前工作区的改动。按 Cargo 元数据，27 个库或服务包和 1 个 CLI 共包含 99 个集成测试目标、56 个示例目标。目标数量和实际执行的测试数分开统计。
+本次核查基于 `0.1.0-beta.1`、`8557931` 和工作区新增实现。按 Cargo 元数据，27 个库或服务包和 1 个 CLI 共包含 101 个集成测试目标、56 个示例目标。测试目标和实际执行的用例数分开统计。
 
-**M1–M4、R1–R6、灰度审批及 P2 业务扩展均有实现和本地验证入口。** 其中持久协调器依赖单机文件锁，支付依赖受信渠道验证，跨机故障恢复和容量目标还需在目标环境验收。[第 3 节](#3-实施结果与验收边界)给出落点和接入约束，[第 5 节](#5-容量实测与后续工作)记录实测及未解决的问题。
+**尚未全部验收。** 按[原验收条件](#3-实施结果与验收边界)逐项核对，M1–M4 已有完整的本地验证，R1–R6、灰度和 P2 都有可运行实现。此次集中补齐 Gateway 证书接入、节点授权、分区结算恢复验证、发布证据留存和容量告警。跨主机故障、真实支付和实机容量仍需在目标环境验收。
+
+### 本次逐项核查
+
+| 计划 | 核查结果与本次补齐 | 仍需完成 |
+| --- | --- | --- |
+| M1–M4 | 已实现计划停服封存、邮件双入口、有界乱序缓冲、协议变更检查。[首期清单](#2-首期交付与设计)列出失败用例 | 随变更持续回归 |
+| R1 | 已实现单权威日志、增量模式、进程故障恢复及房间值代次检查 | 跨机仲裁、独立业务数据库的提交隔离、可信最低版本和掉电演练 |
+| R2 | 原先已有上游库接口，独立 Gateway 和应用入口缺少完整证书配置。本次接入 TLS 1.3、客户端证书、节点名册授权、管理面 mTLS 和独立网关换证。已测两个 Gateway 和两个 World 的离线撤销与重开 | 实际网络分区、旧证书排空及运维证书权限审计。QUIC 和 WebTransport 换证需重启 |
+| R3 | 订单、核销、账本、邮件、Outbox、死信审计和已履约整单冲正均有实现 | 真实渠道核对、部分退款、履约中退款和争议处理 |
+| 灰度 | 双人审批、历史记录、版本条件更新、错误率回滚和逐实例确认已有测试 | 在真实审批系统和多主机环境验证隔离、恢复时间和数据丢失窗口 |
+| R4 | 原分区测试只用内存。本次增加 [Fjall 分区结算重开](crates/liltwire-app/tests/settlement.rs)，模拟首笔已入账，再两次打开存储核对全局奖项、余额和分区归档 | 目标规模下的结算时长、扩分区和归档迁移 |
+| R5 | 旧版声明生成的 SDK 可互通。原发布检查只输出日志，本次 [CI](.github/workflows/ci.yml) 增加按提交和运行次数保留 `release-proof.toml` 的步骤 | 远程核实构建产物，补历史发行客户端、移动浏览器和实机弱网测试 |
+| R6 | 原先仅导出采样值。本次 [容量告警](crates/liltwire-app/src/capacity.rs) 区分未采样、过期、租约不足、发件箱积压与死信超限，过期时抑制旧数据告警 | 接入部署环境的告警通知，按[固定负载](#5-容量实测与后续工作)重测吞吐和尾延迟 |
+| P2 | 在原有 `social`、`commerce` 基础上补充 [`SocialFeatures`](crates/liltwire-app/src/social.rs)，可单独关闭好友、队伍、公会和聊天。停用后仍可退出、屏蔽、举报和复核 | 宿主需同步同一区服的策略并明确内容留存、投诉与审计流程 |
+
+### 本次 TLS 接入路径
+
+- 独立网关参考 [gateway.toml](gateway.toml) 和[配置说明](crates/liltwire-gateway/README.zh-CN.md#gateway-tls-与-mtls)。`[tls]` 保护 TCP、WSS、QUIC 和 WebTransport。`client_ca` 要求客户端证书。原始 UDP 与该模式互斥。`[backend_tls]` 单独保护上游。`[admin_tls]` 要求运维证书并保持回环监听。
+- 应用与生成工程参考[按进程配置](tools/liltwire-cli/templates/README.zh-CN.md#启用-tls-与双向认证)。证书验证和账号登录分别执行。集群以 `TlsListener::accept_authenticated` 返回的节点号调用 `serve_as`，由宿主维护允许的证书和区服名册。
+- 独立进程的 `reload-tls` 从原路径读取配置，新材料解析或密钥配对失败时保留旧策略。更换证书后需验证新连接，再排空旧连接。应用模板换证使用重启。初始示例仍为回环明文，开启一段 TLS 不会自动保护另一段。
 
 ## 1. 当前架构与能力边界
 
@@ -116,9 +136,32 @@ git diff --check
 
 外部数据库按[存储](crates/liltwire-storage/README.zh-CN.md)、[适配器](crates/liltwire-adapters/README.zh-CN.md)及[服务提供方](crates/liltwire-providers/README.zh-CN.md)的说明使用独立一次性实例。区分本机回环、外部后端、跨主机故障和真实客户端结果。任何一组通过都不能替代其他组。
 
-### 本轮本地验收
+### 本次复核与新增验证
 
-Rust stable 1.101.0。数字包含当前工作区内同期改动，默认和全特性有重叠。
+```sh
+cargo +stable run --locked -p liltwire-gateway -- check gateway.toml
+cargo +stable test --locked -p liltwire-gateway --test tls
+cargo +stable test --locked -p liltwire-gateway --bin liltwire-gateway shared_client_ca
+cargo +stable test --locked -p liltwire-app --features adapters,profile,fjall --test tls
+cargo +stable test --locked -p liltwire-app --features progression,leaderboard,scheduler,fjall --test settlement partitioned_awards
+cargo +stable test --locked -p liltwire-app --features adapters --test framework capacity_
+cargo +stable test --locked -p liltwire-app --features social,fjall --test social
+```
+
+| 核查对象 | 本轮本地证据 |
+| --- | --- |
+| 工作区 | 默认特性 484 通过、0 失败、3 忽略。全部特性 608 通过、0 失败、47 忽略。两组有重叠。严格 Clippy、rustfmt、严格 rustdoc 及 Git 差异检查通过 |
+| [独立进程与集群](crates/liltwire-gateway/tests/tls.rs) | TLS、WSS、上游 mTLS、控制连接与迁移、换证失败保留旧证书、新连接使用新证书、节点冒用被拒绝。[QUIC 和 WebTransport](crates/liltwire-gateway/src/frontends/tests.rs) 验证无证书被拒绝、合法证书收发成功 |
+| [应用入口](crates/liltwire-app/tests/tls.rs) | 入口拒绝明文、缺证和错误 CA，管理接口拒绝无证书请求。上游缺证导致就绪状态 503。双网关和双 World 验证旧代次无法重连，离线节点在持久存储重开后拒绝旧身份 |
+| 生成工程 | `init all` 生成后离线构建各二进制，2 个库测试通过。单独启动 World 与 Gateway，两个 HTTPS 管理端点均可读取指标。明文登录失败，两个合法玩家依次使生命值从 100 降至 99、98 |
+| [社交模块](crates/liltwire-app/tests/social.rs) | 使用同一份存储切换运行策略。关闭好友和队伍后，公会可继续邀请与聊天。关闭聊天后仍可举报历史消息，已停用的功能不会清空关系和证据 |
+| 客户端与发布 | 单独启用 TCP、TLS、WebSocket 分别通过 15、6、7 项。额外运行 Chrome 和 SDK 的 3 个忽略项，全部通过。旧协议检查通过，本地生成发布校验记录，协议从 1 到 2，回滚修订为 1 |
+
+47 个默认忽略项中另行执行了上述 3 个客户端测试，其余 44 项本轮未重跑。没有触发远程 CI 或上线。以下历史记录单列。
+
+### 上一轮本地验收
+
+以下结果保留自 `8557931` 的验收记录，使用 Rust stable 1.101.0。默认和全特性有重叠。
 
 | 验证 | 本地结果 |
 | --- | --- |

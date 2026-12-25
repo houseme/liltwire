@@ -107,6 +107,12 @@ A 204 from `/healthz` means the admin server can respond. `/readyz` returns 204 
 
 An embedded World can call `close_admissions()` to permanently stop ticket issuance, login and resume. Pending handshakes exit while admitted sessions can finish requests. Call `stop().await` after sessions exit. Generated services handle Unix SIGTERM and Ctrl+C. See [shared rollouts and shutdown checks](../../docs/en/production-readiness.md).
 
+## TLS and mTLS
+
+`AppConfig` keeps loopback endpoints. Before running a monolith, Gateway or World call `Server::with_tls(&ServerTls::load(path)?)`. Supply `cert` and `key` and add `client_ca` for mandatory mTLS. Diagnostics use `with_admin_tls` and require a client CA. Configure the Gateway with `with_backend_tls(ClientTls::load(path)?.build()?)` to secure World probes and sessions. Client profiles use `ca`, `server_name` and, for mTLS, both `cert` and `key`. Both profile types come from [gateway::tls](../liltwire-gateway/src/tls.rs) and read top-level TOML fields.
+
+Generated projects support [per-process profiles](../../tools/liltwire-cli/templates/README.md#tls-and-mutual-authentication). Restart after rotation. See the [split test](tests/tls.rs). The standalone Gateway uses [named TOML tables and its own reload command](../liltwire-gateway/README.md#gateway-tls-and-mtls).
+
 ## Application APIs and execution order
 
 1. Define a nonzero `u16` ID, unique diagnostic name and Serde request and response types on [`Route`](src/world.rs). Bind an async handler using `Module::register` and `Routes::register`. `WorldBuilder::mount` detects ID and name collisions. `build` validates the ID and name of each middleware binding. Postcard encodes fields in schema order, so coordinate client upgrades when changing it.
@@ -237,6 +243,7 @@ cargo +stable run --locked -p liltwire-app --features social,commerce,leaderboar
 The [offline example](examples/live_services.rs) covers friend consent, parties, guilds, chat, matching, global rewards and purchase replay. Both domains require explicit host authorization and mounting.
 
 - [Social](src/social.rs) uses one bounded CAS record per realm. Limits are eight party members, 64 guild members, five messages per sender per second and 512 bytes per message. Keep review data and staff operations off player routes.
+- With `social` enabled, `Social::new` initially allows all social operations. Use `with_features(SocialFeatures { guilds: false, ..Default::default() })` to disable guilds. The other switches are `friends`, `parties` and `chat`. Disabled operations return `Unsupported`. Disabling friends stops new direct messages. Disabling parties stops party matchmaking. While chat is enabled, history retains the original audience and block rules. Removal, leaving, blocking, reporting and review remain available. Apply the same policy on all replicas.
 - [Shop](src/commerce.rs) reserves inventory and fixes prices before checkout. Use one protected namespace per merchant. Retain stable order IDs and reserve the upper half of mail IDs for receipts. Call `accept_notification` with the original provider request. Reconcile interrupted effects with `recover_pending`. The journal holds 256 products and 1024 active orders. Use `settlement` to check ledger state. Follow the [archive and reversal workflow](../../docs/en/production-readiness.md#order-archival-and-reversals) before reaching capacity.
 - With `adapters,profile`, share [AccountFloors](src/infrastructure.rs) across gateways and ticket issuers. Use `World::issue_checked` with `account_versions` and retry failed targets reported by `revoke_account_report`.
 - With `ops` and storage, upgrade all rollout readers before publishing an approved change. [RolloutStore](src/rollout.rs) records two distinct operators and links revisions. Rollbacks compare the sampled revision before publication. Use `watch_replica` with unique boot IDs and check `missing_replicas` to confirm installation.

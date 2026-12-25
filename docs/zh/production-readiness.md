@@ -2,7 +2,9 @@
 
 [English](../en/production-readiness.md) · [项目首页](../../README.zh-CN.md) · [接入指南](README.md) · [验证约定](contributing.md)
 
-评估基线为 `97c0591`，涵盖 27 个库或服务包及一个 CLI。下文区分已有实现、本机验证和上线前仍需完成的演练。未启用的支付或赛季路径可按实际范围验收。
+[Gateway TLS 与双向认证实战](gateway-tls.md) · [上线检查、告警与故障恢复](operations.md)
+
+本次基于 `8557931` 及工作区 TLS 改动复核，涵盖 27 个库或服务包及一个 CLI。下文区分已有实现、本机验证和上线前仍需完成的演练。未启用的支付或赛季路径可按实际范围验收。
 
 ## 1. 先解决哪些问题
 
@@ -38,6 +40,13 @@
 | [日志](../../crates/liltwire-logging/src/lib.rs) · [可观测性](../../crates/liltwire-observability/src/lib.rs) · [分析](../../crates/liltwire-analytics/src/lib.rs) | 异步轮转、本地指标、OTLP、受限业务埋点 | 补跨进程关联、告警规则、脱敏复核和数据保留策略。记录埋点丢弃及导出失败，财务对账只使用权威流水 |
 
 ## 3. 本轮可用的发布与运行流程
+
+### 入口、节点和管理链路
+
+1. 分别配置[独立 Gateway](../../crates/liltwire-gateway/README.zh-CN.md#gateway-tls-与-mtls)或[应用服务器](../../crates/liltwire-app/README.zh-CN.md#tls-与-mtls)。为玩家、Gateway 节点和操作员划分信任根。在 World 端要求 Gateway 客户端证书，管理探针使用独立的双向 TLS。保留账号撤销和会话票据检查。
+2. 集群 RPC 使用 `TlsListener::accept_authenticated`，按经过验证的叶证书查受信名册。仅将返回的节点编号传给 `Coordinator::serve_as`。使用 `Realm::serve_as` 时还要绑定区服。轮换前把新旧证书映射到同一真实节点，排空旧连接后删除旧映射。见[冒用编号拒绝测试](../../crates/liltwire-gateway/tests/tls.rs)。
+3. [分离运行](../../crates/liltwire-app/tests/tls.rs)要覆盖上游错误身份导致 503、合法账号重连、管理接口拒绝匿名证书。证书更新后分别检查入口、上游、控制连接和管理探针。旧连接仍需排空，跨机换证与故障恢复按实际拓扑演练。
+4. 启用 `adapters` 后按采样周期配置 [`CapacityLimits`](../../crates/liltwire-app/src/capacity.rs)，调用 `CapacityMetrics::alerts` 获取结果。未采样或过期时只报告数据状态。新鲜样本按时间扣减租约，队列等待时间和死信数取最近采样值。宿主决定告警和就绪策略，默认不自动停服。
 
 ### 协调器突然退出后恢复房间
 

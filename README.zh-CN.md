@@ -142,6 +142,10 @@ cargo +stable run --locked -p liltwire --no-default-features --features webtrans
 | [QUIC](crates/liltwire/examples/quic_echo.rs) | 可靠控制流和准入后的数据报 |
 | [WebTransport](crates/liltwire/examples/webtransport_echo.rs) | HTTP/3 会话和客户端发起的双向流 |
 
+### Gateway TLS 与 mTLS
+
+[独立 Gateway 配置](gateway.toml)中，`[tls]` 保护 TCP、WSS、QUIC 和 WebTransport，`[backend_tls]` 校验 World，`[admin_tls]` 保护回环管理接口。入口加 `client_ca` 即强制双向认证。默认示例继续使用本机回环。参见[证书配置和换证](crates/liltwire-gateway/README.zh-CN.md#gateway-tls-与-mtls)和[应用与脚手架接入](crates/liltwire-app/README.zh-CN.md#tls-与-mtls)。
+
 ## 持久化与诊断
 
 依赖版本与共享特性由[根清单](Cargo.toml)统一管理。按需在 `liltwire-app` 上启用 `postgres`、`mysql`、`redis` 或 `fjall`。服务启动时创建连接池并跨玩家共享，同时控制各实例的连接总数。参见[数据库与连接池](docs/zh/README.md#数据库与连接池)及[玩家积分读写示例](crates/liltwire-storage/examples/player_store.rs)。

@@ -107,6 +107,12 @@ curl -fsS http://127.0.0.1:17001/metrics
 
 自管 World 可调用 `close_admissions()` 永久停止签发、登录及重连。等待首包的连接会退出，已准入的会话仍可完成请求。会话退出后调用 `stop().await`。生成服务在 Unix 上处理 SIGTERM 和 Ctrl+C。参见[共享灰度策略、停服与运维验收](../../docs/zh/production-readiness.md)。
 
+## TLS 与 mTLS
+
+`AppConfig` 继续使用回环端点。在运行前分别给单体、Gateway 或 World 调用 `Server::with_tls(&ServerTls::load(path)?)`。服务端文件填写 `cert`、`key`，再加 `client_ca` 可强制 mTLS。对管理端口使用 `with_admin_tls`，必须提供客户端 CA。Gateway 通过 `with_backend_tls(ClientTls::load(path)?.build()?)` 保护到 World 的探测与会话。客户端文件含 `ca`、`server_name`，使用 mTLS 时还需 `cert` 和 `key`。两种配置均来自 [gateway::tls](../liltwire-gateway/src/tls.rs)，字段直接写在 TOML 顶层。
+
+生成项目支持[按进程配置证书](../../tools/liltwire-cli/templates/README.zh-CN.md#启用-tls-与双向认证)，更换证书后重启服务。验证方法见[分离运行测试](tests/tls.rs)。独立 Gateway 的[配置和热更新](../liltwire-gateway/README.zh-CN.md#gateway-tls-与-mtls)使用不同的表结构。
+
 ## 应用接口与执行顺序
 
 1. 在 [`Route`](src/world.rs) 中定义非零 `u16` 编号、唯一的诊断名称及实现 Serde 的请求和响应。用 `Module::register` 和 `Routes::register` 绑定异步函数。`WorldBuilder::mount` 检查重复编号和名称，`build` 再核验路由中间件的编号与名称。Postcard 按类型布局编码，改动字段顺序时需同步升级客户端。
@@ -237,6 +243,7 @@ cargo +stable run --locked -p liltwire-app --features social,commerce,leaderboar
 [联动示例](examples/live_services.rs)在内存中完成好友确认、队伍与公会、群聊、成局、分区发奖和购买重试。两个业务特性默认关闭，需要由宿主在认证后显式调用服务。示例不接触真实支付。
 
 - [Social](src/social.rs) 每个区域和区服使用一个 CAS 记录。队伍最多 8 人、公会 64 人。一个角色在每类中只加入一个组。组长退出时由最小角色号接任。聊天按发送者和服务端秒限 5 条，正文最多 512 字节，只保留最近 512 条。举报另存证据，复核通过后由受控运营流程执行处罚。不得把 `reports` 和 `review` 挂到玩家可访问的路由。
+- 启用 `social` 后，`Social::new` 默认开放全部社交能力。用 `with_features(SocialFeatures { guilds: false, ..Default::default() })` 可单独关闭公会。同样可设置 `friends`、`parties`、`chat`。停用的操作返回 `Unsupported`。关闭好友同时阻止新私聊，关闭队伍同时阻止组队匹配。聊天开启时历史消息沿用原接收范围和屏蔽规则。移除好友、退出、屏蔽和举报复核始终可用。所有副本应使用同一策略。
 - [Shop](src/commerce.rs) 按商户使用专用、不可淘汰的存储。每份日志上限 256 个商品、1,024 个活跃订单。更新可用库存时提高版本，不含已预留单位。先调用 `reserve`，用受信渠道的 `accept_notification` 核对原始通知，再用 `fulfill` 发放并写回执。占用邮件 ID 高半区。超时用相同订单号调用 `recover_pending`，逐项核对。使用 `settlement` 查询原始入账，按[终态归档与冲正流程](../../docs/zh/production-readiness.md#终态归档与冲正)释放活跃名额，保留原订单和渠道去重信息。
 - 配置 `adapters` 和 `profile` 后，用 [AccountFloors](src/infrastructure.rs) 共享账号代次，开启 `WorldBuilder::account_versions` 后改用 `World::issue_checked` 签发。网关设置同一个 `GatewayAdapters::versions`。调用 `revoke_account_report` 确认写入并单独补送失败通知。静默连接由定时检查回收。独立检查旧处理器已发生的写入。
 - 固定网关启用 `ops` 和存储特性后可用 [RolloutStore](src/rollout.rs) 双人审批。先升级全部读端，再调用 `publish_approved`。审核人必须为另一名管理员。按 `history` 查看前序版本，使用绑定版本的 `FailureWindow` 做条件回滚。需要逐实例确认时，网关使用 `watch_replica`，发布端用 `missing_replicas` 检查当前启动实例。旧格式没有历史链接。生产部署应保留独立审核记录。

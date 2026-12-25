@@ -2,6 +2,8 @@
 
 [中文](../zh/README.md) · [Repository home](../../README.md)
 
+[Gateway TLS and mutual authentication](gateway-tls.md) · [Release checks, alerts and recovery](operations.md)
+
 [Build a game](user-guide.md) · [Contribute to the framework](contributing.md)
 
 Two players join the same match. How can each see different targets and only their own inventory? This guide follows the players from matchmaking through the gateway to a shared room and explains how ownership moves between servers. Run the commands from the repository root using [stable Rust](../../rust-toolchain.toml).
@@ -105,7 +107,7 @@ The [network crate](../../crates/liltwire/Cargo.toml) enables `legacy-rc4` and `
 
 | Transport | Message boundaries between client and gateway |
 | --- | --- |
-| [TCP](../../crates/liltwire/src/tcp.rs) / [TLS](../../crates/liltwire/src/tls.rs) | A four-byte little-endian length includes the prefix itself. The development gateway uses plain TCP. The host can integrate a TLS 1.3 listener |
+| [TCP](../../crates/liltwire/src/tcp.rs) / [TLS](../../crates/liltwire/src/tls.rs) | A four-byte little-endian length includes the prefix itself. Development defaults to loopback TCP. Configure TLS 1.3 and client authentication independently on the [frontend, backend and diagnostics](../../crates/liltwire-gateway/README.md#gateway-tls-and-mtls) |
 | [WebSocket](../../crates/liltwire/src/websocket.rs) | Each nonempty binary message carries one payload. A browser's Origin header must match the configured origin |
 | [UDP](../../crates/liltwire/src/udp.rs) | The development gateway tracks peers by source address, accepts 1 to 1200 bytes, expires peers after 30 seconds without input and may drop packets under load |
 | [QUIC](../../crates/liltwire/src/quic.rs) / [WebTransport](../../crates/liltwire/src/webtransport.rs) | The gateway uses length frames on a reliable bidirectional stream. Configure a certificate and key. The QUIC library also offers datagrams after explicit admission |

@@ -2,6 +2,8 @@
 
 [English](../en/user-guide.md) · [实现指南](README.md) · [贡献指南](contributing.md)
 
+[Gateway TLS 与双向认证实战](gateway-tls.md) · [上线检查、告警与故障恢复](operations.md)
+
 本指南面向用框架开发游戏的人。你将创建一个独立的 Cargo 项目，让两名玩家攻击同一个目标，在线调整伤害，再添加一条自定义命令。完成基本流程只需本机，无需数据库、网关集群或遥测服务。
 
 ## 1. 从源码创建项目

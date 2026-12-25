@@ -2,6 +2,8 @@
 
 [English](../en/README.md) · [仓库首页](../../README.zh-CN.md) · [开发路线图](../../ROADMAP.md)
 
+[Gateway TLS 与双向认证实战](gateway-tls.md) · [上线检查、告警与故障恢复](operations.md)
+
 [使用框架开发游戏](user-guide.md) · [参与框架开发](contributing.md)
 
 两名玩家排队进入同一局，如何让他们看见不同的目标，同时只收到自己的背包数据？本文沿着这条路径说明匹配、连接、房间和跨服归属如何配合。运行命令时请使用仓库根目录和 [Rust stable](../../rust-toolchain.toml)。
@@ -105,7 +107,7 @@ if let Some(room) = lobby.match_room(7)? {
 
 | 传输 | 客户端与网关的消息边界 |
 | --- | --- |
-| [TCP](../../crates/liltwire/src/tcp.rs) / [TLS](../../crates/liltwire/src/tls.rs) | 4 字节小端总长包含长度头。开发网关默认用明文 TCP，TLS 1.3 监听器由宿主接入 |
+| [TCP](../../crates/liltwire/src/tcp.rs) / [TLS](../../crates/liltwire/src/tls.rs) | 4 字节小端总长包含长度头。默认开发模式使用回环 TCP，支持为[网关入口、上游和诊断](../../crates/liltwire-gateway/README.zh-CN.md#gateway-tls-与-mtls)分别配置 TLS 1.3 和客户端证书 |
 | [WebSocket](../../crates/liltwire/src/websocket.rs) | 每条非空二进制消息对应一份负载。浏览器携带的 Origin 需要与配置一致 |
 | [UDP](../../crates/liltwire/src/udp.rs) | 开发网关按来源地址维护临时会话，接受 1 至 1200 字节，入站空闲 30 秒后退出，过载可丢包 |
 | [QUIC](../../crates/liltwire/src/quic.rs) / [WebTransport](../../crates/liltwire/src/webtransport.rs) | 网关使用可靠双向流和长度帧，需配置证书与私钥。QUIC 库另有需显式准入的数据报接口 |

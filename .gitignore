@@ -17,3 +17,7 @@ docs/
 !/docs/zh/contributing.md
 !/docs/en/production-readiness.md
 !/docs/zh/production-readiness.md
+!/docs/en/gateway-tls.md
+!/docs/zh/gateway-tls.md
+!/docs/en/operations.md
+!/docs/zh/operations.md

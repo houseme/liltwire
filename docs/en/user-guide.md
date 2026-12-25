@@ -2,6 +2,8 @@
 
 [简体中文](../zh/user-guide.md) · [Implementation guide](README.md) · [Contributing](contributing.md)
 
+[Gateway TLS and mutual authentication](gateway-tls.md) · [Release checks, alerts and recovery](operations.md)
+
 Use this guide to make a game with the framework. You will create a standalone Cargo project, run two players against the same target, change damage while the game is running and add a command. The first match runs locally without a database, gateway cluster or telemetry service.
 
 ## 1. Generate a project from a checkout

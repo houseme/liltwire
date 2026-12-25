@@ -2,7 +2,9 @@
 
 [简体中文](../zh/production-readiness.md) · [Workspace](../../README.md) · [Integration guide](README.md) · [Verification](contributing.md)
 
-This review covers 27 library or service packages and the CLI at `97c0591`, plus the current Tellus, drain, rollout and event delivery changes. Loopback examples support integration testing. Before a multi-host launch with paying players, verify the applicable P0 items below.
+[Gateway TLS and mutual authentication](gateway-tls.md) · [Release checks, alerts and recovery](operations.md)
+
+This review covers 27 library or service packages and the CLI at `8557931` plus the working tree TLS changes. Loopback examples support integration testing. Before a multi-host launch with paying players, verify the applicable P0 items below.
 
 ## 1. Release priorities
 
@@ -36,6 +38,13 @@ This review covers 27 library or service packages and the CLI at `97c0591`, plus
 | [Logging](../../crates/liltwire-logging/src/lib.rs) · [Observability](../../crates/liltwire-observability/src/lib.rs) · [Analytics](../../crates/liltwire-analytics/src/lib.rs) | Rotation, local metrics, OTLP and bounded analytics | Cross-process correlation, alerts, retention and privacy reviews. Use authoritative ledgers for reconciliation |
 
 ## 3. Operational changes
+
+### Ingress, nodes and diagnostics
+
+1. Configure the [standalone Gateway](../../crates/liltwire-gateway/README.md#gateway-tls-and-mtls) or [application server](../../crates/liltwire-app/README.md#tls-and-mtls). Separate player, node and operator roots. Require Gateway client certificates at each World and dedicated mTLS for probes. Retain account revocation and ticket checks.
+2. For cluster RPC use `TlsListener::accept_authenticated` to map the verified leaf to a trusted roster. Pass only the resulting node ID to `Coordinator::serve_as`. Bind the realm too for `Realm::serve_as`. For rotation allow both certificates for the same node until old streams drain. See the [registration mismatch test](../../crates/liltwire-gateway/tests/tls.rs).
+3. [Split deployments](../../crates/liltwire-app/tests/tls.rs) should verify 503 for an invalid upstream identity, authorized reconnects and rejection of anonymous diagnostics. After rotation check the frontend, upstream, control connections and probes separately. Drain old streams and rehearse multi-host failure recovery in the target environment.
+4. With `adapters`, configure [`CapacityLimits`](../../crates/liltwire-app/src/capacity.rs) for the sampling interval and call `CapacityMetrics::alerts`. Missing or stale samples only report data quality. Fresh samples count leases down and use the last observed lag and dead letter count. The host decides which alerts affect readiness.
 
 ### Unplanned coordinator restart
 
