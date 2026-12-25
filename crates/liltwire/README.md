@@ -56,6 +56,8 @@ The partial-frame timer starts when the reader observes the first prefix byte. C
 
 For a managed session, call `Tcp::bind` or `Tcp::connect`, or use `TcpSession::from_io` on an existing duplex stream. Use a Tokio runtime with timers and apply an outer timeout for dial or business deadlines. `TcpConfig::plain()` selects framing only. Use [TLS](src/tls.rs) with trusted roots and a verified service name for protected TCP connections. Configure a client certificate verifier and `ClientIdentity` for mutual TLS.
 
+Call `TcpListener::set_tls` before accepting connections on an already bound listener. Specify a handshake limit and timeout. Rotation cancels pending handshakes and retains established sessions. For node authorization, configure a trusted client verifier and use `TlsListener::accept_authenticated` to map the verified leaf DER to a local roster entry. Missing certificates and rejected mappings close the connection. With `websocket,tls`, use `WebSocketConfig::connect_tls` to present a client identity over WSS. See [node registration and WSS tests](../liltwire-gateway/tests/tls.rs).
+
 ## Bound memory and handle contention
 
 Clone one [TcpConfig](src/tcp.rs) to share quotas. Calling `with_limits` creates a fresh quota group. The following defaults apply to plain sessions.

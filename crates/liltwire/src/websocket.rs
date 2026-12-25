@@ -94,6 +94,56 @@ impl WebSocketConfig {
         Ok(self.wrap(socket))
     }
 
+    /// Open WSS using a private trust bundle and optional client identity.
+    /// The URL supplies the dial address and HTTP Host. The trusted
+    /// [crate::tls::TlsClient] supplies the expected TLS service name.
+    /// Use only trusted URLs. TCP, TLS and HTTP share one handshake deadline.
+    #[cfg(feature = "tls")]
+    pub async fn connect_tls(
+        self,
+        url: &str,
+        tls: &crate::tls::TlsClient,
+        origin: Option<&str>,
+    ) -> io::Result<WebSocket<tokio_rustls::client::TlsStream<TcpStream>>> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let limits = self.limits()?;
+        let invalid = || io::Error::new(ErrorKind::InvalidInput, "invalid WSS endpoint or origin");
+        let mut request = url.into_client_request().map_err(|_| invalid())?;
+        if let Some(value) = origin {
+            request
+                .headers_mut()
+                .insert("origin", value.parse().map_err(|_| invalid())?);
+        }
+        let uri = request.uri();
+        let authority = uri.authority().ok_or_else(invalid)?;
+        if uri.scheme_str() != Some("wss") || authority.as_str().contains('@') {
+            return Err(invalid());
+        }
+        let host = authority
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let port = match &authority.as_str()[authority.host().len()..] {
+            "" => 443,
+            _ => authority
+                .port_u16()
+                .filter(|port| *port != 0)
+                .ok_or_else(invalid)?,
+        };
+        if host.is_empty() {
+            return Err(invalid());
+        }
+        let deadline = Instant::now() + self.handshake_timeout;
+        let stream = timeout_at(deadline, tls.connect_stream((host, port))).await??;
+        let (socket, _) = timeout_at(
+            deadline,
+            tokio_tungstenite::client_async_with_config(request, stream, Some(limits)),
+        )
+        .await?
+        .map_err(io::Error::other)?;
+        Ok(self.wrap(socket))
+    }
+
     /// Upgrade an accepted TCP or TLS stream without checking Origin.
     pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
         self,

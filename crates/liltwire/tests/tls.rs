@@ -231,3 +231,22 @@ async fn established_tls_streams_support_framing() {
         Some(frame)
     );
 }
+
+#[tokio::test]
+async fn securing_a_bound_listener_preserves_the_real_peer_and_recovers_after_a_bad_handshake()
+-> io::Result<()> {
+    let (tls, roots) = server_config();
+    let mut service =
+        liltwire::Tcp::bind("127.0.0.1:0".parse().unwrap(), TcpConfig::plain()).await?;
+    let address = service.local_addr()?;
+    service.set_tls(tls, 2.try_into().unwrap(), TEST_TIMEOUT)?;
+    assert_eq!(service.local_addr()?, address);
+    let plain = TcpStream::connect(address).await?;
+    drop(plain);
+    assert!(timeout(TEST_TIMEOUT, service.accept()).await?.is_err());
+    let client = client(roots, SERVICE, None);
+    let (accepted, connected) =
+        tokio::try_join!(service.accept_with_addr(), client.connect_stream(address))?;
+    assert_eq!(accepted.1, connected.get_ref().0.local_addr()?);
+    Ok(())
+}

@@ -101,8 +101,12 @@ pub fn server_config_builder() -> Result<ConfigBuilder<ServerConfig, WantsVerifi
 /// returned by `accept`; subsequent calls can continue accepting connections.
 pub struct TlsListener {
     listener: TcpListener,
-    acceptor: TlsAcceptor,
     config: TcpConfig,
+    pending: Handshakes,
+}
+
+pub(crate) struct Handshakes {
+    acceptor: TlsAcceptor,
     handshakes: JoinSet<io::Result<(server::TlsStream<TcpStream>, OwnedSemaphorePermit)>>,
     max_handshakes: NonZeroUsize,
     handshake_timeout: Duration,
@@ -138,11 +142,8 @@ impl TlsListener {
         config.ensure_plain()?;
         Ok(Self {
             listener,
-            acceptor: TlsAcceptor::from(server_config),
             config,
-            handshakes: JoinSet::new(),
-            max_handshakes,
-            handshake_timeout,
+            pending: Handshakes::new(server_config, max_handshakes, handshake_timeout)?,
         })
     }
 
@@ -153,18 +154,89 @@ impl TlsListener {
 
     /// Accept a completed handshake. In-flight handshakes survive cancellation of this call.
     pub async fn accept(&mut self) -> io::Result<TcpSession> {
+        self.accept_with_addr().await.map(|(session, _)| session)
+    }
+
+    /// Return the socket peer that completed this handshake, even when
+    /// connections finish in a different order than they were accepted.
+    pub async fn accept_with_addr(&mut self) -> io::Result<(TcpSession, std::net::SocketAddr)> {
+        self.pending.accept(&self.listener, &self.config).await
+    }
+
+    /// Authorize a client certificate before starting the framed session.
+    ///
+    /// Configure a trusted client verifier on the TLS server. The callback
+    /// receives the leaf certificate in DER format and can return a node ID
+    /// from a local roster. A missing certificate or an authorization failure
+    /// closes this connection without running the application protocol.
+    pub async fn accept_authenticated<T>(
+        &mut self,
+        authorize: impl FnOnce(&[u8]) -> io::Result<T>,
+    ) -> io::Result<(TcpSession, std::net::SocketAddr, T)> {
+        self.pending
+            .accept_with(&self.listener, &self.config, |leaf| {
+                authorize(leaf.ok_or(io::ErrorKind::PermissionDenied)?)
+            })
+            .await
+    }
+}
+
+impl Handshakes {
+    pub(crate) fn new(
+        server_config: Arc<ServerConfig>,
+        max_handshakes: NonZeroUsize,
+        handshake_timeout: Duration,
+    ) -> io::Result<Self> {
+        if handshake_timeout.is_zero()
+            || tokio::time::Instant::now()
+                .checked_add(handshake_timeout)
+                .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid TLS handshake timeout",
+            ));
+        }
+        Ok(Self {
+            acceptor: TlsAcceptor::from(server_config),
+            handshakes: JoinSet::new(),
+            max_handshakes,
+            handshake_timeout,
+        })
+    }
+
+    pub(crate) async fn accept(
+        &mut self,
+        listener: &TcpListener,
+        config: &TcpConfig,
+    ) -> io::Result<(TcpSession, std::net::SocketAddr)> {
+        let (session, addr, ()) = self.accept_with(listener, config, |_| Ok(())).await?;
+        Ok((session, addr))
+    }
+
+    async fn accept_with<T>(
+        &mut self,
+        listener: &TcpListener,
+        config: &TcpConfig,
+        authorize: impl FnOnce(Option<&[u8]>) -> io::Result<T>,
+    ) -> io::Result<(TcpSession, std::net::SocketAddr, T)> {
         loop {
             tokio::select! {
                 biased;
                 Some(result) = self.handshakes.join_next(), if !self.handshakes.is_empty() => {
                     let (stream, permit) = result.map_err(io::Error::other)??;
-                    ensure_tls13(stream.get_ref().1.protocol_version())?;
-                    return TcpSession::start(stream, self.config.clone(), Role::Server, permit);
+                    let (tcp, tls) = stream.get_ref();
+                    ensure_tls13(tls.protocol_version())?;
+                    let peer = tcp.peer_addr()?;
+                    let leaf = tls.peer_certificates().and_then(|chain| chain.first());
+                    let identity = authorize(leaf.map(AsRef::as_ref))?;
+                    let session = TcpSession::start(stream, config.clone(), Role::Server, permit)?;
+                    return Ok((session, peer, identity));
                 }
-                result = self.listener.accept(), if self.handshakes.len() < self.max_handshakes.get() => {
+                result = listener.accept(), if self.handshakes.len() < self.max_handshakes.get() => {
                     let (stream, _) = result?;
-                    let permit = self.config.connection_permit()?;
-                    stream.set_nodelay(self.config.nodelay())?;
+                    let permit = config.connection_permit()?;
+                    stream.set_nodelay(config.nodelay())?;
                     let handshake = timeout(self.handshake_timeout, self.acceptor.accept(stream));
                     self.handshakes.spawn(async move { Ok((handshake.await??, permit)) });
                 }

@@ -56,6 +56,8 @@ async fn main() -> std::io::Result<()> {
 
 需要托管会话时，调用 `Tcp::bind`、`Tcp::connect`，或对现有双工流调用 `TcpSession::from_io`。Tokio 运行时需启用定时器，拨号和业务请求可由调用方另设总时限。`TcpConfig::plain()` 只选择长度帧。需要受保护的 TCP 连接时，请使用 [TLS](src/tls.rs) 并配置可信根证书、校验服务名。双向 TLS 还需配置客户端证书验证器和 `ClientIdentity`。
 
+已绑定的监听器可在首次接入前调用 `TcpListener::set_tls`，限制并发握手数和超时。换证会取消尚未完成的握手，原有会话保持原身份。需要节点级授权时，先配置信任的客户端验证器，再用 `TlsListener::accept_authenticated` 将已核验的叶证书 DER 映射到本地登记的节点号。缺少证书或映射失败就关闭该连接。开启 `websocket,tls` 后，可用 `WebSocketConfig::connect_tls` 携带同一客户端身份访问 WSS。详见[节点注册与 WSS 测试](../liltwire-gateway/tests/tls.rs)。
+
 ## 内存预算与背压
 
 克隆同一个 [TcpConfig](src/tcp.rs) 可以共享额度。调用 `with_limits` 会创建独立的额度组。普通会话的默认配置如下。

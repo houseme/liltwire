@@ -273,7 +273,12 @@ impl Tcp {
     /// Bind a listener whose accepted sessions draw from the supplied configuration's quotas.
     pub async fn bind(addr: SocketAddr, config: TcpConfig) -> io::Result<TcpListener> {
         let listener = SocketListener::bind(addr).await?;
-        Ok(TcpListener { listener, config })
+        Ok(TcpListener {
+            listener,
+            config,
+            #[cfg(feature = "tls")]
+            tls: None,
+        })
     }
 
     /// Reserve a connection slot before dialing. Apply a caller deadline to bound the dial itself.
@@ -289,9 +294,36 @@ impl Tcp {
 pub struct TcpListener {
     listener: SocketListener,
     config: TcpConfig,
+    #[cfg(feature = "tls")]
+    tls: Option<tokio::sync::Mutex<crate::tls::Handshakes>>,
 }
 
 impl TcpListener {
+    /// Require TLS 1.3 before exposing any new framed session. The same
+    /// connection and byte quotas apply. Replacing a configuration cancels
+    /// pending handshakes but leaves established sessions untouched.
+    #[cfg(feature = "tls")]
+    pub fn set_tls(
+        &mut self,
+        server: Arc<rustls::ServerConfig>,
+        max_handshakes: std::num::NonZeroUsize,
+        handshake_timeout: Duration,
+    ) -> io::Result<()> {
+        self.config.ensure_plain()?;
+        self.tls = Some(tokio::sync::Mutex::new(crate::tls::Handshakes::new(
+            server,
+            max_handshakes,
+            handshake_timeout,
+        )?));
+        Ok(())
+    }
+
+    /// Whether this listener requires a successful TLS handshake.
+    #[cfg(feature = "tls")]
+    pub fn requires_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+
     /// Return the bound address, including the port selected for a port-zero bind.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
@@ -305,6 +337,10 @@ impl TcpListener {
     /// Accept a session and preserve the peer address observed by the socket.
     /// A proxy's address is not the original client's identity.
     pub async fn accept_with_addr(&self) -> io::Result<(TcpSession, SocketAddr)> {
+        #[cfg(feature = "tls")]
+        if let Some(tls) = &self.tls {
+            return tls.lock().await.accept(&self.listener, &self.config).await;
+        }
         let (stream, peer) = self.listener.accept().await?;
         let session = TcpSession::from_stream(stream, self.config.clone(), Role::Server)?;
         Ok((session, peer))
