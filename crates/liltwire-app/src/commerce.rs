@@ -2,7 +2,9 @@
 //! verify callbacks with the provider, then reconcile paid orders by stable ID.
 //! Use one dedicated namespace per merchant and retain all idempotency records.
 mod archive;
+mod dispute;
 pub use archive::{ArchiveRecord, ShopStats};
+pub use dispute::{DisputeDecision, DisputeHold, DisputeOutcome};
 #[cfg(feature = "ops")]
 mod reversal;
 #[cfg(feature = "ops")]
@@ -89,6 +91,23 @@ pub enum OrderStatus {
     Credited(u64),
     /// Ledger, mail and queue have all acknowledged the order.
     Fulfilled(u64),
+    /// The right to attempt the ledger credit was durably claimed.
+    Delivering,
+    /// A verified staff hold won the race against delivery.
+    Disputed(DisputeHold),
+    /// A second operator authorized delivery. Preserve the audit before credit.
+    Cleared(DisputeDecision),
+    /// Delivery was definitively denied before credit. Stock stays reserved.
+    Withheld(DisputeDecision),
+}
+
+impl OrderStatus {
+    fn pending(self) -> bool {
+        matches!(
+            self,
+            Self::Paid | Self::Delivering | Self::Cleared(_) | Self::Credited(_)
+        )
+    }
 }
 
 /// Comparison of a merchant order and the original in-game credit.
@@ -104,6 +123,10 @@ pub enum Settlement {
     Confirmed(u64),
     /// The original ledger plan recorded a business rejection.
     Rejected(u64, TransferState),
+    /// Uncredited order awaiting dispute review.
+    Disputed,
+    /// Final decision to withhold delivery, with no credit posted.
+    Withheld,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -478,7 +501,13 @@ impl Shop {
         } else {
             bank.lookup_purchase(&order.credit()?).await?
         };
-        match (order.state, posted) {
+        let state = match order.state {
+            OrderStatus::Delivering | OrderStatus::Cleared(_) => OrderStatus::Paid,
+            other => other,
+        };
+        match (state, posted) {
+            (OrderStatus::Disputed(_), None) => Ok(Settlement::Disputed),
+            (OrderStatus::Withheld(_), None) => Ok(Settlement::Withheld),
             (OrderStatus::Reserved | OrderStatus::Cancelled, None) => Ok(Settlement::Unpaid),
             (OrderStatus::Paid, None) => Ok(Settlement::AwaitingCredit),
             (OrderStatus::Paid, Some((op, TransferState::Committed))) => {
@@ -509,9 +538,7 @@ impl Shop {
             .await?
             .orders
             .into_iter()
-            .filter(|(id, o)| {
-                *id > after && matches!(o.state, OrderStatus::Paid | OrderStatus::Credited(_))
-            })
+            .filter(|(id, o)| *id > after && o.state.pending())
             .map(|(id, _)| id)
             .take(limit)
             .collect())
@@ -546,12 +573,28 @@ impl Shop {
         mail: &Mailbox,
         outbox: &dyn OutboxStore,
     ) -> io::Result<u64> {
-        let o = self.order(id).await?;
+        // Claim in the same journal CAS as a dispute hold. Never start a
+        // credit on the strength of an earlier read of Paid.
+        let o = self
+            .update(async |journal| {
+                let Some(order) = journal.orders.get_mut(&id) else {
+                    return Ok(self.archived(id).await?.ok_or(NotFound)?.order);
+                };
+                if order.state == OrderStatus::Paid {
+                    order.state = OrderStatus::Delivering;
+                }
+                Ok(order.clone())
+            })
+            .await?;
         let player = o.purchase.player;
         let operation = match o.state {
             OrderStatus::Fulfilled(op) => return Ok(op),
             OrderStatus::Credited(op) => op,
-            OrderStatus::Paid => {
+            OrderStatus::Disputed(_) => return Err(WouldBlock.into()),
+            OrderStatus::Delivering | OrderStatus::Cleared(_) => {
+                if let OrderStatus::Cleared(decision) = o.state {
+                    self.retain_decision(id, decision).await?;
+                }
                 let op = bank.credit_purchase(&o.credit()?).await?.operation_id;
                 let delivered = self
                     .update(async |j: &mut Journal| {
@@ -566,7 +609,7 @@ impl Shop {
                             return Err(InvalidData.into());
                         };
                         match order.state {
-                            OrderStatus::Paid => order.state = OrderStatus::Credited(op),
+                            state if state == o.state => order.state = OrderStatus::Credited(op),
                             OrderStatus::Credited(n) if n == op => {}
                             OrderStatus::Fulfilled(n) if n == op => return Ok(true),
                             _ => return Err(InvalidData.into()),

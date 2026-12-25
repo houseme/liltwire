@@ -14,7 +14,7 @@ pub struct ShopStats {
     pub active: usize,
     /// Remaining active slots.
     pub available: usize,
-    /// Cancelled and delivered orders eligible for archival.
+    /// Cancelled, withheld and delivered orders eligible for archival.
     pub terminal: usize,
     /// Paid orders with unconfirmed effects.
     pub pending: usize,
@@ -48,7 +48,10 @@ fn binding(provider: &str, kind: &str, value: &str) -> io::Result<String> {
 
 impl OrderStatus {
     fn terminal(self) -> bool {
-        matches!(self, Self::Cancelled | Self::Fulfilled(_))
+        matches!(
+            self,
+            Self::Cancelled | Self::Fulfilled(_) | Self::Withheld(_)
+        )
     }
 }
 
@@ -146,11 +149,7 @@ impl Shop {
         Ok(ShopStats {
             active,
             available: CAPACITY.checked_sub(active).ok_or(InvalidData)?,
-            pending: j
-                .orders
-                .values()
-                .filter(|o| matches!(o.state, OrderStatus::Paid | OrderStatus::Credited(_)))
-                .count(),
+            pending: j.orders.values().filter(|o| o.state.pending()).count(),
             terminal: j.orders.values().filter(|o| o.state.terminal()).count(),
             archived: j.archived,
         })
@@ -199,7 +198,7 @@ impl Shop {
         if !order.state.terminal() {
             return Err(WouldBlock.into());
         }
-        if at < order.paid_at {
+        if at < order.paid_at || matches!(order.state,OrderStatus::Withheld(d) if at<d.at) {
             return Err(InvalidInput.into());
         }
         let bytes = postcard::to_allocvec(&(&order, ArchiveRecord { operator, at }))
@@ -212,7 +211,10 @@ impl Shop {
         {
             return Err(InvalidData.into());
         }
-        if let OrderStatus::Fulfilled(_) = order.state {
+        if matches!(
+            order.state,
+            OrderStatus::Fulfilled(_) | OrderStatus::Withheld(_)
+        ) {
             for (kind, value) in [("tx", &order.transaction), ("notice", &order.notice)] {
                 let key = binding(
                     &order.purchase.provider,

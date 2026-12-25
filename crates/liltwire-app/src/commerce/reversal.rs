@@ -104,6 +104,8 @@ pub enum ReversalState {
     /// Verified refund received while the original purchase is still delivering.
     /// [Shop::reconcile_reversal] must bind the completed credit before approval.
     AwaitingFulfillment,
+    /// Delivery was withheld and the original ledger confirms no credit.
+    NoDelivery,
 }
 
 /// Staff attribution for one immutable decision.
@@ -122,7 +124,7 @@ pub struct ReversalReview {
 pub struct ReversalCase {
     /// Merchant order.
     pub order: u64,
-    /// Original ledger credit. Zero while awaiting fulfillment.
+    /// Original ledger credit. Zero while awaiting fulfillment or after NoDelivery.
     pub credit: u64,
     /// Reason for the recovery request.
     pub kind: ReversalKind,
@@ -189,7 +191,7 @@ impl Shop {
     /// distinct amount refund reserves its share of the original total even
     /// if awaiting review, refused or manually closed. Retry with the same
     /// provider reference. Never approve using an inferred ID after an error.
-    /// Amount refunds received in Paid or Credited state wait for reconciliation.
+    /// Amount refunds before completion wait for delivery or non-delivery reconciliation.
     /// Registration does not interrupt delivery or authorize an automatic debit.
     pub async fn open_reversal_case(
         &self,
@@ -208,7 +210,12 @@ impl Shop {
         let order = self.order(id).await?;
         let (credit, state) = match order.state {
             OrderStatus::Fulfilled(id) => (id, ReversalState::Submitted),
-            OrderStatus::Paid | OrderStatus::Credited(_)
+            OrderStatus::Paid
+            | OrderStatus::Credited(_)
+            | OrderStatus::Delivering
+            | OrderStatus::Disputed(_)
+            | OrderStatus::Cleared(_)
+            | OrderStatus::Withheld(_)
                 if matches!(notice.kind, ReversalKind::AmountRefund { .. }) =>
             {
                 (0, ReversalState::AwaitingFulfillment)
@@ -326,7 +333,11 @@ impl Shop {
             return Err(InvalidInput.into());
         }
         self.case_page(u64::from(shard), after, limit, |c| {
-            c.resolution.is_none() && !matches!(c.state, ReversalState::Recovered(_))
+            c.resolution.is_none()
+                && !matches!(
+                    c.state,
+                    ReversalState::Recovered(_) | ReversalState::NoDelivery
+                )
         })
         .await
     }
@@ -357,8 +368,8 @@ impl Shop {
             .collect()
     }
 
-    /// Move a waiting refund to independent review after fulfillment. This
-    /// only checks the original credit and never posts ledger operations.
+    /// Move a waiting refund to independent review after fulfillment or close
+    /// it without a debit after verified non-delivery. Never posts ledger operations.
     /// Returns false when the case already advanced.
     pub async fn reconcile_reversal(&self, id: u64, bank: &dyn Economy) -> io::Result<bool> {
         let case = self.reversal(id).await?;
@@ -366,10 +377,16 @@ impl Shop {
             return Ok(false);
         }
         let order = self.order(case.order).await?;
-        let OrderStatus::Fulfilled(credit) = order.state else {
-            return Err(WouldBlock.into());
+        let (credit, next, expected) = match order.state {
+            OrderStatus::Fulfilled(credit) => (
+                credit,
+                ReversalState::Submitted,
+                Settlement::Confirmed(credit),
+            ),
+            OrderStatus::Withheld(_) => (0, ReversalState::NoDelivery, Settlement::Withheld),
+            _ => return Err(WouldBlock.into()),
         };
-        if Self::check_credit(&order, bank).await? != Settlement::Confirmed(credit) {
+        if Self::check_credit(&order, bank).await? != expected {
             return Err(InvalidData.into());
         }
         self.0
@@ -388,7 +405,7 @@ impl Shop {
                     return Err(InvalidData.into());
                 }
                 current.credit = credit;
-                current.state = ReversalState::Submitted;
+                current.state = next;
                 Ok(true)
             })
             .await

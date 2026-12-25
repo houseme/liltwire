@@ -277,6 +277,30 @@ macro_rules! sql {
                 assert!(matches!(x, ReversalState::Recovered(_)));
                 assert_eq!(bank.balance(PLAYER, 7).await?, 0);
                 assert_eq!(bank.purchase_receipt(1).await?, Some(receipt));
+                // A second paid order is withheld before the native SQL credit.
+                shop.accept_notification(
+                    &registry,
+                    "local",
+                    NotificationScope::Product,
+                    notification("next"),
+                    53,
+                )
+                .await?;
+                shop.hold_dispute(actor(1), 2, 10, 54, &bank).await?;
+                assert!(shop.fulfill(2, &bank, &mail, &queue).await.is_err());
+                shop.decide_dispute(
+                    actor(2),
+                    2,
+                    10,
+                    liltwire_app::commerce::DisputeOutcome::Withhold,
+                    55,
+                )
+                .await?;
+                assert!(shop.archive(2, 88, 56).await?);
+                assert_eq!(shop.settlement(2, &bank).await?, Settlement::Withheld);
+                assert!(bank.purchase_receipt(2).await?.is_none());
+                assert_eq!(bank.balance(PLAYER, 7).await?, 0);
+                assert_eq!(mail.list(PLAYER, 0, 4, 60).await?.len(), 1);
             }
             assert_eq!(queue.stats().await?.pending, 2);
             let mut topics = vec![];

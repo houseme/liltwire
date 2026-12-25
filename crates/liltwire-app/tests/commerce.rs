@@ -388,6 +388,37 @@ mod reversals {
     }
 
     #[tokio::test]
+    async fn withheld_order_closes_waiting_refunds_without_a_debit() -> io::Result<()> {
+        use liltwire_app::commerce::{DisputeOutcome, Settlement};
+        let store = Store::memory();
+        start(store.clone()).await?;
+        let shop = Shop::new(store.clone());
+        let bank = Bank::new(store);
+        let (id, _) = shop
+            .open_reversal_case(actor(1), &refund("held", 100), 40)
+            .await?;
+        shop.hold_dispute(actor(1), 1, 10, 41, &bank).await?;
+        assert_eq!(shop.settlement(1, &bank).await?, Settlement::Disputed);
+        assert!(shop.reconcile_reversal(id, &bank).await.is_err());
+        shop.decide_dispute(actor(2), 1, 10, DisputeOutcome::Withhold, 45)
+            .await?;
+        assert_eq!(shop.settlement(1, &bank).await?, Settlement::Withheld);
+        assert!(shop.archive(1, 3, 44).await.is_err());
+        shop.archive(1, 3, 50).await?;
+        assert!(shop.reconcile_reversal(id, &bank).await?);
+        assert!(!shop.reconcile_reversal(id, &bank).await?);
+        assert_eq!(shop.reversal(id).await?.state, ReversalState::NoDelivery);
+        assert!(shop.unresolved_reversals(1, 0, 10).await?.is_empty());
+        assert!(shop.approve_reversal(actor(2), id, 7, 51).await.is_err());
+        assert_eq!(
+            shop.apply_reversal(id, &bank).await?,
+            ReversalState::NoDelivery
+        );
+        assert_eq!(bank.balance(P, 2).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn verified_refund_waits_for_fulfillment_and_exact_credit_before_approval()
     -> io::Result<()> {
         let store = Store::memory();
@@ -891,6 +922,201 @@ mod reversals {
             ReversalState::Recovered(2)
         );
         assert_eq!(bank.balance(P, 2).await?, 0);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "ops")]
+mod disputes {
+    use super::*;
+    use liltwire_app::{
+        commerce::{DisputeOutcome, Settlement},
+        ops::{OperatorIdentity, Permission},
+    };
+    fn admin(id: u64) -> OperatorIdentity {
+        OperatorIdentity {
+            id,
+            permission: Permission::Admin,
+        }
+    }
+
+    #[tokio::test]
+    async fn dispute_stops_all_effects_until_an_independent_release() -> io::Result<()> {
+        let store = Store::memory();
+        start(store.clone()).await?;
+        let shop = Shop::new(store.clone());
+        let bank = Bank::new(store.clone());
+        let mail = Mailbox::new(store);
+        let queue = MemoryOutbox::new();
+        let support = OperatorIdentity {
+            id: 8,
+            permission: Permission::Support,
+        };
+        assert!(shop.hold_dispute(support, 1, 7, 40, &bank).await.is_err());
+        assert!(shop.hold_dispute(admin(1), 1, 7, 40, &bank).await?);
+        assert!(!shop.hold_dispute(admin(1), 1, 7, 41, &bank).await?);
+        assert!(shop.hold_dispute(admin(1), 1, 8, 42, &bank).await.is_err());
+        assert_eq!(shop.disputed_orders(0, 10).await?, [1]);
+        assert!(!shop.accept_verified("alipay", &event(), 42).await?);
+        assert!(shop.fulfill(1, &bank, &mail, &queue).await.is_err());
+        assert!(
+            shop.recover_pending(0, 10, &bank, &mail, &queue)
+                .await?
+                .is_empty()
+        );
+        assert!(shop.archive(1, 1, 43).await.is_err());
+        assert_eq!(bank.balance(P, 2).await?, 0);
+        assert_eq!(queue.stats().await?.pending, 0);
+        assert!(mail.list(P, 0, 4, 45).await?.is_empty());
+        let release = DisputeOutcome::Release;
+        for (actor, ticket, at) in [
+            (admin(1), 7, 50),
+            (support, 7, 50),
+            (admin(2), 8, 50),
+            (admin(2), 7, 39),
+        ] {
+            assert!(
+                shop.decide_dispute(actor, 1, ticket, release, at)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(shop.decide_dispute(admin(2), 1, 7, release, 50).await?);
+        assert_eq!(shop.pending(0, 10).await?, [1]);
+        assert!(shop.disputed_orders(0, 10).await?.is_empty());
+        let (a, b) = tokio::try_join!(
+            shop.fulfill(1, &bank, &mail, &queue),
+            shop.fulfill(1, &bank, &mail, &queue)
+        )?;
+        assert_eq!(a, b);
+        assert_eq!(bank.balance(P, 2).await?, 14);
+        assert_eq!(queue.stats().await?.pending, 1);
+        assert_eq!(mail.list(P, 0, 4, 60).await?.len(), 1);
+        shop.archive(1, 3, 61).await?;
+        let record = shop.dispute_decision(1).await?.unwrap();
+        assert_eq!((record.hold.ticket, record.reviewer, record.at), (7, 2, 50));
+        assert!(!shop.decide_dispute(admin(2), 1, 7, release, 62).await?);
+        assert!(
+            shop.decide_dispute(admin(2), 1, 7, DisputeOutcome::Withhold, 62)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "fjall")]
+    #[tokio::test]
+    async fn racing_dispute_and_delivery_admit_only_one_path() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::database(
+            liltwire_app::storage::Database::fjall(tmp.path(), "race", Default::default()).await?,
+        );
+        start(store.clone()).await?;
+        let shop = Shop::new(store.clone());
+        let bank = Bank::new(store.clone());
+        let mail = Mailbox::new(store);
+        let queue = MemoryOutbox::new();
+        let (delivery, hold) = tokio::join!(
+            shop.fulfill(1, &bank, &mail, &queue),
+            shop.hold_dispute(admin(1), 1, 7, 40, &bank)
+        );
+        match (delivery, hold) {
+            (Ok(_), Err(_)) => assert_eq!(bank.balance(P, 2).await?, 14),
+            (Err(e), Ok(true)) => {
+                assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+                assert_eq!(bank.balance(P, 2).await?, 0);
+            }
+            _ => panic!("delivery and hold cannot both win"),
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "fjall")]
+    #[tokio::test]
+    async fn restart_preserves_hold_and_archived_charge_indexes() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let open = async || {
+            liltwire_app::storage::Database::fjall(tmp.path(), "disputes", Default::default())
+                .await
+                .map(Store::database)
+        };
+        {
+            let store = open().await?;
+            start(store.clone()).await?;
+            Shop::new(store.clone())
+                .hold_dispute(admin(1), 1, 7, 40, &Bank::new(store))
+                .await?;
+        }
+        {
+            let shop = Shop::new(open().await?);
+            assert_eq!(shop.disputed_orders(0, 1).await?, [1]);
+            let (a, b) = tokio::join!(
+                shop.decide_dispute(admin(2), 1, 7, DisputeOutcome::Withhold, 41),
+                shop.decide_dispute(admin(3), 1, 7, DisputeOutcome::Withhold, 41)
+            );
+            assert_ne!(a.is_ok(), b.is_ok());
+            assert_eq!(shop.terminal_orders(0, 10).await?, [1, 2]);
+            shop.archive(1, 3, 42).await?;
+        }
+        let store = open().await?;
+        let shop = Shop::new(store.clone());
+        let bank = Bank::new(store.clone());
+        assert_eq!(shop.settlement(1, &bank).await?, Settlement::Withheld);
+        assert_eq!(shop.stock(7).await?, 2);
+        assert!(!shop.accept_verified("alipay", &event(), 50).await?);
+        assert!(
+            shop.fulfill(1, &bank, &Mailbox::new(store), &MemoryOutbox::new())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            shop.dispute_decision(1).await?.unwrap().outcome,
+            DisputeOutcome::Withhold
+        );
+        shop.reserve(request(3)).await?;
+        let mut replay = event();
+        replay.merchant_order_id = "3".into();
+        assert!(shop.accept_verified("alipay", &replay, 51).await.is_err());
+        replay.event_id = "another".into();
+        assert!(shop.accept_verified("alipay", &replay, 51).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn audit_conflict_blocks_release_before_bank_posting() -> io::Result<()> {
+        let store = Store::memory();
+        start(store.clone()).await?;
+        let bank = Bank::new(store.clone());
+        let shop = Shop::new(store.clone());
+        shop.hold_dispute(admin(1), 1, 7, 40, &bank).await?;
+        shop.decide_dispute(admin(2), 1, 7, DisputeOutcome::Release, 41)
+            .await?;
+        assert!(
+            store
+                .compare_exchange("shop:dispute:v1:1", None, b"conflict")
+                .await?
+        );
+        assert_eq!(
+            shop.fulfill(1, &bank, &Mailbox::new(store), &MemoryOutbox::new())
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(bank.balance(P, 2).await?, 0);
+        assert_eq!(shop.pending(0, 1).await?, [1]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cannot_hold_an_already_posted_legacy_credit() -> io::Result<()> {
+        let store = Store::memory();
+        start(store.clone()).await?;
+        let shop = Shop::new(store.clone());
+        let bank = Bank::new(store);
+        bank.credit(P, 2, 14, "shop:1", "purchase").await?;
+        assert!(shop.hold_dispute(admin(1), 1, 7, 40, &bank).await.is_err());
+        assert_eq!(shop.status(1).await?, OrderStatus::Paid);
         Ok(())
     }
 }
