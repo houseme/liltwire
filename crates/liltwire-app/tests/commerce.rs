@@ -378,6 +378,267 @@ mod reversals {
         }
     }
 
+    fn refund(reference: &str, minor_units: i64) -> ReversalNotice {
+        ReversalNotice {
+            kind: ReversalKind::AmountRefund { minor_units },
+            amount: Money::new("USD", minor_units).unwrap(),
+            reference: reference.into(),
+            ..notice()
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_refund_waits_for_fulfillment_and_exact_credit_before_approval()
+    -> io::Result<()> {
+        let store = Store::memory();
+        start(store.clone()).await?;
+        let shop = Shop::new(store.clone());
+        let bank = Bank::new(store.clone());
+        let notice = refund("early", 100);
+        let (case, created) = shop.open_reversal_case(actor(1), &notice, 40).await?;
+        assert!(created);
+        assert_eq!(
+            shop.reversal(case).await?.state,
+            ReversalState::AwaitingFulfillment
+        );
+        assert_eq!(
+            shop.reconcile_reversal(case, &bank)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(shop.approve_reversal(actor(2), case, 10, 41).await.is_err());
+        assert!(shop.apply_reversal(case, &bank).await.is_err());
+        assert_eq!(bank.balance(P, 2).await?, 0);
+        let queue = MemoryOutbox::with_capacity(1)?;
+        queue
+            .append(liltwire_app::adapters::outbox::OutboxEvent::new(
+                "full",
+                vec![1],
+            )?)
+            .await?;
+        let mail = Mailbox::new(store);
+        assert_eq!(
+            shop.fulfill(1, &bank, &mail, &queue)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(matches!(shop.status(1).await?, OrderStatus::Credited(_)));
+        let (later, _) = shop
+            .open_reversal_case(actor(1), &refund("later", 100), 42)
+            .await?;
+        assert_eq!(
+            shop.reconcile_reversal(later, &bank)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(shop.apply_reversal(later, &bank).await.is_err());
+        shop.fulfill(1, &bank, &mail, &MemoryOutbox::new()).await?;
+        assert_eq!(
+            shop.open_reversal_case(actor(1), &notice, 52).await?,
+            (case, false)
+        );
+        assert!(
+            shop.reconcile_reversal(case, &Bank::memory())
+                .await
+                .is_err()
+        );
+        assert!(shop.approve_reversal(actor(2), case, 10, 53).await.is_err());
+        let (a, b) = tokio::try_join!(
+            shop.reconcile_reversal(case, &bank),
+            shop.reconcile_reversal(case, &bank)
+        )?;
+        assert_ne!(a, b);
+        assert_eq!(shop.reversal(case).await?.state, ReversalState::Submitted);
+        assert_eq!(shop.reversal(case).await?.credit, 1);
+        shop.approve_reversal(actor(2), case, 10, 54).await?;
+        shop.apply_reversal(case, &bank).await?;
+        assert_eq!(bank.balance(P, 2).await?, 7);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fractional_items_use_exact_units_and_manual_closure_keeps_the_cap() -> io::Result<()> {
+        let store = Store::memory();
+        let shop = Shop::new(store.clone());
+        shop.publish(
+            Product {
+                sku: 7,
+                revision: 1,
+                price: Money::new("USD", 100).unwrap(),
+                currency: 2,
+                units: 10,
+            },
+            3,
+        )
+        .await?;
+        shop.reserve(request(1)).await?;
+        shop.accept_verified("alipay", &event(), 30).await?;
+        let bank = Bank::new(store.clone());
+        shop.fulfill(1, &bank, &Mailbox::new(store), &MemoryOutbox::new())
+            .await?;
+        for invalid in [
+            refund("a", 1),
+            refund("a", 201),
+            ReversalNotice {
+                amount: Money::new("EUR", 50).unwrap(),
+                ..refund("a", 50)
+            },
+            ReversalNotice {
+                amount: Money::new("USD", 100).unwrap(),
+                ..refund("a", 50)
+            },
+        ] {
+            assert!(
+                shop.open_reversal_case(actor(1), &invalid, 60)
+                    .await
+                    .is_err()
+            );
+        }
+        let (case, _) = shop
+            .open_reversal_case(actor(1), &refund("a", 50), 60)
+            .await?;
+        assert!(
+            shop.open_reversal_case(actor(1), &refund("a", 100), 60)
+                .await
+                .is_err()
+        );
+        shop.resolve_reversal(actor(2), case, 10, 61).await?;
+        assert!(
+            shop.open_reversal_case(actor(1), &refund("b", 160), 62)
+                .await
+                .is_err()
+        );
+        let (second, _) = shop
+            .open_reversal_case(actor(1), &refund("c", 150), 62)
+            .await?;
+        shop.approve_reversal(actor(2), second, 11, 63).await?;
+        shop.apply_reversal(second, &bank).await?;
+        assert_eq!(bank.balance(P, 2).await?, 5);
+        let history = shop.order_reversals(1, 0, 64).await?;
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().any(|c| c.resolution.is_some()));
+        assert!(
+            shop.order_reversals(1, history[1].case_id(), 1)
+                .await?
+                .is_empty()
+        );
+        assert!(shop.order_reversals(65, 0, 1).await?.is_empty());
+        assert!(shop.order_reversals(1, 0, 65).await.is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "fjall")]
+    #[tokio::test]
+    async fn concurrent_refunds_respect_an_archived_item_refund_after_restart() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let open = async || {
+            liltwire_app::storage::Database::fjall(tmp.path(), "refunds", Default::default())
+                .await
+                .map(Store::database)
+        };
+        let id = {
+            let store = open().await?;
+            start(store.clone()).await?;
+            finish(store.clone()).await?;
+            let shop = Shop::new(store.clone());
+            shop.archive(1, 7, 50).await?;
+            let first = ReversalNotice {
+                kind: ReversalKind::PartialRefund { quantity: 1 },
+                amount: Money::new("USD", 100).unwrap(),
+                ..notice()
+            };
+            shop.open_reversal(actor(1), &first, 60).await?;
+            let a = refund("a", 100);
+            let b = refund("b", 100);
+            let (left, right) = tokio::join!(
+                shop.open_reversal_case(actor(1), &a, 61),
+                shop.open_reversal_case(actor(1), &b, 61)
+            );
+            let (id, err) = match (left, right) {
+                (Ok((id, true)), Err(e)) | (Err(e), Ok((id, true))) => (id, e),
+                _ => panic!("only one refund fits the remaining quantity"),
+            };
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            shop.approve_reversal(actor(2), id, 10, 62).await?;
+            Bank::new(store)
+                .debit(P, 2, 7, &format!("shop:reversal:{id}"), "amount_refund")
+                .await?;
+            id
+        };
+        let store = open().await?;
+        let shop = Shop::new(store.clone());
+        let bank = Bank::new(store);
+        assert_eq!(
+            shop.apply_reversal(id, &bank).await?,
+            ReversalState::Recovered(2)
+        );
+        assert_eq!(bank.balance(P, 2).await?, 7);
+        shop.approve_reversal(actor(2), 1, 11, 64).await?;
+        shop.apply_reversal(1, &bank).await?;
+        assert_eq!(bank.balance(P, 2).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn independent_refunds_share_one_cap_and_keep_distinct_decisions() -> io::Result<()> {
+        let store = Store::memory();
+        start(store.clone()).await?;
+        finish(store.clone()).await?;
+        let bank = Bank::new(store.clone());
+        let shop = Shop::new(store);
+        let a = refund("a", 100);
+        let b = refund("b", 100);
+        let (first, created) = shop.open_reversal_case(actor(1), &a, 60).await?;
+        assert!(created && first >= (1 << 63));
+        assert_eq!(
+            shop.open_reversal_case(actor(1), &a, 61).await?,
+            (first, false)
+        );
+        let (second, created) = shop.open_reversal_case(actor(2), &b, 62).await?;
+        assert!(created && first != second);
+        assert!(
+            shop.open_reversal_case(actor(1), &refund("c", 100), 63)
+                .await
+                .is_err()
+        );
+        assert!(shop.open_reversal(actor(1), &notice(), 63).await.is_err());
+        let pending = shop.unresolved_reversals(1, 0, 1).await?;
+        assert_eq!(pending[0].order, 1);
+        assert_eq!(pending[0].case_id(), first.min(second));
+        assert_eq!(
+            shop.unresolved_reversals(1, pending[0].case_id(), 1)
+                .await?[0]
+                .case_id(),
+            first.max(second)
+        );
+        assert!(
+            shop.approve_reversal(actor(1), first, 10, 64)
+                .await
+                .is_err()
+        );
+        shop.approve_reversal(actor(3), first, 10, 64).await?;
+        assert!(shop.apply_reversal(second, &bank).await.is_err());
+        let recovered = shop.apply_reversal(first, &bank).await?;
+        assert_eq!(bank.balance(P, 2).await?, 7);
+        shop.approve_reversal(actor(3), second, 11, 65).await?;
+        let (left, right) = tokio::try_join!(
+            shop.apply_reversal(second, &bank),
+            shop.apply_reversal(second, &bank)
+        )?;
+        assert_eq!(left, right);
+        assert_ne!(recovered, left);
+        assert_eq!(bank.balance(P, 2).await?, 0);
+        assert_eq!(shop.stock(7).await?, 2);
+        assert!(shop.unresolved_reversals(1, 0, 10).await?.is_empty());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn archived_refund_is_reviewed_before_any_debit_and_replays_one_operation()
     -> io::Result<()> {

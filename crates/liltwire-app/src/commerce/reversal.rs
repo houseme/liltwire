@@ -23,6 +23,12 @@ pub enum ReversalKind {
         /// Item count verified by the merchant against the refund evidence.
         quantity: u32,
     },
+    /// A distinct provider refund, expressed in the original minor currency
+    /// units. Use [Shop::open_reversal_case] and retain its returned case ID.
+    AmountRefund {
+        /// Positive amount that converts exactly into whole game units.
+        minor_units: i64,
+    },
 }
 
 impl ReversalKind {
@@ -30,6 +36,19 @@ impl ReversalKind {
     // large original order can be reversed without overflow or rounding.
     fn amounts(self, order: &super::Order) -> io::Result<(Money, u64)> {
         let mut amount = order.total.clone();
+        if let Self::AmountRefund { minor_units } = self {
+            if minor_units <= 0 || minor_units > amount.minor_units || order.units == 0 {
+                return Err(InvalidInput.into());
+            }
+            // A u64 grant times a positive i64 price fits in u128.
+            let numerator = u128::from(order.units) * minor_units as u128;
+            let denominator = amount.minor_units as u128;
+            if !numerator.is_multiple_of(denominator) {
+                return Err(InvalidInput.into());
+            }
+            amount.minor_units = minor_units;
+            return Ok((amount, (numerator / denominator) as u64));
+        }
         let Self::PartialRefund { quantity } = self else {
             return Ok((amount, order.units));
         };
@@ -82,6 +101,9 @@ pub enum ReversalState {
     Recovered(u64),
     /// A durable refusal under this operation ID requires manual reconciliation.
     Insufficient(u64),
+    /// Verified refund received while the original purchase is still delivering.
+    /// [Shop::reconcile_reversal] must bind the completed credit before approval.
+    AwaitingFulfillment,
 }
 
 /// Staff attribution for one immutable decision.
@@ -95,12 +117,12 @@ pub struct ReversalReview {
     pub at: u64,
 }
 
-/// One case per original merchant order. It never replaces the credit receipt.
+/// One independently reviewed provider outcome. It never replaces the credit receipt.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct ReversalCase {
     /// Merchant order.
     pub order: u64,
-    /// Original confirmed ledger credit.
+    /// Original ledger credit. Zero while awaiting fulfillment.
     pub credit: u64,
     /// Reason for the recovery request.
     pub kind: ReversalKind,
@@ -117,6 +139,27 @@ pub struct ReversalCase {
     reference: [u8; 32],
 }
 
+impl ReversalCase {
+    // A delivery can finish between reading the order and updating the case shard.
+    fn compatible_credit(&self, other: &Self) -> bool {
+        self.credit == other.credit
+            || self.state == ReversalState::AwaitingFulfillment
+            || other.state == ReversalState::AwaitingFulfillment
+    }
+
+    /// Stable ID for approval, resolution, ledger replay and scan cursors.
+    /// Legacy cases use the original order number. Amount-based cases use
+    /// the reserved high bit and stay in the same shard as the original.
+    pub fn case_id(&self) -> u64 {
+        if matches!(self.kind, ReversalKind::AmountRefund { .. }) {
+            let prefix = u64::from_le_bytes(self.reference[..8].try_into().expect("fixed digest"));
+            (1 << 63) | (prefix & !63) | (self.order & 63)
+        } else {
+            self.order
+        }
+    }
+}
+
 type Cases = BTreeMap<u64, ReversalCase>;
 
 fn key(id: u64) -> String {
@@ -126,15 +169,34 @@ fn key(id: u64) -> String {
 impl Shop {
     /// Open a case against a fulfilled order, including an archived one. The
     /// provider reference is permanently bound before recording the case.
-    /// Retry interrupted submissions with identical evidence. Only one case
-    /// is permitted per order, even for a partial refund. Multiple refunds
-    /// and orders still in fulfillment require manual reconciliation.
+    /// This legacy entry point only accepts the original order-keyed variants.
+    /// For multiple refunds use [Self::open_reversal_case].
     pub async fn open_reversal(
         &self,
         actor: OperatorIdentity,
         notice: &ReversalNotice,
         at: u64,
     ) -> io::Result<bool> {
+        if matches!(notice.kind, ReversalKind::AmountRefund { .. }) {
+            return Err(InvalidInput.into());
+        }
+        self.open_reversal_case(actor, notice, at)
+            .await
+            .map(|(_, created)| created)
+    }
+
+    /// Bind verified evidence and return (case ID, newly created). Each
+    /// distinct amount refund reserves its share of the original total even
+    /// if awaiting review, refused or manually closed. Retry with the same
+    /// provider reference. Never approve using an inferred ID after an error.
+    /// Amount refunds received in Paid or Credited state wait for reconciliation.
+    /// Registration does not interrupt delivery or authorize an automatic debit.
+    pub async fn open_reversal_case(
+        &self,
+        actor: OperatorIdentity,
+        notice: &ReversalNotice,
+        at: u64,
+    ) -> io::Result<(u64, bool)> {
         if actor.id == 0 || !matches!(actor.permission, Permission::Operations | Permission::Admin)
         {
             return Err(PermissionDenied.into());
@@ -144,8 +206,14 @@ impl Shop {
         }
         let id = notice.order;
         let order = self.order(id).await?;
-        let OrderStatus::Fulfilled(credit) = order.state else {
-            return Err(WouldBlock.into());
+        let (credit, state) = match order.state {
+            OrderStatus::Fulfilled(id) => (id, ReversalState::Submitted),
+            OrderStatus::Paid | OrderStatus::Credited(_)
+                if matches!(notice.kind, ReversalKind::AmountRefund { .. }) =>
+            {
+                (0, ReversalState::AwaitingFulfillment)
+            }
+            _ => return Err(WouldBlock.into()),
         };
         let (amount, _) = notice.kind.amounts(&order)?;
         if at < order.paid_at
@@ -168,14 +236,28 @@ impl Shop {
         {
             return Err(AlreadyExists.into());
         }
+        let case = ReversalCase {
+            order: id,
+            credit,
+            kind: notice.kind,
+            requester: actor.id,
+            submitted_at: at,
+            state,
+            review: None,
+            resolution: None,
+            reference: *reference.as_bytes(),
+        };
+        let case_id = case.case_id();
         self.0
             .update(&key(id), |cases: &mut Cases| {
-                if let Some(existing) = cases.get(&id) {
-                    return if existing.reference == *reference.as_bytes()
+                if let Some(existing) = cases.get(&case_id) {
+                    // A short-ID collision must never authorize a different case.
+                    return if existing.order == id
+                        && existing.reference == *reference.as_bytes()
                         && existing.kind == notice.kind
-                        && existing.credit == credit
+                        && existing.compatible_credit(&case)
                     {
-                        Ok(false)
+                        Ok((case_id, false))
                     } else {
                         Err(AlreadyExists.into())
                     };
@@ -183,21 +265,21 @@ impl Shop {
                 if cases.len() >= 4096 {
                     return Err(StorageFull.into());
                 }
-                cases.insert(
-                    id,
-                    ReversalCase {
-                        order: id,
-                        credit,
-                        kind: notice.kind,
-                        requester: actor.id,
-                        submitted_at: at,
-                        state: ReversalState::Submitted,
-                        review: None,
-                        resolution: None,
-                        reference: *reference.as_bytes(),
-                    },
-                );
-                Ok(true)
+                // Reserve and insert in one CAS. All revisions of the order
+                // use this shard, including cases created by older binaries.
+                let mut remaining = order.total.minor_units - amount.minor_units;
+                for prior in cases.values().filter(|prior| prior.order == id) {
+                    if !prior.compatible_credit(&case) {
+                        return Err(InvalidData.into());
+                    }
+                    let (reserved, _) = prior.kind.amounts(&order)?;
+                    if reserved.minor_units > remaining {
+                        return Err(AlreadyExists.into());
+                    }
+                    remaining -= reserved.minor_units;
+                }
+                cases.insert(case_id, case);
+                Ok((case_id, true))
             })
             .await
     }
@@ -210,35 +292,106 @@ impl Shop {
             .await?
             .remove(&id)
             .ok_or(NotFound)?;
-        if case.order != id {
+        if case.case_id() != id {
             return Err(InvalidData.into());
         }
         Ok(case)
     }
 
-    /// Scan a shard in 0..64 after an exclusive merchant order cursor. Retry
-    /// only Approved entries. Other open cases require human review.
+    /// List every decision for one merchant order, including completed and
+    /// manually closed cases. Page by exclusive case ID, not submission time.
+    pub async fn order_reversals(
+        &self,
+        order: u64,
+        after: u64,
+        limit: usize,
+    ) -> io::Result<Vec<ReversalCase>> {
+        if !(1..(1 << 63)).contains(&order) {
+            return Err(InvalidInput.into());
+        }
+        self.case_page(order, after, limit, |c| c.order == order)
+            .await
+    }
+
+    /// Scan a shard in 0..64 after an exclusive [ReversalCase::case_id] cursor.
+    /// Restart each sweep at zero. Reconcile waiting deliveries separately
+    /// and retry debits only for Approved entries.
     pub async fn unresolved_reversals(
         &self,
         shard: u8,
         after: u64,
         limit: usize,
     ) -> io::Result<Vec<ReversalCase>> {
-        if shard >= 64 || !(1..=64).contains(&limit) {
+        if shard >= 64 {
             return Err(InvalidInput.into());
         }
-        Ok(self
-            .0
-            .read::<Cases>(&key(u64::from(shard)))
+        self.case_page(u64::from(shard), after, limit, |c| {
+            c.resolution.is_none() && !matches!(c.state, ReversalState::Recovered(_))
+        })
+        .await
+    }
+
+    async fn case_page(
+        &self,
+        scope: u64,
+        after: u64,
+        limit: usize,
+        include: impl Fn(&ReversalCase) -> bool,
+    ) -> io::Result<Vec<ReversalCase>> {
+        if !(1..=64).contains(&limit) {
+            return Err(InvalidInput.into());
+        }
+        self.0
+            .read::<Cases>(&key(scope))
             .await?
-            .into_values()
-            .filter(|c| {
-                c.order > after
-                    && c.resolution.is_none()
-                    && !matches!(c.state, ReversalState::Recovered(_))
-            })
+            .into_iter()
+            .filter(|(id, c)| *id > after && include(c))
             .take(limit)
-            .collect())
+            .map(|(id, c)| {
+                if c.case_id() == id && c.order % 64 == scope % 64 {
+                    Ok(c)
+                } else {
+                    Err(InvalidData.into())
+                }
+            })
+            .collect()
+    }
+
+    /// Move a waiting refund to independent review after fulfillment. This
+    /// only checks the original credit and never posts ledger operations.
+    /// Returns false when the case already advanced.
+    pub async fn reconcile_reversal(&self, id: u64, bank: &dyn Economy) -> io::Result<bool> {
+        let case = self.reversal(id).await?;
+        if case.state != ReversalState::AwaitingFulfillment {
+            return Ok(false);
+        }
+        let order = self.order(case.order).await?;
+        let OrderStatus::Fulfilled(credit) = order.state else {
+            return Err(WouldBlock.into());
+        };
+        if Self::check_credit(&order, bank).await? != Settlement::Confirmed(credit) {
+            return Err(InvalidData.into());
+        }
+        self.0
+            .update(&key(id), |cases: &mut Cases| {
+                let current = cases.get_mut(&id).ok_or(InvalidData)?;
+                if current.order != case.order
+                    || current.kind != case.kind
+                    || current.reference != case.reference
+                {
+                    return Err(InvalidData.into());
+                }
+                if current.state != ReversalState::AwaitingFulfillment {
+                    return Ok(false);
+                }
+                if current.review.is_some() || current.resolution.is_some() || current.credit != 0 {
+                    return Err(InvalidData.into());
+                }
+                current.credit = credit;
+                current.state = ReversalState::Submitted;
+                Ok(true)
+            })
+            .await
     }
 
     /// Approve exactly one recovery against a verified reversal.
@@ -288,6 +441,9 @@ impl Shop {
         self.0
             .update(&key(id), |cases: &mut Cases| {
                 let case = cases.get_mut(&id).ok_or(NotFound)?;
+                if case.case_id() != id {
+                    return Err(InvalidData.into());
+                }
                 if case.requester == actor.id {
                     return Err(PermissionDenied.into());
                 }
@@ -309,6 +465,7 @@ impl Shop {
                     return Err(AlreadyExists.into());
                 }
                 match (decision, case.state) {
+                    (_, ReversalState::AwaitingFulfillment) => return Err(WouldBlock.into()),
                     (Decision::Approve, ReversalState::Submitted) => {
                         case.state = ReversalState::Approved;
                         case.review = Some(record);
@@ -330,12 +487,13 @@ impl Shop {
     pub async fn apply_reversal(&self, id: u64, bank: &dyn Economy) -> io::Result<ReversalState> {
         let case = self.reversal(id).await?;
         match case.state {
+            ReversalState::AwaitingFulfillment => return Err(WouldBlock.into()),
             ReversalState::Submitted => return Err(PermissionDenied.into()),
             ReversalState::Approved if case.review.is_some() && case.resolution.is_none() => {}
             ReversalState::Approved => return Err(InvalidData.into()),
             state => return Ok(state),
         }
-        let order = self.order(id).await?;
+        let order = self.order(case.order).await?;
         if Self::check_credit(&order, bank).await? != Settlement::Confirmed(case.credit) {
             return Err(InvalidData.into());
         }
@@ -349,6 +507,7 @@ impl Shop {
             reason: match case.kind {
                 ReversalKind::Refund => "refund",
                 ReversalKind::PartialRefund { .. } => "partial_refund",
+                ReversalKind::AmountRefund { .. } => "amount_refund",
                 ReversalKind::Chargeback => "chargeback",
             }
             .into(),
