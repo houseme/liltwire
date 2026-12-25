@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [features]
+commerce = ["providers","mailbox","eventbus"]
 tellus = ["liltwire-actor/tellus"]
 profile = ["dep:liltwire-profile"]
 economy = ["dep:liltwire-economy", "profile"]

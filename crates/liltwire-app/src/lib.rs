@@ -48,6 +48,8 @@
 mod authority;
 #[cfg(feature = "profile")]
 pub mod business;
+#[cfg(feature = "commerce")]
+pub mod commerce;
 pub use authority::Authority;
 #[cfg(feature = "analytics")]
 pub use liltwire_analytics as analytics;
