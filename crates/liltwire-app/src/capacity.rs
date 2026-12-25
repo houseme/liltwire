@@ -1,4 +1,8 @@
 //! Publish a pre-sampled aggregate without I/O on the HTTP scrape path.
+//!
+//! Share a handle per deployment scope. Record only after all sources succeed.
+//! A failed poll must leave the last capture time unchanged so stale samples
+//! remain detectable. Export alerts explicitly with [CapacityMetrics::with_alerts].
 use crate::{adapters::outbox::OutboxStats, cluster::DirectoryStats, game::netcode::ViewStats};
 use std::{fmt::Write, time::Duration};
 use tokio::{sync::watch, time::Instant};
@@ -51,6 +55,24 @@ pub struct CapacityMetrics {
 impl CapacityMetrics {
     /// Include five fixed reason gauges on this handle's Prometheus scrapes.
     /// Other clones share samples but keep their own thresholds.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use liltwire_app::capacity::{CapacityLimits, CapacityMetrics};
+    /// use std::time::Duration;
+    ///
+    /// let sampler = CapacityMetrics::default();
+    /// let scrape = sampler.clone().with_alerts(CapacityLimits {
+    ///     stale_after: Duration::from_secs(5),
+    ///     minimum_lease: Duration::from_secs(1),
+    ///     outbox_lag: Duration::from_secs(2),
+    ///     tolerated_dead: 0,
+    /// });
+    /// let mut text = String::new();
+    /// scrape.append_metrics(&mut text);
+    /// assert!(text.contains("liltwire_capacity_alert{reason=\"missing\"} 1"));
+    /// ```
     pub fn with_alerts(mut self, limits: CapacityLimits) -> Self {
         self.limits = Some(limits);
         self
@@ -97,6 +119,8 @@ impl CapacityMetrics {
         {
             alerts.push(CapacityAlert::LeaseExpiring);
         }
+        // Lease deadlines advance without traffic. Queue age is a measurement
+        // at capture time because the oldest item may already have been drained.
         let lag = sample.outbox.oldest_lag;
         if !lag.is_zero() && lag >= limits.outbox_lag {
             alerts.push(CapacityAlert::OutboxLag);
@@ -108,6 +132,10 @@ impl CapacityMetrics {
     }
 
     /// Append fixed-cardinality Prometheus text to a host scrape.
+    ///
+    /// Raw gauges reflect the last sample even after expiry. Alert gauges
+    /// suppress business conditions while the sample is missing or stale.
+    /// A failed HTTP scrape must be monitored independently.
     pub fn append_metrics(&self, out: &mut String) {
         let sample = *self.samples.borrow();
         if let Some(limits) = self.limits {
