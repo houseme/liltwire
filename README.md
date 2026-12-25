@@ -1,12 +1,16 @@
 # Liltwire
 
-[简体中文](README.zh-CN.md) · [Implementation guide](docs/en/README.md) · [Apache-2.0](LICENSE)
+[简体中文](README.zh-CN.md) · [Implementation guide](docs/en/README.md) · [Roadmap in Chinese](ROADMAP.md) · [Apache-2.0](LICENSE)
 
 Liltwire is a Rust framework for multiplayer game servers. Define typed commands in a World, let one room task update the simulation and send each player the state they may see. Start with one process, then run the same game behind a separate Gateway. The networking library, room runtime and cluster directory also work independently.
 
 [Framework user guide](docs/en/user-guide.md) · [Contributor guide](docs/en/contributing.md)
 
+Review the [production readiness checklist](docs/en/production-readiness.md) for package gaps, shared rollouts, draining, delivery retries and the P0 checks relevant to your deployment.
+
 Select [game services](#optional-game-services) for character profiles, party matching and season rewards. Generate Rust and TypeScript clients with the CLI. Use [local diagnostics and OTLP](#runtime-diagnostics-and-otlp) to inspect latency, in-flight work and logging pressure.
+
+The [live services example](crates/liltwire-app/examples/live_services.rs) exercises party matching, guild chat, seasonal awards and a simulated purchase. Run `cargo +stable run --locked -p liltwire-app --features social,commerce,leaderboard --example live_services`. See [optional services and recovery](crates/liltwire-app/README.md#persistent-services-and-optional-domains).
 
 ## Play a local match
 
@@ -75,6 +79,15 @@ cargo +stable test --locked -p liltwire-app --test framework supervised_actor
 ```
 
 The second command exercises a split Gateway and World on loopback. During actor recovery the World rejects new sessions and reports 503 on `/readyz`. The Server exits with an error when the restart budget runs out. Automatic restart is disabled by default.
+
+### Native Tellus trees
+
+Enable `tellus` to run a [Tellus 0.6.0](https://crates.io/crates/tellus/0.6.0) `ActorSystem` directly under `Routes::tellus`. The independent async actor remains the default. Start with the [party voting example](crates/liltwire-app/examples/tellus_party.rs) for child entities and idle passivation. Keep handlers that await database or ledger work on `Routes::actor`. Review [delivery, timeout and shutdown behavior](crates/liltwire-actor/README.md#choose-a-runtime) before choosing.
+
+```sh
+cargo +stable run --locked -p liltwire-app --features tellus --example tellus_party
+cargo +stable test --locked -p liltwire-app --features tellus --test tellus
+```
 
 ## Optional game services
 
@@ -211,4 +224,4 @@ The [arena](crates/liltwire-game/examples/arena.rs) verifies matchmaking, moveme
 
 ## Deployment boundaries
 
-The examples trust loopback. Supply real authentication, protected transports and persistent state before serving remote players. RC4 exists for legacy compatibility only. A session handoff can keep the frontend connection. A shared room moves as a unit, after which players reconnect and authenticate again. The coordinator stores its directory and mailboxes in memory. Plan authority recovery, fence external writes by owner epoch and validate cross-host failures before rollout.
+The examples trust loopback. Supply real authentication, protected transports and persistent state before serving remote players. RC4 exists for legacy compatibility only. A session handoff can keep the frontend connection. A shared room moves as a unit, after which players reconnect and authenticate again. The default coordinator uses memory. For single-authority persistence, see [unplanned restart, payment settlement and revocation](docs/en/production-readiness.md#unplanned-coordinator-restart). Fence external writes by owner epoch and validate cross-host failures before rollout.

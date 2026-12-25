@@ -1,12 +1,16 @@
 # Liltwire
 
-[English](README.md) · [实现分析与接入指南](docs/zh/README.md) · [Apache-2.0](LICENSE)
+[English](README.md) · [实现分析与接入指南](docs/zh/README.md) · [开发路线图](ROADMAP.md) · [Apache-2.0](LICENSE)
 
 Liltwire 是面向多人在线游戏的 Rust 服务端框架。在 World 中定义类型化命令，由房间任务统一修改游戏状态，再把每名玩家可见的内容发给对应客户端。开发时可运行单进程服务，之后可将同一套玩法部署为独立的 Gateway 和 World。网络库、房间运行时和集群目录也可单独使用。
 
 [框架用户指南](docs/zh/user-guide.md) · [贡献者开发指南](docs/zh/contributing.md)
 
+[生产能力与验收清单](docs/zh/production-readiness.md)涵盖模块缺口、共享灰度策略、停服排空、事件重试及各阶段验证。部署前按实际启用的业务核对 P0 条件。
+
 按需启用[游戏业务服务](#按需接入业务服务)，从玩家档案、组队匹配到赛季发奖共用同一套身份与账本。通过 CLI 生成 Rust 和 TypeScript 客户端协议代码。使用[本地诊断和 OTLP](#运行时观测与-otlp)核对请求耗时、在途操作与日志压力。
+
+[组队、赛季与商城联动示例](crates/liltwire-app/examples/live_services.rs)演示从好友组队到赛季结算，再到购买重试。开启 `social,commerce,leaderboard` 后执行 `cargo +stable run --locked -p liltwire-app --features social,commerce,leaderboard --example live_services`。详见[业务边界与恢复流程](crates/liltwire-app/README.zh-CN.md#持久服务与业务扩展)。
 
 ## 在本机跑通一局游戏
 
@@ -75,6 +79,15 @@ cargo +stable test --locked -p liltwire-app --test framework supervised_actor
 ```
 
 第二条命令在回环端口测试分离的 Gateway 和 World。actor 恢复期间 World 拒绝新会话，`/readyz` 返回 503。重启预算耗尽后 Server 返回错误并退出。默认关闭自动重启。
+
+### 原生 Tellus actor 树
+
+开启 `tellus` 特性后，`Routes::tellus` 直接托管 [Tellus 0.6.0](https://crates.io/crates/tellus/0.6.0) 的 `ActorSystem`。默认路径继续使用独立的异步 actor。需要按队伍创建子节点、空闲回收或原生定时器时，可从[组队投票示例](crates/liltwire-app/examples/tellus_party.rs)开始。需要在处理器中等待数据库或账本的操作，继续使用 `Routes::actor`。两者的[超时、停服与交付语义](crates/liltwire-actor/README.zh-CN.md#选择运行时)不同。
+
+```sh
+cargo +stable run --locked -p liltwire-app --features tellus --example tellus_party
+cargo +stable test --locked -p liltwire-app --features tellus --test tellus
+```
 
 ## 按需接入业务服务
 
@@ -211,4 +224,4 @@ cargo +stable run --locked -p liltwire-gateway --example gateway_load -- 32 300 
 
 ## 部署边界
 
-示例使用可信回环环境。开放公网访问前需要接入真实身份验证、受保护的传输和持久化存储。RC4 仅用于旧端兼容。单会话交接可保持前端连接。共享房间需要整房迁移，之后玩家按新归属重连并重新认证。协调器在内存中保存目录和信箱。上线前还需演练权威目录恢复、外部写入代次隔离与跨机故障。
+示例使用可信回环环境。开放公网访问前需要接入真实身份验证、受保护的传输和持久化存储。RC4 仅用于旧端兼容。单会话交接可保持前端连接。共享房间需要整房迁移，之后玩家按新归属重连并重新认证。协调器默认使用内存，可选单权威持久化。参见[非计划恢复、支付履约与会话撤销](docs/zh/production-readiness.md#协调器突然退出后恢复房间)。上线前仍需演练外部写入代次隔离与跨机故障。

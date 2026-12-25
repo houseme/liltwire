@@ -6,6 +6,8 @@
 
 ## Try a command without opening a listener
 
+Before deployment review [room recovery, payment settlement and session revocation](../../docs/en/production-readiness.md#unplanned-coordinator-restart). Use a persistent coordinator and one storage feature for `recovery::RoomArchive`. Enable `commerce` and the required provider for `commerce::Shop`. Shared account generations require `adapters`, the same floor store on every World and Gateway, and `issue_checked` for ticket issuance.
+
 Run all commands below from the repository root with the workspace's stable Rust toolchain. The first two commands require no database, credential files or open ports.
 
 ```sh
@@ -16,6 +18,8 @@ cargo +stable run --locked -p liltwire-app --example reward
 The first command runs the [crate documentation example](src/lib.rs). The [first-win reward example](examples/reward.rs) rebuilds a World against the same temporary ledger, resubmits an operation and checks its receipt, balance and pending event. Expect `player=42 coins=100 version=1 event=1`.
 
 The reward handler uses a [supervised actor](../liltwire-actor/README.md) from `liltwire_app::actor`. Register it with `Routes::actor`, retain its address in the route and recheck `ctx.is_current()` after queueing. A World with actors requires `start().await` before local login and `stop().await` after sessions exit. The Server manages both. Check `world.actor("first_win")` or `liltwire_actor_ready{actor="first_win"}` on the World or monolith management listener.
+
+Enable `tellus` for native types under `liltwire_app::tellus`. Register a World-managed root with `routes.tellus("parties", 64, host)?`. The [party example](examples/tellus_party.rs) creates children by party key. [Lifecycle tests](tests/tellus.rs) cover startup rollback, cancellation, child termination and server metrics. Run `cargo +stable run --locked -p liltwire-app --features tellus --example tellus_party`.
 
 To use the following example, depend on the local `liltwire-app` crate and enable Tokio's `macros` and `rt` features. The verifier here accepts one local fixture. A real verifier must check identity and membership in this scope and recover the last applied sequence from trusted game state.
 
@@ -99,7 +103,9 @@ curl -i http://127.0.0.1:17001/readyz
 curl -fsS http://127.0.0.1:17001/metrics
 ```
 
-A 204 from `/healthz` means the admin server can respond. `/readyz` returns 204 when ready and 503 during draining. The split Gateway also needs a successful protocol probe of an eligible World at the current routing revision. Readiness does not reserve a player slot. With default rules the two attacks reduce health from 100 to 99 and then 98. Restarting the example simulation resets its state.
+A 204 from `/healthz` means the admin server can respond. `/readyz` returns 204 when ready and 503 during draining. The split Gateway also needs an eligible World to respond at the current routing revision. During a rollout it checks every active version in each nonempty served scope. Readiness does not reserve a player slot. With default rules the two attacks reduce health from 100 to 99 and then 98. Restarting the example simulation resets its state.
+
+An embedded World can call `close_admissions()` to permanently stop ticket issuance, login and resume. Pending handshakes exit while admitted sessions can finish requests. Call `stop().await` after sessions exit. Generated services handle Unix SIGTERM and Ctrl+C. See [shared rollouts and shutdown checks](../../docs/en/production-readiness.md).
 
 ## Application APIs and execution order
 
@@ -210,7 +216,7 @@ Design references include Elura's [quick start](https://elura.rustyspottedcat.de
 
 ## Optional business routes
 
-Use `.mount(profile_store)?` in a ticketed World for `profile.get` (60001). With `api`, mount an `Arc<business::Services>` instead to add `mail.claim` (60002) and `leaderboard.page` (60003). Choose one mount because both install the profile route. Public scores contain the scoped player and score only. Bind each instance to one authorized board scope.
+Use `.mount(profile_store)?` in a ticketed World for `profile.get` (60001). With `api`, mount an `Arc<business::Services>` instead to add `mail.claim` (60002), `leaderboard.page` (60003), `mail.list` (60004), `mail.read` (60005) and `mail.delete` (60006). Check for conflicting custom IDs before upgrading. Call `ListMail` with `(after: u64, limit: u8)` starting at `(0, 4)`. The other three mail commands take a `u64` mail ID and share [HTTP service semantics](../liltwire-api/README.md). Choose one mount because both install the profile route. Public scores contain the scoped player and score only. Bind each instance to one authorized board scope.
 
 Share the services with the [HTTP adapter](../liltwire-api/README.md). Implement `Authorize` to check generation and sanctions on every call. With `moderation`, pass the same policy to WorldBuilder's `moderation` method and GatewayAdapters.admission. Check addresses at the gateway and devices at issuance. Raise the account floor on all issuers when revoking online sessions. See [cross-channel tests](tests/business.rs).
 
@@ -221,3 +227,20 @@ Run the release examples `dispatch_perf` and `business_perf` (features `matchmak
 ```sh
 cargo +stable run --locked --release -p liltwire-app --features api --example service_load -- 32 200
 ```
+
+## Persistent services and optional domains
+
+```sh
+cargo +stable run --locked -p liltwire-app --features social,commerce,leaderboard --example live_services
+```
+
+The [offline example](examples/live_services.rs) covers friend consent, parties, guilds, chat, matching, global rewards and purchase replay. Both domains require explicit host authorization and mounting.
+
+- [Social](src/social.rs) uses one bounded CAS record per realm. Limits are eight party members, 64 guild members, five messages per sender per second and 512 bytes per message. Keep review data and staff operations off player routes.
+- [Shop](src/commerce.rs) reserves inventory and fixes prices before checkout. Use one protected namespace per merchant. Retain stable order IDs and reserve the upper half of mail IDs for receipts. Call `accept_notification` with the original provider request. Reconcile interrupted effects with `recover_pending`. The journal holds 256 products and 1024 active orders. Use `settlement` to check ledger state. Follow the [archive and reversal workflow](../../docs/en/production-readiness.md#order-archival-and-reversals) before reaching capacity.
+- With `adapters,profile`, share [AccountFloors](src/infrastructure.rs) across gateways and ticket issuers. Use `World::issue_checked` with `account_versions` and retry failed targets reported by `revoke_account_report`.
+- With `ops` and storage, upgrade all rollout readers before publishing an approved change. [RolloutStore](src/rollout.rs) records two distinct operators and links revisions. Rollbacks compare the sampled revision before publication. Use `watch_replica` with unique boot IDs and check `missing_replicas` to confirm installation.
+- With `ops,eventbus`, inspect `Subscription::next_sequence` before using [ReplayBook](src/repair.rs). Quiesce interrupted workers and reconcile unknown effects before an independent administrator calls `resolve`.
+- Feed [CapacityMetrics](src/capacity.rs) from a background sampler. Install it with `Server::with_capacity_metrics`. Alert on sample availability and age before interpreting queue, lease, rejection, replay or replication counters.
+
+See [deployment checks](../../docs/en/production-readiness.md) and the [roadmap in Chinese](../../ROADMAP.md).

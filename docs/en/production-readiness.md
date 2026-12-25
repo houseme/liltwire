@@ -1,0 +1,140 @@
+# Liltwire production readiness and acceptance checks
+
+[简体中文](../zh/production-readiness.md) · [Workspace](../../README.md) · [Integration guide](README.md) · [Verification](contributing.md)
+
+This review covers 27 library or service packages and the CLI at `97c0591`, plus the current Tellus, drain, rollout and event delivery changes. Loopback examples support integration testing. Before a multi-host launch with paying players, verify the applicable P0 items below.
+
+## 1. Release priorities
+
+| Priority | Missing capability | Acceptance check |
+| --- | --- | --- |
+| P0 | Authoritative recovery after an unplanned outage | Single-authority checkpoints and large-room recovery cover process loss. Maintain independent revision floors and rehearse cross-host fencing, storage loss and late writes |
+| P0 | Multi-node admission and account revocation | Shared floors, notification fan-out and idle checks are available. Verify that all endpoints read the same primary. Exercise partitions, issuer restarts and partial control delivery |
+| P0 | Orders and fulfillment reconciliation | Reservations, authenticated callbacks, SQL bindings and pending delivery recovery are available. Verify real providers, refunds, chargebacks, audited corrections and archival |
+| P0 | Rollout authorization and incident handling | Use two-person approval, linked history and a revision-bound failure threshold. Confirm application on every replica. Isolate one reader and verify admission stops on expiry while other replicas can accept a higher rollback revision |
+| P0 | Capacity and recovery drills | Agree on latency, error, restoration and data loss budgets. Run sustained representative workloads, rolling restarts, network isolation and backup restoration. Retain inputs and results |
+| P1 | Business worker recovery | Use DurableQueue, inspect the next expected event sequence and queue age, then use ReplayBook for controlled repairs. Resume a paused consumer without duplicating effects |
+| P1 | Compatibility and incident diagnosis | Test old SDKs against new servers, real browsers and coordinated schema/config changes. Correlate failures across gateway, World, revision and backend |
+| P2 | Game-specific services | Enable [social and commerce](../../crates/liltwire-app/README.md#persistent-services-and-optional-domains) for relationships, chat reports, durable groups, catalog and inventory. Evaluate trade and content distribution separately. Establish ownership, retention, quotas and audit rules first |
+
+## 2. Coverage by package
+
+| Packages | Available | Next work |
+| --- | --- | --- |
+| [Network](../../crates/liltwire/src/lib.rs) · [Gateway](../../crates/liltwire-gateway/src/lib.rs) | Six transports, limits, circuits, cohorts and handoff | Production endpoints, certificate rotation, slow readers, external probes and network drills |
+| [World](../../crates/liltwire-app/src/server.rs) · [Actors](../../crates/liltwire-actor/src/lib.rs) | Authenticated dispatch, generations, drain, async actors and optional Tellus | Restore domain state, cap child cardinality and reconcile late effects and child restarts |
+| [Game](../../crates/liltwire-game/src/lib.rs) · [Cluster](../../crates/liltwire-cluster/src/lib.rs) | Fixed steps, visibility, prediction, replay, leases, handoff and inbox | Single-writer proof, recovery after partitions and durable delivery. Measure tick work, full-state fallbacks and freeze latency |
+| [Storage](../../crates/liltwire-storage/src/lib.rs) · [Adapters](../../crates/liltwire-adapters/src/lib.rs) | Bounded pools, conditional writes, checkpoints, presence, discovery and outbox | Schema migration, archival, restore tools, pool wait and lease expiry monitoring |
+| [Providers](../../crates/liltwire-providers/src/lib.rs) · [HTTP API](../../crates/liltwire-api/src/lib.rs) | Identity, OTP, payment verification, HTTP routing and authorization hooks | Host-managed sessions, credential rotation, order storage, reconciliation and provider sandbox tests |
+| [Profile](../../crates/liltwire-profile/src/lib.rs) · [Economy](../../crates/liltwire-economy/src/lib.rs) | Conditional updates, migration, receipts, transfers and recovery | Measure independent players, hot accounts and transfers against the serial write point before partitioning |
+| [Matchmaking](../../crates/liltwire-matchmaking/src/lib.rs) · [Leaderboard](../../crates/liltwire-leaderboard/src/lib.rs) | Party queues, rating ranges, frozen seasons and settlement | Use DurableQueue and League for recoverable placement and global settlement. Each partition holds up to 16,384 members and updates process the whole partition |
+| [Progression](../../crates/liltwire-progression/src/lib.rs) · [Mailbox](../../crates/liltwire-mailbox/src/lib.rs) | Deduplication, progress, claims and attachments | Reconcile unfinished claims, monitor expiry and retain tombstones and receipts past retry windows |
+| [Events](../../crates/liltwire-eventbus/src/lib.rs) · [Scheduler](../../crates/liltwire-scheduler/src/lib.rs) | Watermarks, retries, dead letters, leases and time windows | Scan pending intent, repair gaps and test lease loss and old job definitions |
+| [Trust](../../crates/liltwire-trust/src/lib.rs) · [Moderation](../../crates/liltwire-moderation/src/lib.rs) · [Ops](../../crates/liltwire-ops/src/lib.rs) | Budgets, evidence, penalties, preview and audit | Calibrate on labelled replay, monitor skipped checks, review appeals, track enforcement acknowledgements and compensate failures |
+| [Tables](../../crates/liltwire-tables/src/lib.rs) · [Flags](../../crates/liltwire-flags/src/lib.rs) | Indexed tables, tick changes and experiments | Coordinate configuration and protocol versions. Gateway cohorts use account IDs, while gameplay experiments use scoped player IDs and a secret. Record both assignments |
+| [Protocol](../../crates/liltwire-protocol/src/lib.rs) · [CLI](../../tools/liltwire-cli/src/main.rs) | Rust and TypeScript generation, games and deployment templates | Old client fixtures, compatibility gates and template upgrades. Replace loopback-only examples and development credentials in deployed services |
+| [Logging](../../crates/liltwire-logging/src/lib.rs) · [Observability](../../crates/liltwire-observability/src/lib.rs) · [Analytics](../../crates/liltwire-analytics/src/lib.rs) | Rotation, local metrics, OTLP and bounded analytics | Cross-process correlation, alerts, retention and privacy reviews. Use authoritative ledgers for reconciliation |
+
+## 3. Operational changes
+
+### Unplanned coordinator restart
+
+Create a single authority with `Coordinator::persistent(path, limits, OpenMode::Create)` on a trusted local filesystem. Open it off the async executor. Retain an independent lower bound on directory revisions and game ticks. For [RoomArchive](../../crates/liltwire-app/src/recovery.rs), enable one database feature and dedicate the coordinator's per-room value to the archive head. All nodes must share durable, non-evicting blob storage.
+
+1. Save a complete checkpoint with expected room revision zero initially and the last returned revision thereafter. Keep this number distinct from the owner epoch and global directory revision. The archive uploads immutable bytes first. Publication rechecks the writer's lease, epoch and expected revision at the coordinator. Interrupted uploads can leave unreferenced blobs. Retain them until a safe collection window.
+2. Fence the prior authority. Reopen the original directory with `OpenMode::Resume(min_revision)`. Register the node, inspect the room and fence external writers before calling `client.recover(expired)`. Load or start from the committed pointer with the new owner and the minimum acceptable tick. The snapshot epoch records its original writer. Only the new owner may publish the next tick.
+3. Stop on missing, damaged, rolled-back or conflicting state. Deduplicate pending deliveries. Do not release the room before recovery because release removes the pointer. A second failure during takeover still leaves the last committed pointer available.
+
+The [process-loss test](../../crates/liltwire-app/tests/crash_recovery.rs) exits two children without graceful cleanup, recovers a 90 KB checkpoint and an unacknowledged delivery and verifies continued simulation. The directory has one authority. Its file lock provides no cross-host quorum. Only committed checkpoints are recoverable.
+
+### Payment settlement
+
+Enable `commerce`, the required payment channel and persistent storage. [Shop](../../crates/liltwire-app/src/commerce.rs) holds up to 256 products and 1,024 active orders per merchant journal. Reserve inventory against a trusted player, product revision, quantity, provider, payer and environment. Cancel only after the provider confirms that the checkout cannot settle.
+
+1. Pass the original HTTP bytes and headers to `Shop::accept_notification`. The server selects the channel and `NotificationScope`. Product notifications must match SKU and quantity. Order-total notifications must carry the signed merchant order and total, with no SKU and protocol quantity one. Providers without a signed merchant order need a separate verified binding. Never deserialize a player request into `accept_verified`.
+2. Only a matching successful payment moves the order to `Paid`. After a duplicate or lost reply, reconcile the original order. Call `fulfill` or page through `recover_pending` with a limit of 1–64. Inspect every result, advance with the last ID and restart future sweeps from zero. Apply backoff and alert on persistent failures.
+3. SqlBank commits the merchant reference, channel transaction, first notification binding, credit, ledger and `economy.fulfilled` event in one SQL transaction. Query `purchase_receipt(order)` when a commit response is lost. The merchant journal, receipt mail and `shop.delivered` notification recover in separate steps using stable keys. Deduplicate both event streams independently. KV banks rely on the merchant journal for channel uniqueness.
+
+See the [callback and recovery tests](../../crates/liltwire-app/tests/checkout.rs) and [native SQL conflict tests](../../crates/liltwire-economy/tests/payment_atomic.rs). Callback tests use an offline provider. Run each SQL suite on its own disposable empty database.
+
+### Distributed session revocation
+
+Use `WorldBuilder::account_versions` and `GatewayAdapters::versions` with the same authoritative, non-evicting store on all replicas. Use `issue_checked` for grants. Synchronous issuance returns `Unsupported` on a guarded World. The [revocation report](../../crates/liltwire-app/src/infrastructure.rs) records the effective floor and failed target indexes. Persist the floor first, then send up to 16 notices concurrently within one five-second budget. Retry missing targets with the same minimum. Queue acceptance alone does not prove disconnection.
+
+World checks login, resume, commands, heartbeat, renewal, pushes and successful replies. Quiet sessions recheck every 15 seconds by default. Set `account_recheck_interval` to tune this against storage capacity. Failed idle checks close the session. Account for active handler and storage latency in the eviction budget. Call `ctx.revalidate().await?` after queueing and still fence durable commits separately. See [missed notifications and in-flight revocation](../../crates/liltwire-app/tests/session_governance.rs) and [two-gateway coverage](../../crates/liltwire-app/tests/scoped_gateway.rs).
+
+### Order archival and reversals
+
+Check `Shop::stats`, page through `terminal_orders` and use `settlement` to recover a ledger operation by its original request. A delivering order can resume with the original ID. Investigate conflicting or rejected credits. Upgrade all writers and readers before the first `archive` call. Only cancelled or fulfilled orders may retire. The archived copy, first operator and time, and charge bindings precede removal from the active journal. An interrupted copy can be retried. The archive counter extends the original encoding and blocks legacy readers. Retain and restore the active and archived records, bindings and ledger together.
+
+With `commerce,ops`, trusted operations staff can submit a verified full refund or final chargeback against a fulfilled order using `open_reversal`. Require a separate administrator and a ticket for `approve_reversal`. Only then call `apply_reversal` to collect the original in-game units once. Retain the original payment and stock history. Scan `unresolved_reversals` across 64 shards, up to 64 cases per page and 4,096 retained cases per shard. Retry only approved cases with the original ID. Insufficient balances retain the refused operation for manual reconciliation. Use `resolve_reversal` with a separate ticket to close an unresolved submission or refusal. Reconcile ambiguous approved debits before attempting manual closure.
+
+The host independently verifies the provider decision and staff identity. No provider refund is initiated here. Partial refunds, disputed charges and refunds during fulfillment need separate handling.
+
+### Shared account rollout for fixed pools
+
+To require installation receipts, assign a unique trusted boot ID per replica. Use `watch_replica` or `refresh_and_ack` and grant write access only to the instance receipt. Read `missing_replicas(expected, instances)` with 1–64 distinct active instances. Verify health and use that same revision for the following CAS. Receipts attest past installation. They do not prove current liveness.
+
+Enable `adapters` and one of `postgres`, `mysql`, `redis` or `fjall` on `liltwire-app`. Use shared storage with reliable compare-and-swap for replicas. Fjall supports local reopen tests. Reserve a dedicated, non-evicting key in a protected namespace per rollout group.
+
+1. Construct `RolloutStore::new(db, key, base)` with the same initial Gateway configuration on each replica. An authorized publisher initializes the head at the base revision with `publish(None, policy)`. Never initialize defaults on a failed gateway read.
+2. Call `store.bind(server).await?` on a fixed-route server with verified adapters before accepting traffic. Missing, damaged or mismatched records fail startup. Use the returned gateway for routing. Give the store sole authority over revisions.
+3. Read `let (rev, mut p) = store.load().await?;`, edit `p.candidate_bps` and publish with `store.publish(Some(rev), p).await?`. Concurrent conflicting edits cannot both commit. An identical retry of the current head succeeds. Reconcile ambiguous writes by reading. Clear both account lists for a complete switch. Retain prior values for rollback at a higher revision.
+4. Replicas poll independently and can skip versions. Check `liltwire_gateway_route_revision`, `liltwire_gateway_rollout_candidate_bps` and per-backend registration counts on every replica. During a rollout the application gateway needs a responding eligible instance per active version in every nonempty served scope, within one probe cycle. Overrides can activate a zero-share version. Probes never carry over across revisions.
+5. The example below tolerates transient failures for up to 30 seconds since the last valid read. On expiry the follower permanently closes admissions and returns a timeout. Passing this error to Server cancels connections. Reconcile the head before restarting.
+
+```rust
+use std::time::Duration;
+use liltwire_app::gateway::shutdown_signal;
+
+let (server, gateway) = store.bind(server).await?;
+server.run_until(async {
+    tokio::select! {
+        result = shutdown_signal() => result,
+        result = store.watch(&gateway, Duration::from_secs(1), Duration::from_secs(30)) => result,
+    }
+}).await?;
+```
+
+The [store](../../crates/liltwire-app/src/rollout.rs) retains one full policy up to 1 MiB with a checksum bound to the key and base configuration. Use a new key when changing the topology or base revision. Upgrade all readers before using `ops` and `publish_approved`. Two distinct operators authorize the change. `history` follows up to 64 linked revisions. `rollback_if_unhealthy` requires the original revision, enough samples and an inclusive failure threshold. The host owns authentication, independent audit, storage rollback detection and preflight validation. Publication is eventually consistent across replicas.
+
+### Shutdown and delivery
+
+- For an embedded World, call `close_admissions()` to stop issuing tickets, reject logins and resumes and wake pending handshakes. Existing sessions can finish and log out. Then call `stop().await`. The World cannot reopen. Inspect `liltwire_world_admissions_closed`.
+- Generated binaries and the standalone gateway handle Unix SIGTERM and Ctrl+C. An application Server lowers readiness and gives connections five seconds before reversing module startup. Adapter gateways also cancel and unregister sessions. Budget extra time for hooks and checkpoints. The standalone gateway uses `shutdown_timeout_secs`.
+- Set `with_handler_timeout(Duration::from_secs(10))?` on [OutboxDispatcher](../../crates/liltwire-adapters/src/outbox.rs) and inspect `handler_timeouts()`. Renewals do not reset the attempt deadline. Timeout retries the same event ID and exhaustion sends it to dead letters. Deduplicate effects at the consumer. Remote operations and blocking work can outlive the handler. Store deadlines remain separate. The event bus applies its supplied deadline automatically.
+
+## 4. Verification
+
+```sh
+cargo +stable test --locked -p liltwire-app --features adapters,commerce,fjall --test crash_recovery --test checkout --test commerce --test session_governance --test scoped_gateway
+cargo +stable test --locked -p liltwire-cluster --test directory persistent_directory_survives_an_abrupt_exit
+cargo +stable test --locked -p liltwire-app --features adapters --test framework
+cargo +stable test --locked -p liltwire-app --features adapters,fjall --test rollout_store
+cargo +stable test --locked -p liltwire-gateway --test rollout --test routing
+cargo +stable test --locked -p liltwire-adapters --test outbox
+cargo +stable test --locked -p liltwire-app --features tellus --test tellus
+cargo +stable test --locked --workspace --all-features
+```
+
+[CI](../../.github/workflows/ci.yml) covers default, focused and full builds, documentation and a generated game. Run `cargo +stable test --locked -p liltwire-app --all-features --test rollout_store -- --ignored` with three [disposable database URLs](../../crates/liltwire-storage/README.md), or filter by backend. Cross-host incidents and production recovery require separate drills.
+
+### Recovery, settlement and revocation checks on 2026-12-25
+
+With the concurrent workspace changes, 579 tests passed on Rust stable 1.101.0. The 47 opt-in tests passed separately, including 44 storage and business checks, two SDK checks and one headless Chrome reconnect exercise. Counts overlap with the earlier baseline.
+
+- Two abrupt exits preserved a 90 KB snapshot and pending delivery. Recovery rejected stale ownership, an excessive minimum tick, corrupted data and orphan uploads.
+- PostgreSQL and MySQL allowed one of two orders competing for one charge. Overflow left no payment receipt or new outbox entry. Reopening after credit and retrying concurrently delivered one receipt mail and one event of each kind.
+- PostgreSQL, MySQL and Redis covered idle revocation. Fjall retained the floor across restarts. Partial notifications identified failed targets. A revocation during command execution suppressed a stale successful reply.
+
+Use fresh disposable databases for each of `payment_atomic`, `checkout` and `session_governance`. The payment provider was an offline fixture. Live charges, cross-host partitions and power loss remain unverified.
+
+### Earlier isolated baseline on 2026-12-25
+
+An isolated copy of the stated baseline ran on Rust stable 1.101.0. The default suite passed 452 tests. The full suite passed 542 tests, including tests shared with the default suite. The other 39 opt-in tests passed separately against disposable PostgreSQL, MySQL, standalone and three-node Redis, and the Rust and TypeScript SDK checks. Local Fjall tests covered reopening storage.
+
+- [Loopback tests](../../crates/liltwire-app/tests/framework.rs) confirmed that an unreachable account-only canary changes readiness to 503 despite a healthy control. Recovery returns 204. Pending logins close while authenticated players can finish and log out.
+- [Stored rollout tests](../../crates/liltwire-app/tests/rollout_store.rs) exercised conflicting writes, skipped revisions, rollback, corruption and expiry. [Outbox tests](../../crates/liltwire-adapters/tests/outbox.rs) exercised timeouts across renewals and dead-letter handling under virtual time.
+- Generated monolith and split services ran a two-player match. All three processes and the standalone gateway exited with code zero after SIGTERM. Local checks also covered rustfmt, strict Clippy, strict rustdoc and actionlint.
+
+Remote CI, payment providers, cross-host faults, production traffic and recovery objectives require separate evidence.

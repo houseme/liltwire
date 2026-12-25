@@ -1,6 +1,6 @@
 # Liltwire 核心实现与接入指南
 
-[English](../en/README.md) · [仓库首页](../../README.zh-CN.md)
+[English](../en/README.md) · [仓库首页](../../README.zh-CN.md) · [开发路线图](../../ROADMAP.md)
 
 [使用框架开发游戏](user-guide.md) · [参与框架开发](contributing.md)
 
@@ -10,6 +10,7 @@
 | --- | --- | --- |
 | 限制排队时长 | [`Lobby::enqueue_with_timeout`](../../crates/liltwire-game/src/lobby.rs) | 到达截止时间的玩家不再参与匹配，空出的名额可立即复用 |
 | 监督异步服务 | [`Routes::actor`](../../crates/liltwire-app/src/world/actors.rs) 和 [actor 运行指南](../../crates/liltwire-actor/README.zh-CN.md) | 重建时拒绝新工作，更新 World 与 Gateway 就绪状态，耗尽重启预算后停服 |
+| 托管原生 Tellus 树 | [`Routes::tellus`](../../crates/liltwire-app/src/world/actors.rs) 和 [组队投票](../../crates/liltwire-app/examples/tellus_party.rs) | 开启 `tellus` 后按可信队伍 ID 创建子 actor，World 等待根节点启动并在停服时等待子树退出 |
 | 按玩家下发状态 | [`authenticated::serve_with_view`](../../crates/liltwire-gateway/src/authenticated.rs) | 同一份房间快照可以生成不同的视野和私有数据 |
 | 检查后端容量 | [`backends [NAME]`](../../crates/liltwire-gateway/src/main.rs) 和 [`Gateway::backend_stats`](../../crates/liltwire-gateway/src/discovery.rs) | 区分尚有空位、可接收新连接、正在熔断和已封停 |
 | 按账号灰度与切流 | [发布策略](../../crates/liltwire-gateway/src/rollout.rs) 和 [双 World 测试](../../crates/liltwire-app/tests/scoped_gateway.rs) | 指定账号或按比例放量，核对新登录分组、重连归属和回滚 |
@@ -23,7 +24,7 @@
 | 登录与重连 | [票据注册表](../../crates/liltwire-gateway/src/identity/tickets.rs)绑定账户、区域、区服、角色和账户代次。登录、重连和在线续票分别校验用途与期限 | 通过 `World::ticketed` 启用。随机票据由签发方保存摘要。重启后须重新登录，并从可信存储恢复账户最低代次。尚无内置 HTTP Access/Refresh Token 服务 |
 | 在线人数、重复登录和推送 | [GatewayAdapters](../../crates/liltwire-app/src/infrastructure.rs) 可配置租约、容量、防重放、推送和踢出。[在线目录](../../crates/liltwire-adapters/src/online.rs)分别统计连接和去重角色 | 多网关需要共享目录、防重放存储和消息通道。目录可允许多连接，单个 World 仍只为每个角色保留一个写入者。关闭事件可能来自旧连接，需按代次对账 |
 | 分区选服与房间归属 | [路由表](../../crates/liltwire-gateway/src/routing.rs)先查同区域同区服的具体路由，缺项才查路由 0。[Authority](../../crates/liltwire-app/src/authority.rs) 在命令执行前核对房间租约 | 每条连接固定一个上游，不能按每条业务命令切换服务池。显式空组、不可用组和指定归属失败都拒绝准入。数据库提交仍须校验房间 epoch |
-| 实时模拟 | [输入流](../../crates/liltwire-game/src/netcode/input.rs)、[固定步长](../../crates/liltwire-game/src/simulation.rs)、[观测视图](../../crates/liltwire-game/src/netcode.rs)、[插值和预测实体](../../crates/liltwire-game/src/netcode/presentation.rs)、[弱网模拟](../../crates/liltwire-game/src/net_sim.rs) 可独立组合 | 输入 ACK 只确认收到。宿主按目标 tick 调度，按实际执行进度纠正预测。视图基线不符时请求全量，尚无连续乱序批次自动补齐 |
+| 实时模拟 | [输入流](../../crates/liltwire-game/src/netcode/input.rs)、[固定步长](../../crates/liltwire-game/src/simulation.rs)、[观测视图](../../crates/liltwire-game/src/netcode.rs)、[插值和预测实体](../../crates/liltwire-game/src/netcode/presentation.rs)、[弱网模拟](../../crates/liltwire-game/src/net_sim.rs) 可独立组合 | 输入 ACK 只确认收到。宿主按目标 tick 调度，按实际执行进度纠正预测。单帧副本缺少基线时请求全量。[BufferedReplica](../../crates/liltwire-game/src/netcode/buffered.rs) 可按基线缓存并连续应用乱序增量，等待超时由宿主触发全量刷新 |
 | 运维与部署 | [探针和指标](../../crates/liltwire-app/src/server.rs)、[服务发现与注册](../../crates/liltwire-adapters/src/discovery.rs)、[部署模板](../../tools/liltwire-cli/templates/deploy/DEPLOY.md) | 开发入口仅监听回环。生产还需保护 Gateway 到 World 的链路、隔离管理端口并演练跨机故障。业务 HTTP 路由和可审计的管理写操作由宿主接入 |
 
 ### 让同一角色号进入不同区服
@@ -206,8 +207,8 @@ backend="arena" revision=1 route=target capacity=64 occupied=0 free=64 eligible=
 
 - [存档](../../crates/liltwire-game/src/storage.rs) 保留当前和上一份完整状态，校验房间号、代次、tick 与内容。`record` 允许跳过中间 tick。`restore` 返回的 `used_previous` 表示需要核对进度，迁移恢复拒绝直接启用回退副本。存档应包含成员、已执行序号和随机状态，玩家视图通常不足以恢复整局。
 - [回放](../../crates/liltwire-game/src/simulation.rs) 按窗口保留有序输入和快照，包括空步骤。`ReplayLog::replay` 校验起点及每步结果。游戏需固定随机种子、逻辑版本与遍历顺序，回放期间禁用外部副作用。
-- [协调器](../../crates/liltwire-cluster/src/lib.rs) 默认节点租约 30 秒、迁移预留 10 秒。只有 `heartbeat` 续租。租约失效后停止写入，在外部存储提交点校验房间代次。协调器重启会丢失内存目录与收件箱，宿主需隔离旧写入者并恢复权威归属。
-- [跨服投递](../../crates/liltwire-cluster/src/directory.rs) 按发送租约和目标房间代次去重。`poll` 在 `ack` 前可重复返回队首，未确认消息会阻止正常迁移。默认每房间 64 条，全局负载 8 MiB，单条上限 16 KiB。过期接管会丢弃旧代次未确认消息，持久事件需要独立日志。
+- [协调器](../../crates/liltwire-cluster/src/lib.rs) 默认节点租约 30 秒、迁移预留 10 秒。只有 `heartbeat` 续租。租约失效后停止写入，在外部存储提交点校验房间代次。计划重启可在排空后[封存目录](../../crates/liltwire-cluster/README.zh-CN.md#计划重启)。意外停机仍需隔离旧写入者并从可信记录恢复归属。
+- [跨服投递](../../crates/liltwire-cluster/src/directory.rs) 按发送租约和目标房间代次去重。`poll` 在 `ack` 前可重复返回队首，未确认消息会阻止正常迁移。默认每房间 64 条，全局负载 8 MiB，单条上限 16 KiB。内存模式接管时丢弃未确认消息。[持久模式](../../crates/liltwire-cluster/README.zh-CN.md#持久目录与异常恢复)保留信箱，消费端仍需按业务号去重。
 
 ## 数据库与连接池
 

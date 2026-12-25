@@ -78,6 +78,8 @@ Command IDs are unique nonzero `u16` values. The sample reserves 1 and 2. Preser
 
 For a service driven by requests, follow the [reward actor](../../crates/liltwire-app/examples/reward.rs). Use `Routes::actor` to serialize updates from multiple players and `ask` to wait for the result. A timeout can follow a committed change. Keep an operation key in the ledger and check the receipt before retrying. See [backpressure, shutdown and load checks](../../crates/liltwire-actor/README.md).
 
+For a native Tellus tree, run `cargo +stable test --features tellus` in a newly generated project. Older games can add `tellus = ["liltwire-app/tellus"]` to their own `[features]`. Mount the `Party` module from the [voting example](../../crates/liltwire-app/examples/tellus_party.rs) in the World. Call `world.start().await?` before local login and `world.stop().await?` after all clients log out in tests. The fixed-step encounter can run alongside the party service.
+
 ## 5. Switch layouts and troubleshoot
 
 Stop the monolith. In separate terminals start `cargo run --bin world` and then `cargo run --bin gateway`. World uses 18000 and admin port 18001. Gateway uses 17000 and 17001. Repeat the client commands from step 2. If you kept the new rules, the first hit after restart takes health from 100 to 97.

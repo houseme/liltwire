@@ -6,6 +6,8 @@
 
 ## 不启动监听器，先验证一条命令
 
+上线前阅读[房间恢复、订单履约与会话撤销](../../docs/zh/production-readiness.md#协调器突然退出后恢复房间)。`recovery::RoomArchive` 需要一个存储特性和持久协调器。`commerce::Shop` 需要 `commerce` 及实际支付渠道。共享账号代次需要 `adapters`，所有 World 和 Gateway 使用同一份撤销下限，统一通过 `issue_checked` 签发。
+
 下面所有命令都从仓库根目录执行。使用工作区指定的 Rust stable。以下两条命令无需数据库、凭据文件或开放端口。
 
 ```sh
@@ -16,6 +18,8 @@ cargo +stable run --locked -p liltwire-app --example reward
 第一条运行[库文档示例](src/lib.rs)。第二条运行[首胜奖励示例](examples/reward.rs)，它在临时目录重建 World，重复提交同一操作并校验收据、余额和待确认事件。预期输出为 `player=42 coins=100 version=1 event=1`。
 
 奖励处理器通过 `liltwire_app::actor` 使用[受监督的 actor](../liltwire-actor/README.zh-CN.md)。在 `Routes::actor` 注册，路由保留地址，排队后用 `ctx.is_current()` 复核会话。含 actor 的 World 需要在本地登录前调用 `start().await`，所有会话退出后调用 `stop().await`。Server 自动完成这两步。通过 `world.actor("first_win")` 或 World、单体管理端口上的 `liltwire_actor_ready{actor="first_win"}` 检查状态。
+
+启用 `tellus` 后，使用 `liltwire_app::tellus` 的原生类型。`routes.tellus("parties", 64, host)?` 注册由 World 管理的根节点。[组队示例](examples/tellus_party.rs)在同一 World 中按队伍分配子节点。[生命周期测试](tests/tellus.rs)覆盖初始化回滚、启动取消、子节点退出和终止时的管理指标。使用 `cargo +stable run --locked -p liltwire-app --features tellus --example tellus_party` 验证。
 
 要复用下面的示例，在应用中依赖本地 `liltwire-app`，并为 Tokio 启用 `macros` 和 `rt`。示例中的验证器只接受测试凭据。真实验证器需要检查身份和作用域内的成员资格，从可信游戏状态恢复最后执行的输入序号。
 
@@ -99,7 +103,9 @@ curl -i http://127.0.0.1:17001/readyz
 curl -fsS http://127.0.0.1:17001/metrics
 ```
 
-`/healthz` 返回 204 表示管理服务可响应。`/readyz` 在就绪时返回 204，排空时返回 503。分离模式的网关还需要在当前路由版本下探测到至少一个可准入并响应协议的 World。就绪检查不预留玩家席位。在默认规则下，两次攻击使生命值从 100 降到 99，再降到 98。重启示例模拟会重置状态。
+`/healthz` 返回 204 表示管理服务可响应。`/readyz` 在就绪时返回 204，排空时返回 503。分离网关在当前路由版本下至少需要一个可准入并响应协议的 World。灰度期间会逐一检查各非空服务作用域的活动版本。就绪检查不预留席位。默认规则下两次攻击使生命值从 100 降到 99、98。重启示例会重置状态。
+
+自管 World 可调用 `close_admissions()` 永久停止签发、登录及重连。等待首包的连接会退出，已准入的会话仍可完成请求。会话退出后调用 `stop().await`。生成服务在 Unix 上处理 SIGTERM 和 Ctrl+C。参见[共享灰度策略、停服与运维验收](../../docs/zh/production-readiness.md)。
 
 ## 应用接口与执行顺序
 
@@ -210,7 +216,7 @@ cargo +stable doc --locked -p liltwire-app --all-features --no-deps
 
 ## 可选业务路由
 
-在票据 World 调用 `.mount(profile_store)?` 注册 `profile.get`（60001）。启用 `api` 后改用 `.mount(services.clone())?`，其中 services 为 `Arc<business::Services>`，额外注册 `mail.claim`（60002）和 `leaderboard.page`（60003）。两种入口共用同一个档案路由，选择其一。分数视图仅含角色三元组和分数。每个服务实例使用独立榜单授权范围。
+在票据 World 调用 `.mount(profile_store)?` 注册 `profile.get`（60001）。启用 `api` 后改用 `.mount(services.clone())?`，其中 services 为 `Arc<business::Services>`，额外注册 `mail.claim`（60002）、`leaderboard.page`（60003）、`mail.list`（60004）、`mail.read`（60005）和 `mail.delete`（60006）。升级前检查自定义路由号冲突。`ListMail` 接收 `(after: u64, limit: u8)`，从 `(0, 4)` 开始。另三条邮件命令接收 `u64` 邮件号，沿用[同一组 HTTP 服务](../liltwire-api/README.zh-CN.md)的领取与删除语义。两种入口共用同一个档案路由，选择其一。分数视图仅含角色三元组和分数。每个服务实例使用独立榜单授权范围。
 
 [HTTP 适配器](../liltwire-api/README.zh-CN.md)使用同一组服务。宿主实现 `Authorize`，在每次请求核对账号代次与处罚。启用 `moderation` 后向 WorldBuilder 的 `moderation` 传入服务，并在 GatewayAdapters.admission 添加相同服务。IP 由网关检查，设备由签发方校验。对在线账号执行撤销时同步提高所有签发方的最低代次。参考[跨通道测试](tests/business.rs)。
 
@@ -221,3 +227,20 @@ cargo +stable doc --locked -p liltwire-app --all-features --no-deps
 ```sh
 cargo +stable run --locked --release -p liltwire-app --features api --example service_load -- 32 200
 ```
+
+## 持久服务与业务扩展
+
+```sh
+cargo +stable run --locked -p liltwire-app --features social,commerce,leaderboard --example live_services
+```
+
+[联动示例](examples/live_services.rs)在内存中完成好友确认、队伍与公会、群聊、成局、分区发奖和购买重试。两个业务特性默认关闭，需要由宿主在认证后显式调用服务。示例不接触真实支付。
+
+- [Social](src/social.rs) 每个区域和区服使用一个 CAS 记录。队伍最多 8 人、公会 64 人。一个角色在每类中只加入一个组。组长退出时由最小角色号接任。聊天按发送者和服务端秒限 5 条，正文最多 512 字节，只保留最近 512 条。举报另存证据，复核通过后由受控运营流程执行处罚。不得把 `reports` 和 `review` 挂到玩家可访问的路由。
+- [Shop](src/commerce.rs) 按商户使用专用、不可淘汰的存储。每份日志上限 256 个商品、1,024 个活跃订单。更新可用库存时提高版本，不含已预留单位。先调用 `reserve`，用受信渠道的 `accept_notification` 核对原始通知，再用 `fulfill` 发放并写回执。占用邮件 ID 高半区。超时用相同订单号调用 `recover_pending`，逐项核对。使用 `settlement` 查询原始入账，按[终态归档与冲正流程](../../docs/zh/production-readiness.md#终态归档与冲正)释放活跃名额，保留原订单和渠道去重信息。
+- 配置 `adapters` 和 `profile` 后，用 [AccountFloors](src/infrastructure.rs) 共享账号代次，开启 `WorldBuilder::account_versions` 后改用 `World::issue_checked` 签发。网关设置同一个 `GatewayAdapters::versions`。调用 `revoke_account_report` 确认写入并单独补送失败通知。静默连接由定时检查回收。独立检查旧处理器已发生的写入。
+- 固定网关启用 `ops` 和存储特性后可用 [RolloutStore](src/rollout.rs) 双人审批。先升级全部读端，再调用 `publish_approved`。审核人必须为另一名管理员。按 `history` 查看前序版本，使用绑定版本的 `FailureWindow` 做条件回滚。需要逐实例确认时，网关使用 `watch_replica`，发布端用 `missing_replicas` 检查当前启动实例。旧格式没有历史链接。生产部署应保留独立审核记录。
+- 使用 `ops,eventbus` 时，先按 `Subscription::next_sequence` 核查生产者缺口，再由 [ReplayBook](src/repair.rs) 记录操作人和请求号并重放。中断后先停止旧工作者、核对队列与消费端，再由另一名管理员使用 `resolve` 关闭未知记录，新的重放使用新请求号。
+- 用 [CapacityMetrics](src/capacity.rs) 在后台更新采样，调用 `Server::with_capacity_metrics` 暴露聚合值。告警应先检查采样可用性和年龄，再看最短租约、积压、死信、拒绝、重放和全量视图比例。
+
+见[路线图及验证记录](../../ROADMAP.md)与[生产验收说明](../../docs/zh/production-readiness.md)。
