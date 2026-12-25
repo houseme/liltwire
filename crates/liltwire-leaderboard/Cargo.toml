@@ -13,6 +13,8 @@ workspace = true
 default = []
 
 [dependencies]
+blake3.workspace = true
+postcard.workspace = true
 serde.workspace = true
 liltwire-profile.workspace = true
 liltwire-economy.workspace = true

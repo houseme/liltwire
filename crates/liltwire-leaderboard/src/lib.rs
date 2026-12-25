@@ -1,6 +1,6 @@
 //! Bounded, revisioned seasonal leaderboards with replay-safe settlement.
 mod league;
-pub use league::League;
+pub use league::{League, LeagueArchive};
 use liltwire_economy::Economy;
 use liltwire_profile::{Player, Store};
 use serde::{Deserialize, Serialize};

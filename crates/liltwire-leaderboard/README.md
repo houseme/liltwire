@@ -21,3 +21,9 @@ cargo +stable run --locked -p liltwire-leaderboard --example close_season
 [League](src/league.rs) fixes the rules, shard count, capacity and late-result grace window. Route by character number modulo up to 256 partitions of at most 16,384 players each. The server checks both achievement and arrival times. Capacity rejects new players explicitly.
 
 `top` merges ordered prefixes up to 1024 entries. Live reads span multiple snapshots. After grace, freeze all partitions and retry awards with the original global settlement ID. Export each complete settled partition with `archive`. See the [tests](tests/leaderboard.rs).
+
+## Read-only migration of settled seasons
+
+Call `league.export_archive(&target, 8).await?` with a trusted Store after settlement. Choose a positive multiple of the original partition count up to 256. One source partition at a time is split by character ID while preserving scores, revisions and ordering. This leaves live routing and ledger balances unchanged.
+
+Reopen via `LeagueArchive::open(&target, season_id, 8).await?`. Verify `season()`, `settlement()`, `len()` and each `partition(n).await?`. Content-addressed parts precede an immutable index. Retry interrupted exports with identical parameters. Conflicting indexes for the same season and count are rejected. Reads reject missing or damaged parts. Unpublished parts may consume space. Check references from all indexes before cleanup and retain the source until the destination passes verification.

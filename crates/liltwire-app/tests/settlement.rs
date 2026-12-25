@@ -246,13 +246,29 @@ async fn partitioned_awards_resume_after_the_first_credit_and_reopen() -> io::Re
             .await?;
         assert_eq!(bank.balance(row(3).player, 7).await?, 0);
     }
-    for _ in 0..2 {
+    let archive_dir = tempfile::tempdir()?;
+    let archive_store = async || {
+        liltwire_app::storage::Database::fjall(archive_dir.path(), "archive", Default::default())
+            .await
+            .map(Store::database)
+    };
+    for pass in 0..2 {
         let (league, bank) = open().await?;
         league.settle(6, 15, &bank).await?;
         assert!(league.settle(7, 16, &bank).await.is_err());
         assert_eq!(league.state().await?, SeasonState::Settled(6));
         assert_eq!(league.archive(0).await?, [row(4), row(2)]);
         assert_eq!(league.archive(1).await?, [row(3), row(1)]);
+        let target = archive_store().await?;
+        if pass == 0 {
+            league.export_archive(&target, 4).await?;
+        }
+        let copy = liltwire_app::leaderboard::LeagueArchive::open(&target, 20, 4).await?;
+        assert_eq!(copy.settlement(), 6);
+        assert_eq!(copy.len(), 4);
+        for id in 1..=4 {
+            assert_eq!(copy.partition((id % 4) as u16).await?, [row(id)]);
+        }
         for (id, balance) in [(4, 30), (3, 10), (2, 0), (1, 0)] {
             assert_eq!(bank.balance(row(id).player, 7).await?, balance);
         }

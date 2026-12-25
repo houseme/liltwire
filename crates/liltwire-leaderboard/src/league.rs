@@ -215,3 +215,188 @@ impl League {
         Ok(b.scores)
     }
 }
+
+#[derive(Serialize, Deserialize)]
+struct ArchiveIndex {
+    rules: Season,
+    settlement: u64,
+    rows: usize,
+    parts: Vec<[u8; 32]>,
+}
+
+/// Read-only copy of a settled league. No ledger or live season keys are used.
+pub struct LeagueArchive {
+    store: Store,
+    index: ArchiveIndex,
+}
+
+fn index_key(season: u64, shards: u16) -> String {
+    format!("league:archive:v1:{season}:{shards}")
+}
+fn part_key(hash: [u8; 32]) -> String {
+    format!("league:part:v1:{}", blake3::Hash::from_bytes(hash))
+}
+
+async fn publish(store: &Store, key: &str, data: &[u8]) -> io::Result<()> {
+    if store.compare_exchange(key, None, data).await?
+        || store.get(key).await?.as_deref() == Some(data)
+    {
+        Ok(())
+    } else {
+        Err(AlreadyExists.into())
+    }
+}
+
+impl League {
+    /// Copy frozen results to a trusted archive store. Choose the original
+    /// partition count or a multiple up to 256. Each source partition can
+    /// then be split independently without changing score order.
+    ///
+    /// Publish the immutable index last. Interrupted copies may leave unreferenced
+    /// content, reused by identical retries. Never delete shared parts in place.
+    pub async fn export_archive(&self, target: &Store, shards: u16) -> io::Result<LeagueArchive> {
+        if !(1..=256).contains(&shards) || !shards.is_multiple_of(self.plan.shards) {
+            return Err(InvalidInput.into());
+        }
+        let SeasonState::Settled(settlement) = self.state().await? else {
+            return Err(WouldBlock.into());
+        };
+        let mut index = ArchiveIndex {
+            rules: self.plan.season.clone(),
+            settlement,
+            rows: 0,
+            parts: vec![[0; 32]; shards.into()],
+        };
+        let source = self.plan.shards;
+        for n in 0..source {
+            let rows = self.archive(n).await?;
+            if rows.len() > self.plan.capacity || !rows.is_sorted_by_key(ScoreEntry::order) {
+                return Err(InvalidData.into());
+            }
+            index.rows += rows.len();
+            let mut buckets = vec![Vec::new(); usize::from(shards / source)];
+            for row in rows {
+                let slot = (row.player.2 % u64::from(shards)) as u16;
+                if slot % source != n {
+                    return Err(InvalidData.into());
+                }
+                buckets[usize::from(slot / source)].push(row);
+            }
+            for (slot, part) in (n..shards).step_by(source.into()).zip(buckets) {
+                let bytes = postcard::to_allocvec(&part).map_err(io::Error::other)?;
+                let hash = *blake3::hash(&bytes).as_bytes();
+                publish(target, &part_key(hash), &bytes).await?;
+                index.parts[usize::from(slot)] = hash;
+            }
+        }
+        let bytes = postcard::to_allocvec(&index).map_err(io::Error::other)?;
+        publish(target, &index_key(index.rules.id, shards), &bytes).await?;
+        Ok(LeagueArchive {
+            store: target.clone(),
+            index,
+        })
+    }
+}
+
+impl LeagueArchive {
+    /// Open a published index. Partition bytes are checked on each read.
+    pub async fn open(store: &Store, season: u64, shards: u16) -> io::Result<Self> {
+        if season == 0 || !(1..=256).contains(&shards) {
+            return Err(InvalidInput.into());
+        }
+        let bytes = store
+            .get(&index_key(season, shards))
+            .await?
+            .ok_or(NotFound)?;
+        let index: ArchiveIndex = postcard::from_bytes(&bytes).map_err(|_| InvalidData)?;
+        if index.rules.id != season
+            || index.parts.len() != usize::from(shards)
+            || index.settlement == 0
+            || validate(&index.rules).is_err()
+            || index.rows > usize::from(shards) * 16384
+        {
+            return Err(InvalidData.into());
+        }
+        Ok(Self {
+            store: store.clone(),
+            index,
+        })
+    }
+    /// Original scoring and reward rules.
+    pub fn season(&self) -> &Season {
+        &self.index.rules
+    }
+    /// Settlement that froze the original standings.
+    pub fn settlement(&self) -> u64 {
+        self.index.settlement
+    }
+    /// Total archived scores across all partitions.
+    pub fn len(&self) -> usize {
+        self.index.rows
+    }
+    /// Whether this settled season had no scores.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Read one zero-based partition and reject missing or damaged content.
+    pub async fn partition(&self, n: u16) -> io::Result<Vec<ScoreEntry>> {
+        let hash = *self.index.parts.get(usize::from(n)).ok_or(InvalidInput)?;
+        let data = self.store.get(&part_key(hash)).await?.ok_or(InvalidData)?;
+        if blake3::hash(&data).as_bytes() != &hash {
+            return Err(InvalidData.into());
+        }
+        postcard::from_bytes(&data).map_err(|_| InvalidData.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn missing_source_blocks_publication_and_damaged_parts_fail_closed() -> io::Result<()> {
+        let source = Store::memory();
+        let target = Store::memory();
+        let rules = Season {
+            id: 3,
+            revision: 1,
+            start: 1,
+            end: 5,
+            currency: 1,
+            rewards: vec![],
+        };
+        let league = League::open(source.clone(), rules, 2, 2, 0).await?;
+        league
+            .submit(
+                ScoreEntry {
+                    player: (1, 1, 2),
+                    score: 7,
+                    revision: 1,
+                    achieved_at: 2,
+                },
+                3,
+            )
+            .await?;
+        league
+            .settle(1, 5, &liltwire_economy::Bank::memory())
+            .await?;
+        let key = league.shard(1);
+        let saved = source.get(&key).await?.unwrap();
+        assert!(source.compare_exchange(&key, Some(&saved), &[0]).await?);
+        assert!(league.export_archive(&target, 4).await.is_err());
+        assert_eq!(
+            LeagueArchive::open(&target, 3, 4)
+                .await
+                .err()
+                .unwrap()
+                .kind(),
+            NotFound
+        );
+        assert!(source.compare_exchange(&key, Some(&[0]), &saved).await?);
+        let archive = league.export_archive(&target, 4).await?;
+        let part = part_key(archive.index.parts[2]);
+        let data = target.get(&part).await?.unwrap();
+        assert!(target.compare_exchange(&part, Some(&data), &[0]).await?);
+        assert_eq!(archive.partition(2).await.unwrap_err().kind(), InvalidData);
+        Ok(())
+    }
+}

@@ -193,3 +193,69 @@ async fn partitioned_grace_archive_and_global_awards() -> io::Result<()> {
     assert_eq!(bank.balance((1, 1, 3), 7).await?, 10);
     Ok(())
 }
+
+#[tokio::test]
+async fn archive_expansion_publishes_only_complete_frozen_results() -> io::Result<()> {
+    use liltwire_leaderboard::{League, LeagueArchive};
+    use liltwire_profile::Store;
+    let rules = Season {
+        id: 9,
+        revision: 1,
+        start: 1,
+        end: 10,
+        currency: 1,
+        rewards: vec![3],
+    };
+    let source = League::open(Store::memory(), rules.clone(), 2, 8, 0).await?;
+    let target = Store::memory();
+    assert_eq!(
+        source
+            .export_archive(&target, 4)
+            .await
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let row = |n| ScoreEntry {
+        player: (1, 2, n),
+        score: n as i64,
+        achieved_at: 3,
+        revision: 1,
+    };
+    for n in [1, 2, 5, 6, 9] {
+        source.submit(row(n), 4).await?;
+    }
+    let bank = Bank::memory();
+    source.settle(7, 10, &bank).await?;
+    for bad in [0, 1, 3, 258] {
+        assert!(source.export_archive(&target, bad).await.is_err());
+    }
+    assert!(LeagueArchive::open(&target, 9, 4).await.is_err());
+    let (a, b) = tokio::try_join!(
+        source.export_archive(&target, 4),
+        source.export_archive(&target, 4)
+    )?;
+    assert_eq!(a.settlement(), 7);
+    assert_eq!(b.len(), 5);
+    let reopened = LeagueArchive::open(&target, 9, 4).await?;
+    assert!(reopened.season() == &rules);
+    assert_eq!(reopened.partition(1).await?, [row(9), row(5), row(1)]);
+    assert_eq!(reopened.partition(2).await?, [row(6), row(2)]);
+    assert!(reopened.partition(3).await?.is_empty());
+    assert!(reopened.partition(4).await.is_err());
+    let conflict = League::open(Store::memory(), rules, 2, 8, 0).await?;
+    conflict.settle(7, 10, &Bank::memory()).await?;
+    assert_eq!(
+        conflict
+            .export_archive(&target, 4)
+            .await
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(source.archive(1).await?, reopened.partition(1).await?);
+    assert_eq!(bank.balance((1, 2, 9), 1).await?, 3);
+    Ok(())
+}

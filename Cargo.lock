@@ -2187,8 +2187,10 @@ dependencies = [
 name = "liltwire-leaderboard"
 version = "0.1.0-beta.1"
 dependencies = [
+ "blake3",
  "liltwire-economy",
  "liltwire-profile",
+ "postcard",
  "serde",
  "tokio",
 ]
