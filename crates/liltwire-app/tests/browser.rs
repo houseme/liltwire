@@ -66,6 +66,8 @@ async fn old_browser_login_push_delayed_reply_and_resume() -> io::Result<()> {
 #[tokio::test]
 #[ignore = "requires Chrome or Chromium and tsc"]
 async fn historical_browser_sdk_f222a39() -> io::Result<()> {
+    // Keep these bytes independent of the current generator so a codec
+    // change cannot silently update both sides of the compatibility test.
     exercise_browser(Some(include_str!(
         "../../liltwire-protocol/tests/fixtures/f222a39/browser.ts"
     )))

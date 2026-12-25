@@ -139,6 +139,8 @@ fn rust_sdk_calls_real_world() -> io::Result<()> {
 #[test]
 #[ignore = "builds a separate Cargo application with liltwire-app"]
 fn historical_rust_sdk_f222a39() -> io::Result<()> {
+    // Keep these bytes independent of the current generator so a codec
+    // change cannot silently update both sides of the compatibility test.
     exercise_rust_sdk(Some(include_str!("fixtures/f222a39/encounter.rs")))
 }
 
