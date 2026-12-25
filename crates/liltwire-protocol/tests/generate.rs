@@ -133,13 +133,28 @@ for (const size of [65,69]) {{
 #[test]
 #[ignore = "builds a separate Cargo application with liltwire-app"]
 fn rust_sdk_calls_real_world() -> io::Result<()> {
+    exercise_rust_sdk(None)
+}
+
+#[test]
+#[ignore = "builds a separate Cargo application with liltwire-app"]
+fn historical_rust_sdk_f222a39() -> io::Result<()> {
+    exercise_rust_sdk(Some(include_str!("fixtures/f222a39/encounter.rs")))
+}
+
+fn exercise_rust_sdk(frozen: Option<&str>) -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let src = dir.path().join("src");
-    generate(
-        &workspace().join("crates/liltwire-protocol/tests/fixtures/encounter_v1.rs"),
-        &src,
-        1,
-    )?;
+    if let Some(source) = frozen {
+        fs::create_dir(&src)?;
+        fs::write(src.join("sdk.rs"), source)?;
+    } else {
+        generate(
+            &workspace().join("crates/liltwire-protocol/tests/fixtures/encounter_v1.rs"),
+            &src,
+            1,
+        )?;
+    }
     fs::write(
         dir.path().join("Cargo.toml"),
         format!(

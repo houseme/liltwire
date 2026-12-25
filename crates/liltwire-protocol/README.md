@@ -40,3 +40,14 @@ For directly nested options the TypeScript SDK wraps each present outer layer. F
 ```sh
 cargo +stable run --locked -p liltwire-protocol --example inspect_schema
 ```
+
+## Historical generator interoperability
+
+The [frozen fixtures](tests/fixtures/f222a39) were produced from `crates/liltwire-protocol/src` at commit `f222a393dbc4c29c4a0fe4953cd2858a2b8dea85`. That revision's `generate` processed [browser_v1.rs](tests/fixtures/browser_v1.rs) and [encounter_v1.rs](tests/fixtures/encounter_v1.rs) with protocol version 1. The unmodified sdk.ts and sdk.rs outputs are stored as browser.ts and encounter.rs respectively. Add a separate directory for each new baseline.
+
+```sh
+cargo +stable test --locked -p liltwire-protocol --test generate historical_rust_sdk_f222a39 -- --ignored
+cargo +stable test --locked -p liltwire-app --test browser historical_browser_sdk_f222a39 -- --ignored
+```
+
+The browser test compiles the old codec using tsc and drives login, push, delayed reply, reconnect and logout over WebSocket in Chrome. The Rust test compiles old route bindings in a separate Cargo project against the current liltwire-app runtime and World. Cache dependencies for its offline build. Released binaries, old Rust runtimes and mobile devices require separate checks.

@@ -60,8 +60,25 @@ fn browser_contract_remains_additive() -> io::Result<()> {
 #[tokio::test]
 #[ignore = "requires Chrome or Chromium and tsc"]
 async fn old_browser_login_push_delayed_reply_and_resume() -> io::Result<()> {
+    exercise_browser(None).await
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome or Chromium and tsc"]
+async fn historical_browser_sdk_f222a39() -> io::Result<()> {
+    exercise_browser(Some(include_str!(
+        "../../liltwire-protocol/tests/fixtures/f222a39/browser.ts"
+    )))
+    .await
+}
+
+async fn exercise_browser(frozen: Option<&str>) -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
-    liltwire_protocol::generate(&baseline(), tmp.path(), 1)?;
+    if let Some(source) = frozen {
+        fs::write(tmp.path().join("sdk.ts"), source)?;
+    } else {
+        liltwire_protocol::generate(&baseline(), tmp.path(), 1)?;
+    }
     let compiled = std::process::Command::new("tsc")
         .current_dir(tmp.path())
         .args([

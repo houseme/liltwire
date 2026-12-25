@@ -40,3 +40,14 @@ cargo +stable test --locked -p liltwire-protocol --test generate -- --ignored
 ```sh
 cargo +stable run --locked -p liltwire-protocol --example inspect_schema
 ```
+
+## 固定历史生成器的互通测试
+
+[历史样本](tests/fixtures/f222a39)使用仓库提交 `f222a393dbc4c29c4a0fe4953cd2858a2b8dea85` 的 `crates/liltwire-protocol/src` 生成。输入分别为 [browser_v1.rs](tests/fixtures/browser_v1.rs) 和 [encounter_v1.rs](tests/fixtures/encounter_v1.rs)，调用该版本的 `generate`，协议号为 1。保留原始输出 sdk.ts 和 sdk.rs，分别命名为 browser.ts 和 encounter.rs。增加新基线时使用独立目录，避免用当前生成器覆盖旧样本。
+
+```sh
+cargo +stable test --locked -p liltwire-protocol --test generate historical_rust_sdk_f222a39 -- --ignored
+cargo +stable test --locked -p liltwire-app --test browser historical_browser_sdk_f222a39 -- --ignored
+```
+
+浏览器用例使用 tsc 编译旧编解码器，通过真实 Chrome 的 WebSocket 验证登录、推送、延迟回复、断线重连和登出。Rust 用例在独立 Cargo 工程中编译旧路由绑定，调用当前 liltwire-app 客户端和 World。Rust 测试需要已缓存的依赖。以上覆盖历史生成器的输出，尚需另行验证原始发行二进制、旧版 Rust 运行时和移动设备。
