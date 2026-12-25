@@ -117,6 +117,8 @@ impl Discovery {
 
 /// A bound service and its diagnostics listener. Call `run_until` to begin serving.
 pub struct Server {
+    #[cfg(feature = "adapters")]
+    capacity_metrics: Option<crate::capacity::CapacityMetrics>,
     listener: TcpListener,
     admin: tokio::net::TcpListener,
     service: Service,
@@ -130,6 +132,13 @@ pub struct Server {
 }
 
 impl Server {
+    /// Add a pre-sampled capacity snapshot to the existing metrics listener.
+    #[cfg(feature = "adapters")]
+    pub fn with_capacity_metrics(mut self, metrics: crate::capacity::CapacityMetrics) -> Self {
+        self.capacity_metrics = Some(metrics);
+        self
+    }
+
     /// The same World serves the client directly with no backend socket.
     pub async fn monolith(config: &AppConfig, world: World) -> io::Result<Self> {
         Self::bind(config, Service::Monolith(world)).await
@@ -340,6 +349,8 @@ impl Server {
         let admin = tokio::net::TcpListener::bind(admin).await?;
         Ok(Self {
             listener,
+            #[cfg(feature = "adapters")]
+            capacity_metrics: None,
             admin,
             service,
             discovery: None,
@@ -428,18 +439,32 @@ impl Server {
                     }
                     && readiness.iter().all(|probe| probe())
             },
-            move || match &stats {
-                Service::Gateway(gateway) => gateway.prometheus(),
-                Service::Monolith(w) | Service::World(w) => {
-                    let s = w.stats();
-                    let mut output = format!(
-                        "liltwire_world_online {}\nliltwire_world_commands_total {}\nliltwire_world_failures_total {}\n\
-                         liltwire_world_panics_total {}\nliltwire_world_timeouts_total {}\n",
-                        s.online, s.calls, s.failures, s.panics, s.timeouts
-                    );
-                    w.append_actor_metrics(&mut output);
-                    output
+            move || {
+                let output = match &stats {
+                    Service::Gateway(gateway) => gateway.prometheus(),
+                    Service::Monolith(w) | Service::World(w) => {
+                        let s = w.stats();
+                        let mut output = format!(
+                            "liltwire_world_online {}\nliltwire_world_commands_total {}\nliltwire_world_failures_total {}\n\
+                         liltwire_world_panics_total {}\nliltwire_world_timeouts_total {}\nliltwire_world_admissions_closed {}\n",
+                            s.online,
+                            s.calls,
+                            s.failures,
+                            s.panics,
+                            s.timeouts,
+                            u8::from(w.admissions_closed())
+                        );
+                        w.append_actor_metrics(&mut output);
+                        output
+                    }
+                };
+                #[cfg(feature = "adapters")]
+                if let Some(metrics) = &self.capacity_metrics {
+                    let mut output = output;
+                    metrics.append_metrics(&mut output);
+                    return output;
                 }
+                output
             },
         );
         let routes_changed = tokio::sync::Notify::new();

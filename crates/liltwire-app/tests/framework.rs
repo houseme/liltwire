@@ -765,3 +765,52 @@ async fn closing_admissions_is_permanent_and_stops_ticket_issue_and_resume() -> 
     assert!(w.start().await.is_err());
     w.stop().await
 }
+
+#[cfg(feature = "adapters")]
+#[tokio::test]
+async fn capacity_metrics_are_served_without_player_labels() -> io::Result<()> {
+    use liltwire_app::{
+        adapters::outbox::OutboxStats, capacity::CapacityMetrics, cluster::DirectoryStats,
+        game::netcode::ViewStats,
+    };
+    let metrics = CapacityMetrics::default();
+    metrics.record(
+        DirectoryStats {
+            revision: 4,
+            rooms: 2,
+            queued: 7,
+            queued_bytes: 80,
+            rejected: 3,
+            minimum_lease: Some(Duration::from_secs(4)),
+        },
+        OutboxStats {
+            pending: 6,
+            dead: 1,
+            oldest_lag: Duration::from_millis(125),
+        },
+        ViewStats {
+            applied: 100,
+            full: 3,
+            resyncs: 5,
+            overflows: 1,
+        },
+        8,
+    );
+    let server = Server::monolith(&config(), world())
+        .await?
+        .with_capacity_metrics(metrics);
+    let addr = server.admin_addr()?;
+    let (stop, runner) = run(server);
+    let body = http(addr, "metrics").await?;
+    for line in [
+        "liltwire_directory_minimum_lease_ms 4000",
+        "liltwire_directory_rejected_total 3",
+        "liltwire_outbox_oldest_ms 125",
+        "liltwire_dead_letter_replays_total 8",
+        "liltwire_view_full_ratio 0.03",
+    ] {
+        assert!(body.lines().any(|s| s == line), "{line}");
+    }
+    stop.send(()).unwrap();
+    runner.await?
+}

@@ -48,6 +48,8 @@
 mod authority;
 #[cfg(feature = "profile")]
 pub mod business;
+#[cfg(feature = "adapters")]
+pub mod capacity;
 #[cfg(feature = "commerce")]
 pub mod commerce;
 #[cfg(all(feature = "ops", feature = "eventbus"))]
