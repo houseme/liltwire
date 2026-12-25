@@ -47,6 +47,18 @@ cargo run --bin play -- 2
 
 使用默认规则且没有其他攻击时，应依次看到 `health=100 -> 99` 和 `health=99 -> 98`。tick 编号随运行时间变化。客户端读取最新状态、发起一次攻击，然后登出。端口冲突时，修改 `game.toml` 中的地址，同步更新探针后重启服务。
 
+## 启用 TLS 与双向认证
+
+默认使用回环明文。将每个进程的环境变量指向独立的 TOML 文件，使用顶层字段。PEM 文件路径相对该 TOML 文件，私钥只读挂载。服务端证书链以叶证书开头。修改后重启进程。
+
+- 服务端 `LILTWIRE_LISTENER_TLS=config/tls/edge.toml`，填写 `cert`、`key` 路径。再加 `client_ca` 即要求客户端证书。
+- 玩家进程 `LILTWIRE_CLIENT_TLS=config/tls/player.toml`，填写 `ca` 和服务端证书中的 `server_name`。启用 mTLS 时同时提供玩家的 `cert` 和 `key`。登录仍需玩家凭据。
+- 管理接口 `LILTWIRE_ADMIN_TLS=config/tls/admin.toml`，填写 `cert`、`key` 和独立的 `client_ca`。上述 HTTP 探针需替换为带运维证书的 HTTPS 探针。
+
+<!-- split -->
+分离部署时，先在 World 进程设置 `LILTWIRE_LISTENER_TLS=config/tls/world.toml`，其中 `client_ca` 信任 Gateway 节点。Gateway 进程同时设置入口 `LILTWIRE_LISTENER_TLS` 和上游 `LILTWIRE_BACKEND_TLS=config/tls/upstream.toml`。上游配置沿用客户端字段，校验 World 的服务名，使用 Gateway 专属证书和私钥。
+
+<!-- end -->
 ## 修改游戏规则
 
 - `src/lib.rs` 定义 `Encounter` 和 `Combat`。客户端发送空的 `Hit` 请求，由服务端从已验证的会话中取得玩家身份。每 50 毫秒结算一次，每位玩家每步最多贡献一次伤害。同一步内的请求都收到本步的最终结果。`Inspect` 读取最新发布的状态。

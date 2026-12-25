@@ -39,6 +39,6 @@ serde.workspace = true
 subtle.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 
 [workspace.dependencies]

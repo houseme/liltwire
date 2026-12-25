@@ -15,6 +15,11 @@ async fn serve() -> std::io::Result<()> {
         }
         None => Server::gateway(&config).await?,
     };
+    let mut server = coop_game::configure_listeners(server)?;
+    if let Some(path) = std::env::var_os("LILTWIRE_BACKEND_TLS") {
+        let client = liltwire_app::gateway::tls::ClientTls::load(path)?.build()?;
+        server = server.with_backend_tls(client)?;
+    }
     tracing::info!(
         "gateway={} admin={}",
         server.local_addr()?,

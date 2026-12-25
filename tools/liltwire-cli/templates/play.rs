@@ -20,7 +20,17 @@ async fn main() -> io::Result<()> {
             ));
         }
     };
-    let stream = Tcp::connect(config.listen, TcpConfig::plain()).await?;
+    let stream = match std::env::var_os("LILTWIRE_CLIENT_TLS") {
+        Some(path) => {
+            let tls = liltwire_app::gateway::tls::ClientTls::load(path)?.build()?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tls.connect(config.listen, TcpConfig::plain()),
+            )
+            .await??
+        }
+        None => Tcp::connect(config.listen, TcpConfig::plain()).await?,
+    };
     let mut client = Client::login(stream, credential).await?;
     let before = client.call::<Inspect>(()).await?;
     let after = client.call::<Hit>(()).await?;

@@ -22,7 +22,10 @@ liltwire table inspect INPUT
 liltwire table export INPUT OUTPUT.xlsx|OUTPUT.csv [--sheet NAME]
 liltwire table get INPUT SHEET KEY_COLUMN KEY COLUMN";
 const COMMON: &[(&str, &str)] = &[
-    (".gitignore", "/target\n/config/players.key\n"),
+    (
+        ".gitignore",
+        "/target\n/config/players.key\n/config/tls/\n*.pem\n*.key\n",
+    ),
     ("game.toml", include_str!("../templates/game.toml")),
     ("rules.toml", include_str!("../templates/rules.toml")),
     ("src/lib.rs", include_str!("../templates/lib.rs")),

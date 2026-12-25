@@ -54,6 +54,9 @@ fn both_guides_match_the_preview_and_the_generated_server_set() {
             let text = fs::read_to_string(path).unwrap();
             assert!(text.contains(&format!("]({alternate})")));
             assert!(!text.contains("__START__") && !text.contains("<!--"));
+            assert!(text.contains("LILTWIRE_LISTENER_TLS") && text.contains("LILTWIRE_CLIENT_TLS"));
+            assert!(text.contains("LILTWIRE_ADMIN_TLS"));
+            assert_eq!(text.contains("LILTWIRE_BACKEND_TLS"), mode != "monolith");
             for name in ["monolith", "world", "gateway", "play"] {
                 assert_eq!(
                     text.contains(&format!("cargo run --bin {name}")),
@@ -109,6 +112,16 @@ fn project_modes_include_only_requested_servers_and_fresh_local_credentials() {
             );
         }
         let key = project.join("config/players.key");
+        let ignored = fs::read_to_string(project.join(".gitignore")).unwrap();
+        assert!(ignored.contains("*.pem") && ignored.contains("*.key"));
+        let player = fs::read_to_string(project.join("src/bin/play.rs")).unwrap();
+        assert!(player.contains("LILTWIRE_CLIENT_TLS"));
+        let lib = fs::read_to_string(project.join("src/lib.rs")).unwrap();
+        assert!(lib.contains("LILTWIRE_LISTENER_TLS") && lib.contains("LILTWIRE_ADMIN_TLS"));
+        if mode != "monolith" {
+            let gateway = fs::read_to_string(project.join("src/bin/gateway.rs")).unwrap();
+            assert!(gateway.contains("LILTWIRE_BACKEND_TLS"));
+        }
         let bytes = fs::read(&key).unwrap();
         assert!(
             bytes.len() == 64 && bytes[..32] != bytes[32..] && previous.as_ref() != Some(&bytes)

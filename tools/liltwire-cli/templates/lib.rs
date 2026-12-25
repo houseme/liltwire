@@ -166,6 +166,18 @@ fn new_encounter(rules: ConfigReader<Rules>) -> Encounter {
     }
 }
 
+/// Configure this process's listener and independent diagnostics identity.
+pub fn configure_listeners(mut server: Server) -> io::Result<Server> {
+    use liltwire_app::gateway::tls::ServerTls;
+    if let Some(path) = std::env::var_os("LILTWIRE_LISTENER_TLS") {
+        server = server.with_tls(&ServerTls::load(path)?)?;
+    }
+    if let Some(path) = std::env::var_os("LILTWIRE_ADMIN_TLS") {
+        server = server.with_admin_tls(&ServerTls::load(path)?)?;
+    }
+    Ok(server)
+}
+
 /// Run the room with direct clients or as a World behind the split gateway.
 pub async fn run(monolith: bool) -> io::Result<()> {
     let config = AppConfig::load("game.toml")?;
@@ -177,6 +189,7 @@ pub async fn run(monolith: bool) -> io::Result<()> {
     } else {
         Server::world(&config, world).await?
     };
+    let server = configure_listeners(server)?;
     tracing::info!(
         "listening={} admin={}",
         server.local_addr()?,

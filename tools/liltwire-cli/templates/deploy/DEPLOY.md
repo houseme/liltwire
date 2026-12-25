@@ -2,6 +2,17 @@
 
 此示例仅用于本机验证。所有游戏连接和管理接口都绑定回环地址，不发布端口。monolith 使用单容器。split 和 all 使用同一网络命名空间里的 World 与 Gateway。每个实例各自持有内存中的一局，请保持单副本。修改 game.toml 端口时同步调整探针。
 
+## TLS 挂载与探针
+
+默认清单使用明文回环。按生成工程根目录的 `README.zh-CN.md` 为各进程设置证书配置路径，将 TOML 和 PEM 文件单独只读挂载至运行容器。只向 World 提供自己的服务端私钥，只向 Gateway 提供入口私钥和访问上游的客户端私钥。不要将证书目录加入构建上下文。配置 `LILTWIRE_ADMIN_TLS` 后，原 HTTP 探针会失败。改用容器内可读取运维证书的命令，证书服务名、端口和文件名需与当前实例一致。
+
+```sh
+curl --fail --silent --show-error --max-time 3 \
+  --resolve admin.example.test:17001:127.0.0.1 \
+  --cacert /run/tls/admin-ca.pem --cert /run/tls/operator.pem --key /run/tls/operator.key \
+  https://admin.example.test:17001/readyz
+```
+
 ## 构建
 
 在生成的游戏项目根目录执行。将 LILTWIRE_ROOT 设置为包含 crates 和 tools 的框架仓库根目录。先运行测试生成 Cargo.lock。Docker 构建需要 BuildKit、支持 COPY --parents 的 [Dockerfile 1.20](https://docs.docker.com/reference/dockerfile/#copy---parents) 和公网依赖下载能力。

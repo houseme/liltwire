@@ -47,6 +47,18 @@ cargo run --bin play -- 2
 
 With the default rules and no other attacks, expect `health=100 -> 99` and `health=99 -> 98`. Tick numbers vary. The client inspects the latest score, requests one attack and logs out. If a port is busy, adjust the addresses in `game.toml` and update the probes before restarting.
 
+## TLS and mutual authentication
+
+The default uses plain loopback. Set each variable per process to a standalone TOML file with top-level fields. PEM paths resolve against that file. Mount private keys read-only, put the leaf first in certificate chains and restart after changes.
+
+- For listeners set `LILTWIRE_LISTENER_TLS=config/tls/edge.toml` with `cert` and `key` paths. Add `client_ca` to require a client certificate.
+- For players set `LILTWIRE_CLIENT_TLS=config/tls/player.toml` with `ca` and the expected `server_name`. For mTLS provide both player `cert` and `key`. Game credentials are still required.
+- For diagnostics set `LILTWIRE_ADMIN_TLS=config/tls/admin.toml` with `cert`, `key` and a dedicated `client_ca`. Replace the HTTP probe above with an HTTPS probe using an operator certificate.
+
+<!-- split -->
+In split mode first set `LILTWIRE_LISTENER_TLS=config/tls/world.toml` on the World with a `client_ca` trusting Gateway nodes. On the Gateway set both the frontend `LILTWIRE_LISTENER_TLS` and `LILTWIRE_BACKEND_TLS=config/tls/upstream.toml`. Use the client fields for the upstream, verifying the World service name and presenting the Gateway certificate and key.
+
+<!-- end -->
 ## Change the game
 
 - `src/lib.rs` defines `Encounter` and `Combat`. The client sends an empty `Hit` request. The server derives identity from the verified session and applies damage at most once per player per 50 ms tick. All requests in that tick receive the final score. `Inspect` reads the latest published view.
