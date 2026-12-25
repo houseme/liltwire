@@ -702,7 +702,7 @@ impl World {
         }
         if let Err(error) = phase.start(&self.0.app.routes.hooks).await {
             self.close_admissions();
-            self.close_pending_actors().await;
+            self.close_pending_actors().await?;
             return Err(error);
         }
         if self.admissions_closed() {
@@ -755,8 +755,8 @@ impl World {
             peers.accepting = false;
         }
         self.close_admissions();
-        self.close_pending_actors().await;
-        phase.stop(&self.0.app.routes.hooks).await
+        let pending = self.close_pending_actors().await;
+        pending.and(phase.stop(&self.0.app.routes.hooks).await)
     }
 
     /// Look up a registered command name without scanning the route list.

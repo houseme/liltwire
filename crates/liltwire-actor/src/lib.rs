@@ -1,6 +1,10 @@
 //! Local actors for message-driven services. Each task owns one state machine,
 //! with bounded FIFO admission and at most one handler in progress.
 //!
+//! The optional `tellus` feature also hosts native Tellus trees. Use
+//! `prepare_tellus` for synchronous roots and the native child, timer and
+//! watch APIs. The native tree stops between messages without draining.
+//!
 //! ```
 //! use liltwire_actor::{Actor, ActorConfig, Status, spawn};
 //! use std::{io, time::Duration};
@@ -30,6 +34,10 @@
 //! effects. A failed or timed-out call can have committed before losing its reply.
 
 use futures_util::FutureExt;
+#[cfg(feature = "tellus")]
+mod native;
+#[cfg(feature = "tellus")]
+pub use native::{TellusRef, prepare_tellus};
 use std::{
     io,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -39,6 +47,8 @@ use std::{
     },
     time::Duration,
 };
+#[cfg(feature = "tellus")]
+pub use tellus;
 use tokio::{
     sync::{Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
@@ -136,7 +146,7 @@ pub enum ActorError {
     InvalidTimeout,
     /// The reply deadline elapsed. A started handler may still finish.
     Timeout,
-    /// The owner failed after admission. Reconcile any side effects.
+    /// No reply can arrive after admission. Reconcile any side effects.
     Failed,
 }
 
@@ -172,6 +182,7 @@ pub struct Stats {
 
 struct Shared {
     status: watch::Sender<Status>,
+    tellus: bool,
     queued: AtomicUsize,
     in_flight: AtomicBool,
     completed: AtomicU64,
@@ -189,6 +200,28 @@ struct Shared {
 pub struct Monitor(Arc<Shared>);
 
 impl Monitor {
+    fn new(tellus: bool) -> Self {
+        Self(Arc::new(Shared {
+            status: watch::Sender::new(Status::Pending),
+            tellus,
+            queued: AtomicUsize::new(0),
+            in_flight: AtomicBool::new(false),
+            completed: AtomicU64::new(0),
+            full: AtomicU64::new(0),
+            discarded: AtomicU64::new(0),
+            ask_timeouts: AtomicU64::new(0),
+            handler_timeouts: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
+            restarts: AtomicU64::new(0),
+        }))
+    }
+
+    /// True for a native Tellus root. Its internal queue depth, discards,
+    /// handler deadlines and child restart counts are not available here.
+    pub fn is_tellus(&self) -> bool {
+        self.0.tellus
+    }
+
     /// Current lifecycle state.
     pub fn status(&self) -> Status {
         *self.0.status.borrow()
@@ -306,8 +339,8 @@ impl<A: Actor> ActorRef<A> {
 
 type Launch = Box<dyn FnOnce() -> io::Result<JoinHandle<()>> + Send>;
 
-/// Unique lifecycle owner. Retain until joined. Dropping a running owner
-/// requests task abortion, which can lose accepted work.
+/// Unique lifecycle owner. Retain until joined. Dropping it aborts the async
+/// task or requests a native Tellus stop, which can lose accepted work.
 pub struct ActorHandle {
     launch: Option<Launch>,
     task: Option<JoinHandle<()>>,
@@ -315,11 +348,39 @@ pub struct ActorHandle {
 }
 
 impl ActorHandle {
-    /// Run the synchronous factory once inside a Tokio runtime with time enabled.
+    /// Launch once inside a Tokio runtime with time enabled. For native
+    /// Tellus roots use [Self::start_ready] to await initialization.
     pub fn start(&mut self) -> io::Result<()> {
         tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
         let launch = self.launch.take().ok_or(io::ErrorKind::AlreadyExists)?;
         self.task = Some(launch()?);
+        Ok(())
+    }
+
+    /// Launch and wait for initialization. Cancelling the wait requests shutdown.
+    pub async fn start_ready(&mut self) -> io::Result<()> {
+        self.start()?;
+        if !self.monitor.is_tellus() {
+            return Ok(());
+        }
+        struct Starting<'a>(Option<&'a mut ActorHandle>);
+        impl Drop for Starting<'_> {
+            fn drop(&mut self) {
+                if let Some(owner) = self.0.take() {
+                    owner.shutdown();
+                }
+            }
+        }
+        let mut changes = self.monitor.0.status.subscribe();
+        let mut guard = Starting(Some(self));
+        let status = *changes
+            .wait_for(|s| *s != Status::Pending)
+            .await
+            .expect("owner holds the sender");
+        if status != Status::Running {
+            return Err(io::Error::other("actor failed to initialize"));
+        }
+        guard.0 = None;
         Ok(())
     }
 
@@ -330,7 +391,7 @@ impl ActorHandle {
             self.monitor.0.status.send_replace(Status::Stopped);
         } else {
             self.monitor.0.status.send_if_modified(|s| {
-                if matches!(s, Status::Running | Status::Restarting) {
+                if matches!(s, Status::Pending | Status::Running | Status::Restarting) {
                     *s = Status::Draining;
                     return true;
                 }
@@ -340,10 +401,14 @@ impl ActorHandle {
     }
 
     /// Seal admission and request cancellation, even with work outstanding.
+    /// Tellus can only stop between callbacks. Its supervisor must stay alive
+    /// until the native root and its children have actually terminated.
     /// Await [Self::join] before handing off ownership or closing dependencies.
     pub fn abort(&mut self) {
         self.shutdown();
-        if let Some(task) = &self.task {
+        if !self.monitor.is_tellus()
+            && let Some(task) = &self.task
+        {
             task.abort();
         }
     }
@@ -390,19 +455,8 @@ pub fn prepare<A: Actor>(
             "invalid actor limits",
         ));
     }
-    let (status, changes) = watch::channel(Status::Pending);
-    let monitor = Monitor(Arc::new(Shared {
-        status,
-        queued: AtomicUsize::new(0),
-        in_flight: AtomicBool::new(false),
-        completed: AtomicU64::new(0),
-        full: AtomicU64::new(0),
-        discarded: AtomicU64::new(0),
-        ask_timeouts: AtomicU64::new(0),
-        handler_timeouts: AtomicU64::new(0),
-        failures: AtomicU64::new(0),
-        restarts: AtomicU64::new(0),
-    }));
+    let monitor = Monitor::new(false);
+    let changes = monitor.0.status.subscribe();
     let (tx, queue) = mpsc::channel(config.capacity);
     let address = ActorRef {
         tx,

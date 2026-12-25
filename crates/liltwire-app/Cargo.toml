@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [features]
+tellus = ["liltwire-actor/tellus"]
 profile = ["dep:liltwire-profile"]
 economy = ["dep:liltwire-economy", "profile"]
 matchmaking = ["dep:liltwire-matchmaking"]
@@ -113,3 +114,7 @@ required-features = ["api"]
 [[example]]
 name = "telemetry"
 required-features = ["otlp"]
+
+[[example]]
+name = "tellus_party"
+required-features = ["tellus"]

@@ -27,7 +27,7 @@ pub(super) struct Managed {
 
 impl Lifecycle for Arc<Managed> {
     async fn start(&self) -> io::Result<()> {
-        self.owner.lock().await.start()
+        self.owner.lock().await.start_ready().await
     }
 
     async fn stop(&self) -> io::Result<()> {
@@ -42,7 +42,9 @@ impl Lifecycle for Arc<Managed> {
             ))),
             Err(_) => {
                 owner.abort();
-                owner.join().await;
+                if !self.monitor.is_tellus() {
+                    owner.join().await;
+                }
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("actor {} drain timed out", self.name),
@@ -64,6 +66,38 @@ impl Routes {
         config: ActorConfig,
         init: impl FnMut() -> io::Result<A> + Send + 'static,
     ) -> io::Result<ActorRef<A>> {
+        let (address, owner) = actor::prepare(config, init)?;
+        self.manage(name, address.monitor(), owner)?;
+        Ok(address)
+    }
+
+    /// Register a native Tellus tree as a required World service. The bounded
+    /// root starts with the World and stops on failure. Use the native context
+    /// to configure children. A terminal root exit stops [crate::Server].
+    /// See [Self::actor] for naming rules.
+    #[cfg(feature = "tellus")]
+    pub fn tellus<A>(
+        &mut self,
+        name: &'static str,
+        capacity: usize,
+        root: A,
+    ) -> io::Result<actor::TellusRef<A::Message>>
+    where
+        A: crate::tellus::Actor + Send + 'static,
+        A::State: Send + 'static,
+        A::Message: Send + 'static,
+    {
+        let (address, owner) = actor::prepare_tellus(root, capacity)?;
+        self.manage(name, address.monitor(), owner)?;
+        Ok(address)
+    }
+
+    fn manage(
+        &mut self,
+        name: &'static str,
+        monitor: Monitor,
+        owner: ActorHandle,
+    ) -> io::Result<()> {
         if name.is_empty()
             || name.len() > 64
             || !name
@@ -73,15 +107,14 @@ impl Routes {
         {
             return Err(invalid("invalid or duplicate actor name"));
         }
-        let (address, owner) = actor::prepare(config, init)?;
         let managed = Arc::new(Managed {
             name,
-            monitor: address.monitor(),
+            monitor,
             owner: Mutex::new(owner),
         });
         self.actors.insert(name, managed.clone());
         self.lifecycle(managed);
-        Ok(address)
+        Ok(())
     }
 }
 
@@ -98,12 +131,18 @@ impl World {
 
     // Only started hooks participate in rollback. Retire the remaining
     // prepared mailboxes too, even if another World clone retains the table.
-    pub(super) async fn close_pending_actors(&self) {
+    pub(super) async fn close_pending_actors(&self) -> io::Result<()> {
         for actor in self.0.app.routes.actors.values() {
             if actor.monitor.status() == Status::Pending {
                 actor.owner.lock().await.shutdown();
             }
+            // An interrupted start is outside the completed lifecycle prefix.
+            // Its guard already requested stop. Await the native child barrier.
+            if actor.monitor.is_tellus() && actor.monitor.status() == Status::Draining {
+                timeout(DEADLINE, actor.monitor.terminated()).await?;
+            }
         }
+        Ok(())
     }
 
     /// Started and all required actors running. This does not reserve capacity.
@@ -143,21 +182,25 @@ impl World {
     pub(crate) fn append_actor_metrics(&self, output: &mut String) {
         for (name, actor) in &self.0.app.routes.actors {
             let stats = actor.monitor.stats();
-            for (metric, value) in [
+            let common = [
                 (
                     "ready",
                     u64::from(actor.monitor.status() == Status::Running),
                 ),
-                ("queued", stats.queued as u64),
                 ("in_flight", u64::from(stats.in_flight)),
                 ("completed_total", stats.completed),
                 ("full_total", stats.full),
-                ("discarded_total", stats.discarded),
                 ("ask_timeouts_total", stats.ask_timeouts),
-                ("handler_timeouts_total", stats.handler_timeouts),
                 ("failures_total", stats.failures),
+            ];
+            let local = [
+                ("queued", stats.queued as u64),
+                ("discarded_total", stats.discarded),
+                ("handler_timeouts_total", stats.handler_timeouts),
                 ("restarts_total", stats.restarts),
-            ] {
+            ];
+            let extra = (!actor.monitor.is_tellus()).then_some(local);
+            for (metric, value) in common.into_iter().chain(extra.into_iter().flatten()) {
                 writeln!(
                     output,
                     "liltwire_actor_{metric}{{actor=\"{name}\"}} {value}"

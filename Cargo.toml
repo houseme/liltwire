@@ -120,6 +120,7 @@ subtle = "2.6"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", features = ["full", "visit"] }
 tempfile = "3"
+tellus = { version = "0.6.0", default-features = false }
 tokio = { version = "1.54.2", default-features = false }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
