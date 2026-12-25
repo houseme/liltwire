@@ -143,6 +143,10 @@ impl Shop {
     }
 
     /// Current journal usage, including orders still awaiting delivery.
+    ///
+    /// # Errors
+    ///
+    /// Fails on an unreadable journal or an active count beyond its capacity.
     pub async fn stats(&self) -> io::Result<ShopStats> {
         let j = self.journal().await?;
         let active = j.orders.len();
@@ -156,6 +160,10 @@ impl Shop {
     }
 
     /// Page through terminal orders by exclusive ID. Start each sweep at zero.
+    ///
+    /// # Errors
+    ///
+    /// Requires a page size in 1..=64. Propagates journal read errors.
     pub async fn terminal_orders(&self, after: u64, limit: usize) -> io::Result<Vec<u64>> {
         if !(1..=64).contains(&limit) {
             return Err(InvalidInput.into());
@@ -172,6 +180,11 @@ impl Shop {
     }
 
     /// Return attribution only for a completed retirement.
+    ///
+    /// # Errors
+    ///
+    /// Fails on storage errors or malformed archived data. An active order returns `None` even
+    /// if its archive copy has already been staged.
     pub async fn archive_record(&self, id: u64) -> io::Result<Option<ArchiveRecord>> {
         let j = self.journal().await?;
         if j.orders.contains_key(&id) {
@@ -184,6 +197,12 @@ impl Shop {
     /// Supply a host-authorized operator and trusted Unix time. False means an
     /// earlier writer already retired this order. Retry ambiguous writes with
     /// the same ID. Keep the archive and both indexes for the merchant lifetime.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid attribution, nonterminal orders and conflicting archive data. A failure
+    /// before removal may leave immutable copies and charge bindings. Retry the same order
+    /// without deleting either.
     pub async fn archive(&self, id: u64, operator: u64, at: u64) -> io::Result<bool> {
         if id == 0 || operator == 0 || at == 0 {
             return Err(InvalidInput.into());

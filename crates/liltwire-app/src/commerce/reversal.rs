@@ -173,6 +173,10 @@ impl Shop {
     /// provider reference is permanently bound before recording the case.
     /// This legacy entry point only accepts the original order-keyed variants.
     /// For multiple refunds use [Self::open_reversal_case].
+    ///
+    /// # Errors
+    ///
+    /// Rejects amount-based cases. Other errors follow [`Self::open_reversal_case`].
     pub async fn open_reversal(
         &self,
         actor: OperatorIdentity,
@@ -193,6 +197,12 @@ impl Shop {
     /// provider reference. Never approve using an inferred ID after an error.
     /// Amount refunds before completion wait for delivery or non-delivery reconciliation.
     /// Registration does not interrupt delivery or authorize an automatic debit.
+    ///
+    /// # Errors
+    ///
+    /// Rejects untrusted actors, mismatched payment evidence, inexact conversion and refunds
+    /// above the original total. A provider reference can be reserved before case insertion
+    /// fails. Retry only the original evidence.
     pub async fn open_reversal_case(
         &self,
         actor: OperatorIdentity,
@@ -292,6 +302,11 @@ impl Shop {
     }
 
     /// Read one case for an authorized staff workflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` for an absent case or `InvalidData` when its derived ID differs from
+    /// the journal key.
     pub async fn reversal(&self, id: u64) -> io::Result<ReversalCase> {
         let case = self
             .0
@@ -307,6 +322,11 @@ impl Shop {
 
     /// List every decision for one merchant order, including completed and
     /// manually closed cases. Page by exclusive case ID, not submission time.
+    ///
+    /// # Errors
+    ///
+    /// Requires a positive order below 2^63 and a page size in 1..=64. Invalid case bindings
+    /// fail the scan.
     pub async fn order_reversals(
         &self,
         order: u64,
@@ -323,6 +343,11 @@ impl Shop {
     /// Scan a shard in 0..64 after an exclusive [ReversalCase::case_id] cursor.
     /// Restart each sweep at zero. Reconcile waiting deliveries separately
     /// and retry debits only for Approved entries.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a shard outside 0..64 or a page size outside 1..=64. Propagates storage and case
+    /// integrity errors.
     pub async fn unresolved_reversals(
         &self,
         shard: u8,
@@ -371,6 +396,11 @@ impl Shop {
     /// Move a waiting refund to independent review after fulfillment or close
     /// it without a debit after verified non-delivery. Never posts ledger operations.
     /// Returns false when the case already advanced.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WouldBlock` until delivery finishes or is permanently withheld. Rejects an
+    /// inconsistent ledger outcome and conflicting case metadata.
     pub async fn reconcile_reversal(&self, id: u64, bank: &dyn Economy) -> io::Result<bool> {
         let case = self.reversal(id).await?;
         if case.state != ReversalState::AwaitingFulfillment {
@@ -412,6 +442,11 @@ impl Shop {
     }
 
     /// Approve exactly one recovery against a verified reversal.
+    ///
+    /// # Errors
+    ///
+    /// Rejects self-approval, missing privileges and conflicting decisions. A case awaiting
+    /// fulfillment returns `WouldBlock`.
     pub async fn approve_reversal(
         &self,
         actor: OperatorIdentity,
@@ -425,6 +460,11 @@ impl Shop {
 
     /// Close a submitted or insufficient case after external reconciliation.
     /// An approved, ambiguous debit must first be reconciled by [Self::apply_reversal].
+    ///
+    /// # Errors
+    ///
+    /// Rejects unauthorized or conflicting decisions. Reconcile an ambiguous approved debit
+    /// before attempting closure.
     pub async fn resolve_reversal(
         &self,
         actor: OperatorIdentity,
@@ -501,6 +541,11 @@ impl Shop {
     /// Reconcile the original credit and collect in-game units once. A lost
     /// reply leaves the case Approved. The same request key recovers its
     /// outcome, including a durable refusal when the player already spent units.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unapproved submissions and inconsistent credits. A lost ledger reply can leave
+    /// the case approved. Retry by case ID, including for amount-based refunds.
     pub async fn apply_reversal(&self, id: u64, bank: &dyn Economy) -> io::Result<ReversalState> {
         let case = self.reversal(id).await?;
         match case.state {

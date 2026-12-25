@@ -65,6 +65,11 @@ impl Shop {
     }
 
     /// Read the final dispute decision for a live or archived order.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` for an unknown order and `InvalidData` for malformed release
+    /// evidence. A pending hold has no decision yet.
     pub async fn dispute_decision(&self, id: u64) -> io::Result<Option<DisputeDecision>> {
         match self.status(id).await? {
             OrderStatus::Cleared(d) | OrderStatus::Withheld(d) => Ok(Some(d)),
@@ -87,6 +92,10 @@ impl Shop {
     }
 
     /// List held order IDs after an exclusive cursor. Restart each sweep at zero.
+    ///
+    /// # Errors
+    ///
+    /// Requires a page size in 1..=64. Propagates failures reading the merchant journal.
     pub async fn disputed_orders(&self, after: u64, limit: usize) -> io::Result<Vec<u64>> {
         if !(1..=64).contains(&limit) {
             return Err(InvalidInput.into());
@@ -106,6 +115,12 @@ impl Shop {
     /// Hold a paid, uncredited purchase. Use the original bank and a trusted
     /// ticket. Drain all older writers before enabling this protocol.
     /// AlreadyExists means the hold did not win or a different ticket exists.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unauthorized actors, invalid tickets and timestamps before payment. A
+    /// conflicting hold or an already claimed delivery returns `AlreadyExists`. After a storage
+    /// timeout, inspect the order before reporting a successful hold.
     #[cfg(feature = "ops")]
     pub async fn hold_dispute(
         &self,
@@ -122,6 +137,9 @@ impl Shop {
         if ticket == 0 || at == 0 {
             return Err(InvalidInput.into());
         }
+        // A pre-upgrade writer could have posted a credit without advancing Paid.
+        // Query the bank outside the retryable CAS, then require the same order
+        // image inside it so a concurrent delivery claim always wins its fence.
         let original = self.order(id).await?;
         if at < original.paid_at {
             return Err(InvalidInput.into());
@@ -154,6 +172,12 @@ impl Shop {
     /// Resolve a hold once. The ticket must match and the reviewer must be
     /// independent. Release queues the order for normal recovery. Neither
     /// decision initiates a channel refund, restocks inventory or posts a credit.
+    ///
+    /// # Errors
+    ///
+    /// Requires a different administrator, the original ticket and a decision time at or after
+    /// the hold. A conflicting final decision returns `AlreadyExists`. An identical retry
+    /// returns `false`.
     #[cfg(feature = "ops")]
     pub async fn decide_dispute(
         &self,

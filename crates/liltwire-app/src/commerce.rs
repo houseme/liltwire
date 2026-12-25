@@ -1,6 +1,11 @@
 //! Bounded merchant journal for trusted hosts. Reserve inventory before checkout,
 //! verify callbacks with the provider, then reconcile paid orders by stable ID.
 //! Use one dedicated namespace per merchant and retain all idempotency records.
+//!
+//! The journal selects the winner between a dispute hold and the first credit
+//! attempt. A delivery claim survives cancellation. The ledger, mailbox and
+//! outbox each commit independently, so recovery reuses their stable keys.
+//! Stop legacy workers before deploying writers that persist new order states.
 mod archive;
 mod dispute;
 pub use archive::{ArchiveRecord, ShopStats};
@@ -187,6 +192,11 @@ impl Shop {
 
     /// Set the available quantity for a new catalog revision, excluding all
     /// already held units. An identical revision retry never replenishes stock.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid prices or quantities, stock overflow, a conflicting or older revision, a
+    /// full catalog, or a failed journal update.
     pub async fn publish(&self, product: Product, available: u64) -> io::Result<bool> {
         if product.sku == 0
             || product.revision == 0
@@ -223,6 +233,10 @@ impl Shop {
     }
 
     /// Remaining units excluding reservations.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` for an unknown SKU and propagates journal read failures.
     pub async fn stock(&self, sku: u64) -> io::Result<u64> {
         self.journal()
             .await?
@@ -233,6 +247,12 @@ impl Shop {
     }
 
     /// Atomically hold stock and pin the price and credit amount.
+    ///
+    /// # Errors
+    ///
+    /// Rejects malformed identities, reused order IDs with different terms, stale catalog
+    /// revisions and arithmetic overflow. `WouldBlock` can mean stock exhaustion or write
+    /// contention. Reconcile before retrying with the same order ID.
     pub async fn reserve(&self, p: Purchase) -> io::Result<bool> {
         if p.order == 0
             || p.order >= 1 << 63
@@ -302,6 +322,11 @@ impl Shop {
     }
 
     /// Release inventory only after the provider has permanently closed the checkout.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` for an unknown order and `AlreadyExists` if payment or delivery has
+    /// advanced. Broken stock accounting returns `InvalidData`.
     pub async fn cancel_unpaid(&self, id: u64) -> io::Result<bool> {
         self.update(async |j: &mut Journal| {
             let Some(order) = j.orders.get_mut(&id) else {
@@ -334,6 +359,10 @@ impl Shop {
     }
 
     /// Immutable expectation for the trusted notification verifier.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the active or archived order cannot be read or its provider name is invalid.
     pub async fn expected(&self, id: u64) -> io::Result<ExpectedPayment> {
         let o = self.order(id).await?;
         Ok(ExpectedPayment {
@@ -352,6 +381,11 @@ impl Shop {
     /// payment state and permanent replay binding are one CAS. A retry after
     /// a lost response must still resume fulfillment. Callbacks without a
     /// signed merchant order require a separate trusted purchase binding.
+    ///
+    /// # Errors
+    ///
+    /// Propagates verification failures. A mismatched charge is rejected. On provider or store
+    /// unavailability, check the original order before replaying the notification.
     pub async fn accept_notification(
         &self,
         registry: &PaymentRegistry,
@@ -385,6 +419,11 @@ impl Shop {
     /// Bind an already authenticated, successful transaction. Never deserialize
     /// a client body directly into this call. Use an independently verified
     /// provider lookup to reconcile lost callbacks or replay-store reservations.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid events, conflicting transaction bindings and mismatched payment details.
+    /// Storage failures may leave the outcome unknown.
     pub async fn accept_verified(
         &self,
         provider: &str,
@@ -474,6 +513,11 @@ impl Shop {
     }
 
     /// Read the current durable state and original operation number.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` if neither the active journal nor the immutable archive contains this
+    /// order. A corrupt archive fails validation.
     pub async fn status(&self, id: u64) -> io::Result<OrderStatus> {
         Ok(self.order(id).await?.state)
     }
@@ -481,6 +525,11 @@ impl Shop {
     /// Compare a live or archived order against its original ledger request.
     /// No new payment, posting, receipt mail or event is initiated. An
     /// inconsistent or missing confirmed receipt requires investigation.
+    ///
+    /// # Errors
+    ///
+    /// Propagates lookup failures and rejects a receipt inconsistent with the merchant journal.
+    /// Never infer a missing credit from a failed lookup.
     pub async fn settlement(&self, id: u64, bank: &dyn Economy) -> io::Result<Settlement> {
         let order = self.order(id).await?;
         Self::check_credit(&order, bank).await
@@ -529,6 +578,11 @@ impl Shop {
 
     /// Scan outstanding effects after an exclusive order ID cursor. Repeat
     /// from zero on the next sweep to pick up late notifications.
+    ///
+    /// # Errors
+    ///
+    /// Requires a page size in 1..=64 and a readable journal. Held orders are listed separately
+    /// by [`Self::disputed_orders`].
     pub async fn pending(&self, after: u64, limit: usize) -> io::Result<Vec<u64>> {
         if !(1..=64).contains(&limit) {
             return Err(InvalidInput.into());
@@ -547,6 +601,11 @@ impl Shop {
     /// Reconcile one bounded page in order. Keep individual failures available
     /// for retry while allowing later orders to make progress. Use the final
     /// order ID as the next cursor and restart each sweep at zero.
+    ///
+    /// # Errors
+    ///
+    /// The outer error reports a failed page lookup. Inspect each inner result independently. A
+    /// failed order may already have reached the ledger or mailbox.
     pub async fn recover_pending(
         &self,
         after: u64,
@@ -566,6 +625,12 @@ impl Shop {
     /// Retry credits, receipt mail and delivery notifications with stable keys.
     /// Mail IDs in the upper half of the u64 range belong to this merchant.
     /// Consumers deduplicate by event UUID even after queue acknowledgement.
+    ///
+    /// # Errors
+    ///
+    /// A dispute hold returns `WouldBlock`. Unpaid or permanently withheld orders return
+    /// `PermissionDenied`. An error or cancellation after claiming delivery can leave any
+    /// subsequent effect committed. Retry with the original order and stores.
     pub async fn fulfill(
         &self,
         id: u64,
