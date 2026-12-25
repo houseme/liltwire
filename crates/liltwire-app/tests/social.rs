@@ -1,0 +1,138 @@
+#![cfg(feature = "social")]
+use liltwire_app::{
+    moderation::{ModerationService, Penalty, PenaltyKind, Subject},
+    prelude::Identity,
+    profile::Store,
+    social::{Channel, GroupKind, Social},
+};
+use std::io;
+fn user(n: u64) -> Identity {
+    Identity {
+        account_id: n,
+        user_id: n,
+        region_id: 1,
+        realm_id: 3,
+        generation: 1,
+    }
+}
+async fn setup(store: Store) -> io::Result<()> {
+    let service = Social::new(store, 1, 3)?;
+    let (a, b, c) = (user(1), user(2), user(3));
+    service.request(a, 2).await?;
+    assert!(service.accept(c, 1).await.is_err());
+    service.accept(b, 1).await?;
+    assert_eq!(service.friends(a).await?, [2]);
+    let party = service.create(a, GroupKind::Party, 2).await?;
+    let guild = service.create(a, GroupKind::Guild, 8).await?;
+    assert!(service.join(c, party).await.is_err());
+    for group in [party, guild] {
+        service.invite(a, group, 2).await?;
+        service.join(b, group).await?;
+    }
+    assert_eq!(
+        service
+            .match_request(a, party, 7, &[1, 2])
+            .await?
+            .members
+            .len(),
+        2
+    );
+    assert!(service.match_request(b, party, 7, &[1, 2]).await.is_err());
+    assert!(service.match_request(a, guild, 7, &[1, 2]).await.is_err());
+    let id = service
+        .send(a, Channel::Group(guild), 1, "hello", 10)
+        .await?;
+    assert_eq!(
+        service
+            .send(a, Channel::Group(guild), 1, "hello", 11)
+            .await?,
+        id
+    );
+    assert!(
+        service
+            .send(a, Channel::Group(guild), 1, "other", 11)
+            .await
+            .is_err()
+    );
+    assert!(service.messages(c, 0, 10).await?.is_empty());
+    assert!(service.report(c, id, 2).await.is_err());
+    assert!(service.report(b, id, 2).await?);
+    assert!(!service.report(b, id, 2).await?);
+    assert!(
+        service
+            .friends(Identity { realm_id: 1, ..a })
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+async fn check(store: Store) -> io::Result<()> {
+    let service = Social::new(store.clone(), 1, 3)?;
+    let (a, b) = (user(1), user(2));
+    assert_eq!(service.members(b, 2).await?, [1, 2]);
+    assert_eq!(service.messages(b, 0, 10).await?[0].body, "hello");
+    assert_eq!(service.reports(0, 10).await?.len(), 1);
+    assert!(service.review(1, 8, 5).await?);
+    assert!(!service.review(1, 8, 5).await?);
+    assert!(service.review(1, 9, 3).await.is_err());
+    for seq in 2..=6 {
+        service
+            .send(a, Channel::Direct(2), seq, "direct", 12)
+            .await?;
+    }
+    assert!(
+        service
+            .send(a, Channel::Direct(2), 7, "throttled", 12)
+            .await
+            .is_err()
+    );
+    service.block(b, 1).await?;
+    assert!(service.friends(a).await?.is_empty());
+    assert!(
+        service
+            .send(a, Channel::Direct(2), 7, "blocked", 13)
+            .await
+            .is_err()
+    );
+    assert!(service.messages(b, 0, 10).await?.is_empty());
+    service.leave(a, 1).await?;
+    assert_eq!(service.members(b, 1).await?, [2]);
+    service.unblock(b, 1).await?;
+    let m = ModerationService::new(store);
+    m.apply_penalty(Penalty {
+        id: 1,
+        subject: Subject::Account(1),
+        kind: PenaltyKind::Mute,
+        reason_code: 2,
+        issued_at: 1,
+        expires_at: None,
+        issued_by: 8,
+        incident: 1,
+    })
+    .await?;
+    assert!(
+        service
+            .send(a, Channel::Group(2), 7, "muted", 14)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+#[tokio::test]
+async fn social_rules() -> io::Result<()> {
+    let s = Store::memory();
+    setup(s.clone()).await?;
+    check(s).await
+}
+#[cfg(feature = "fjall")]
+#[tokio::test]
+async fn reopen_groups_and_reports() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let open = async || {
+        liltwire_app::storage::Database::fjall(tmp.path(), "social", Default::default())
+            .await
+            .map(Store::database)
+    };
+    setup(open().await?).await?;
+    check(open().await?).await
+}

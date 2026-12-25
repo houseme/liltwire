@@ -9,6 +9,7 @@ publish = false
 
 [features]
 commerce = ["providers","mailbox","eventbus"]
+social = ["moderation","matchmaking"]
 tellus = ["liltwire-actor/tellus"]
 profile = ["dep:liltwire-profile"]
 economy = ["dep:liltwire-economy", "profile"]
@@ -121,3 +122,7 @@ required-features = ["otlp"]
 [[example]]
 name = "tellus_party"
 required-features = ["tellus"]
+
+[[example]]
+name = "live_services"
+required-features = ["social", "commerce", "leaderboard"]

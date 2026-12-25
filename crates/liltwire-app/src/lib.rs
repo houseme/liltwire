@@ -52,6 +52,8 @@ pub mod business;
 pub mod commerce;
 #[cfg(all(feature = "ops", feature = "eventbus"))]
 pub mod repair;
+#[cfg(feature = "social")]
+pub mod social;
 pub use authority::Authority;
 #[cfg(feature = "analytics")]
 pub use liltwire_analytics as analytics;
