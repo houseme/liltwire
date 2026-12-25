@@ -39,6 +39,20 @@ fn select(pg: bool) -> &'static str {
     }
 }
 
+impl PurchaseCredit {
+    pub(super) fn bindings(&self) -> io::Result<[String; 3]> {
+        let key = |kind: &str, value: &str| -> io::Result<String> {
+            let bytes = encode(&(&self.provider, value))?;
+            Ok(format!("pay:{kind}:v1:{}", blake3::hash(&bytes)))
+        };
+        Ok([
+            format!("pay:order:v1:{}", self.order),
+            key("transaction", &self.transaction)?,
+            key("notice", &self.notification)?,
+        ])
+    }
+}
+
 impl SqlBank {
     /// Reuse a PostgreSQL primary connection pool.
     #[cfg(feature = "postgres")]
@@ -74,7 +88,7 @@ impl SqlBank {
             Ok(())
         })
     }
-    async fn read(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+    pub(super) async fn read_index(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
         with_driver!(self, pool, pg, _append, {
             sqlx::query_scalar(select(pg))
                 .bind(key)
@@ -89,7 +103,7 @@ impl SqlBank {
             return Err(ErrorKind::InvalidInput.into());
         }
         Ok(self
-            .read(&account_key(player, asset))
+            .read_index(&account_key(player, asset))
             .await?
             .as_deref()
             .map(decode)
@@ -98,7 +112,7 @@ impl SqlBank {
     }
     /// Fetch the journal entry for a ledger sequence.
     pub async fn order(&self, id: u64) -> io::Result<Option<TransferOrder>> {
-        self.read(&format!("econ:log:{id}"))
+        self.read_index(&format!("econ:log:{id}"))
             .await?
             .as_deref()
             .map(decode)
@@ -107,6 +121,36 @@ impl SqlBank {
 
     /// Atomically publish balances, journal, request index and any fulfillment.
     pub async fn apply(&self, request: Request) -> io::Result<Receipt> {
+        self.post(request, None).await
+    }
+
+    /// Reconcile a paid merchant order after a lost SQL commit response.
+    /// Returns None if this bank has no committed payment binding for it.
+    pub async fn purchase_receipt(&self, order: u64) -> io::Result<Option<Receipt>> {
+        if order == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let Some(row) = self.read_index(&format!("pay:order:v1:{order}")).await? else {
+            return Ok(None);
+        };
+        let id = decode::<u64>(&row)?;
+        let posting = self.order(id).await?.ok_or(ErrorKind::InvalidData)?;
+        if posting.operation_id != id
+            || posting.request.request_id != format!("shop:{order}")
+            || posting.request.action != Action::Credit
+            || posting.request.reason != "purchase"
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        posting.receipt().map(Some)
+    }
+
+    pub(super) async fn post_purchase(&self, payment: &PurchaseCredit) -> io::Result<Receipt> {
+        self.post(payment.request()?, Some(payment.bindings()?))
+            .await
+    }
+
+    async fn post(&self, request: Request, bindings: Option<[String; 3]>) -> io::Result<Receipt> {
         request.validate()?;
         with_driver!(self, pool, pg, append, {
             let mut tx = pool.begin().await.map_err(fail)?;
@@ -122,6 +166,20 @@ impl SqlBank {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(fail)?;
+            // All writers hold the same head lock. A retry must find every
+            // binding on the original posting. A fresh credit needs all vacant.
+            if let Some(keys) = &bindings {
+                for binding in keys {
+                    let found: Option<Vec<u8>> = sqlx::query_scalar(get)
+                        .bind(binding)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(fail)?;
+                    if found != previous {
+                        return Err(ErrorKind::AlreadyExists.into());
+                    }
+                }
+            }
             if let Some(bytes) = previous {
                 let id: u64 = decode(&bytes)?;
                 let log: Vec<u8> = sqlx::query_scalar(get)
@@ -177,6 +235,19 @@ impl SqlBank {
             } else {
                 "INSERT INTO liltwire_economy(k,v) VALUES(?,?)"
             };
+            if let Some(keys) = bindings {
+                // A business rejection cannot consume the payment. Keep the
+                // merchant intent pending for reconciliation.
+                order.receipt()?;
+                for binding in keys {
+                    sqlx::query(insert)
+                        .bind(binding)
+                        .bind(encode(&id)?)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(fail)?;
+                }
+            }
             for (k, v) in [
                 (key, encode(&id)?),
                 (format!("econ:log:{id}"), encode(&order)?),

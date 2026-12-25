@@ -121,9 +121,68 @@ impl std::fmt::Debug for Receipt {
     }
 }
 
+/// Settlement instruction derived from an already verified, durable merchant
+/// order. Never accept these parameters from a player or an unsigned callback.
+/// Use one merchant per bank namespace. Keep identifiers out of logs.
+#[derive(Clone)]
+pub struct PurchaseCredit {
+    /// Stable merchant order number.
+    pub order: u64,
+    /// Authorized recipient.
+    pub player: Player,
+    /// Currency catalog entry frozen at reservation.
+    pub currency: CurrencyId,
+    /// Total in-game units, independent of the amount charged.
+    pub units: u64,
+    /// Trusted channel identifier.
+    pub provider: String,
+    /// Verified charge identifier within the channel.
+    pub transaction: String,
+    /// First verified notification for this charge.
+    pub notification: String,
+}
+
+impl PurchaseCredit {
+    fn request(&self) -> io::Result<Request> {
+        if self.order == 0
+            || self.provider.len() > 64
+            || [&self.provider, &self.transaction, &self.notification]
+                .iter()
+                .any(|s| s.trim().is_empty() || s.len() > 512)
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let request = Request::currency(
+            self.player,
+            self.currency,
+            Action::Credit,
+            self.units,
+            &format!("shop:{}", self.order),
+            "purchase",
+        );
+        request.validate()?;
+        Ok(request)
+    }
+}
+
 /// Trusted server operations. Keep request IDs stable across all retries.
 #[async_trait]
 pub trait Economy: Send + Sync {
+    /// Credit once by merchant order. The default requires the merchant
+    /// journal to enforce channel uniqueness. SqlBank additionally commits
+    /// the order and channel bindings with the credit and outbox in one transaction.
+    async fn credit_purchase(&self, payment: &PurchaseCredit) -> io::Result<Receipt> {
+        let request = payment.request()?;
+        self.credit(
+            payment.player,
+            payment.currency,
+            payment.units,
+            &request.request_id,
+            &request.reason,
+        )
+        .await
+    }
+
     /// Add currency once per stable request ID.
     async fn credit(
         &self,
@@ -156,6 +215,23 @@ pub trait Economy: Send + Sync {
     async fn balance(&self, player: Player, currency: CurrencyId) -> io::Result<u64>;
     /// Look up a known operation number, returning its original outcome.
     async fn reconcile(&self, operation_id: u64) -> io::Result<Option<Receipt>>;
+
+    /// Resolve a lost operation number by the exact original business request.
+    /// Never posts a new request. Backends without a persistent request index
+    /// must return Unsupported, not an apparent missing payment.
+    async fn lookup_request(&self, _request: &Request) -> io::Result<Option<(u64, TransferState)>> {
+        Err(ErrorKind::Unsupported.into())
+    }
+
+    /// Check an original purchase without crediting it. KV relies on the
+    /// merchant's channel bindings. SQL additionally verifies all three
+    /// immutable payment indexes against the request's ledger operation.
+    async fn lookup_purchase(
+        &self,
+        payment: &PurchaseCredit,
+    ) -> io::Result<Option<(u64, TransferState)>> {
+        self.lookup_request(&payment.request()?).await
+    }
 }
 
 /// Single-key CAS ledger. Clone the handle to share one authority.
@@ -210,6 +286,11 @@ impl Request {
 }
 
 impl Bank {
+    async fn read_index(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        self.recover().await?;
+        self.store.get(key).await
+    }
+
     /// Create an isolated process-local bank.
     pub fn memory() -> Self {
         Self::new(Store::memory())
@@ -297,9 +378,10 @@ impl Bank {
 }
 
 macro_rules! impl_economy {
-    ($bank:ty) => {
+    ($bank:ty $(, $purchase:item)*) => {
         #[async_trait]
         impl Economy for $bank {
+            $($purchase)*
             async fn credit(
                 &self,
                 p: Player,
@@ -340,9 +422,41 @@ macro_rules! impl_economy {
             async fn reconcile(&self, id: u64) -> io::Result<Option<Receipt>> {
                 self.order(id).await?.map(|o| o.receipt()).transpose()
             }
+            async fn lookup_request(&self, request: &Request) -> io::Result<Option<(u64,TransferState)>> {
+                request.validate()?;
+                let Some(row) = self.read_index(&request.key()).await? else { return Ok(None) };
+                let id: u64 = storage::decode(&row)?;
+                let order = self.order(id).await?.ok_or(ErrorKind::InvalidData)?;
+                if id == 0 || order.operation_id != id {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                if order.request != *request {
+                    return Err(ErrorKind::AlreadyExists.into());
+                }
+                Ok(Some((id, order.state)))
+            }
         }
     };
 }
 impl_economy!(Bank);
 #[cfg(any(feature = "postgres", feature = "mysql"))]
-impl_economy!(SqlBank);
+impl_economy!(
+    SqlBank,
+    async fn credit_purchase(&self, payment: &PurchaseCredit) -> io::Result<Receipt> {
+        self.post_purchase(payment).await
+    },
+    async fn lookup_purchase(
+        &self,
+        payment: &PurchaseCredit,
+    ) -> io::Result<Option<(u64, TransferState)>> {
+        let posting = self.lookup_request(&payment.request()?).await?;
+        for key in payment.bindings()? {
+            let index = self.read_index(&key).await?;
+            let bound = index.as_deref().map(storage::decode::<u64>).transpose()?;
+            if bound != posting.map(|p| p.0) {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+        }
+        Ok(posting)
+    }
+);

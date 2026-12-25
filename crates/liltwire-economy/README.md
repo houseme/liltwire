@@ -25,6 +25,18 @@ cargo +stable test --locked -p liltwire-economy --features mysql --test sql -- -
 
 Share one Bank per namespace and clone the handle. Clones queue local writes asynchronously to avoid redundant races on the journal head. Independent handles and processes still coordinate through storage CAS. Slow storage can delay queued requests, so bound host concurrency and apply an end-to-end deadline. Reconcile cancellations with the original request ID. SqlBank continues to use native transactions.
 
+## Recovering an operation number
+
+Use `Economy::lookup_request` to compare the complete request with its immutable posting. Conflicting parameters return `AlreadyExists`. KV reads can complete a previously reserved journal plan. No new request is posted. Custom backends without an index should return `Unsupported`.
+
+For purchases use `lookup_purchase`. Native SQL verifies all three payment bindings. Retain these indexes after merchant archival. Reserve `shop:reversal:{order}` for [reviewed in-game debits](../../docs/en/production-readiness.md#order-archival-and-reversals).
+
+## Payment settlement
+
+Use `Economy::credit_purchase` only after the trusted merchant service has verified the original order and a successful charge. Isolate merchants by bank namespace and reserve the `shop:{order}` request key. Native SQL commits the merchant order, channel transaction and first notification indexes together with balances, the journal and the `economy.fulfilled` outbox entry. Identical retries return the original receipt. Conflicts return `AlreadyExists`. Reconcile uncertain commits with `SqlBank::purchase_receipt`.
+
+Merchant state, mail and `shop.delivered` use [separate recovery steps](../../docs/en/production-readiness.md#payment-settlement). KV banks rely on the merchant journal for channel uniqueness. Existing SQL credits made outside this API have no payment bindings. Reconcile them before switching. Use a separate empty database for each run of `cargo +stable test --locked -p liltwire-economy --features postgres --test payment_atomic -- --ignored --exact postgres`. For MySQL change both backend names.
+
 ## Local example
 
 [Replay a transfer](examples/trade.rs) · [Testing and load guide](../../docs/en/user-guide.md)
