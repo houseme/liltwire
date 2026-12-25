@@ -11,12 +11,13 @@ workspace = true
 
 [features]
 default = []
-fjall = ["dep:liltwire-storage", "liltwire-storage/fjall"]
-postgres = ["dep:liltwire-storage", "liltwire-storage/postgres"]
-mysql = ["dep:liltwire-storage", "liltwire-storage/mysql"]
-redis = ["dep:liltwire-storage", "liltwire-storage/redis"]
+fjall = ["dep:liltwire-storage", "liltwire-storage/fjall", "liltwire-profile/fjall"]
+postgres = ["dep:liltwire-storage", "liltwire-storage/postgres", "liltwire-profile/postgres"]
+mysql = ["dep:liltwire-storage", "liltwire-storage/mysql", "liltwire-profile/mysql"]
+redis = ["dep:liltwire-storage", "liltwire-storage/redis", "liltwire-profile/redis"]
 
 [dependencies]
+liltwire-profile.workspace = true
 liltwire-game.workspace = true
 liltwire-cluster.workspace = true
 liltwire-storage = { workspace = true, optional = true }

@@ -2219,6 +2219,7 @@ dependencies = [
  "liltwire",
  "liltwire-cluster",
  "liltwire-game",
+ "liltwire-profile",
  "liltwire-storage",
  "postcard",
  "serde",

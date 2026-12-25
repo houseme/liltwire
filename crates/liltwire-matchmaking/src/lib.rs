@@ -1,6 +1,8 @@
 //! One matchmaker per region and realm. Lobby owns capacity and membership,
 //! the matchmaker indexes its tickets as indivisible, FIFO-ordered parties.
+mod durable;
 mod policy;
+pub use durable::DurableQueue;
 mod rating;
 use liltwire_cluster::{Client, Owner};
 use liltwire_game::lobby::Lobby;
@@ -16,6 +18,7 @@ use tokio::time::Instant;
 /// Region, realm and player number from trusted membership.
 pub type Player = (u32, u32, u64);
 /// An indivisible party joining one queue.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MatchRequest {
     /// Nonzero game mode shared by every member.
     pub mode: u32,
@@ -31,7 +34,7 @@ struct Party {
 }
 
 /// A committed roster awaiting host placement.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MatchResult {
     /// Unique room number supplied by the host.
     pub room: u64,
@@ -224,10 +227,19 @@ impl<R: RatingStore> Matchmaker<R> {
             return Err(ErrorKind::InvalidInput.into());
         }
         self.purge();
+        self.select(mode, global_room, None)
+    }
+
+    fn select(
+        &mut self,
+        mode: u32,
+        global_room: u64,
+        waited: Option<u32>,
+    ) -> io::Result<Option<MatchResult>> {
         let Some(anchor) = self.parties.iter().find(|p| p.request.mode == mode) else {
             return Ok(None);
         };
-        let elapsed = anchor.joined.elapsed().as_secs() as u32;
+        let elapsed = waited.unwrap_or_else(|| anchor.joined.elapsed().as_secs() as u32);
         let relaxed = elapsed >= self.policy.relax_seconds;
         let capacity = self.policy.positions.len();
         let mut occupied = 0u128;

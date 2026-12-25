@@ -36,3 +36,9 @@ Removing a selected prefix costs only the number of parties seated. Sparse selec
 ```sh
 cargo +stable run --locked -p liltwire-matchmaking --example party
 ```
+
+## Recoverable queue
+
+[DurableQueue](src/durable.rs) pins party membership, ratings, expiry and match intents in a shared Store. Use trusted Unix seconds, monotonically increasing ticket IDs and uniquely reserved room numbers. All replicas must use the same policy and capacities. Upgrade policy only after draining. Waiting capacity plus all room seats is capped at 32,768.
+
+Retry `poll` with the original room number. On restart enumerate `intents` and call `place` to inspect before allocation. Serialize placement and release, recover expired owners and only `close` after authoritative release. See the [Fjall reopen test](tests/matchmaking.rs).

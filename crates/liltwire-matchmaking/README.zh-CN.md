@@ -36,3 +36,9 @@ cargo +stable test --locked -p liltwire-matchmaking --features fjall
 ```sh
 cargo +stable run --locked -p liltwire-matchmaking --example party
 ```
+
+## 可恢复匹配
+
+[DurableQueue](src/durable.rs) 在同一 `Store` 中保存整队票据、准入分数、过期时间与成局名单。使用可信 Unix 秒，禁止时钟回退。每个区域和区服的票据号、全局房间号分别单调递增。使用同一套策略与容量重开，等所有票据和房间排空后再升级策略版本。等待上限和全部房间席位之和最多 32,768。
+
+`poll` 原子移除票据并保存成局意图，重试同一房间号返回原名单。重启遍历 `intents` 后调用 `place`，先查归属再分配。宿主需预留唯一房间号并串行化放置与释放，旧房间过期先接管，确认释放后再 `close`。见[Fjall 重开测试](tests/matchmaking.rs)。

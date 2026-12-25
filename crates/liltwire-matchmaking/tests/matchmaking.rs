@@ -254,3 +254,82 @@ async fn party_failure_does_not_steal_an_existing_reservation() -> io::Result<()
     assert_eq!(queue.poll(1, 9)?.unwrap().members, [user(2), user(1)]);
     Ok(())
 }
+
+#[tokio::test]
+async fn durable_queue_reopens_and_reconciles_after_lost_assignment_reply() -> io::Result<()> {
+    use liltwire::{Tcp, TcpConfig};
+    use liltwire_cluster::{Client, Coordinator, Limits};
+    let store = liltwire_profile::Store::memory();
+    let ratings = MemoryRatings::default();
+    let open = || DurableQueue::new(store.clone(), (1, 1), policy(), 2, 4);
+    let q = open()?;
+    q.enqueue(1, request(1, 1), &ratings, 10).await?;
+    assert!(!q.enqueue(1, request(1, 1), &ratings, 10).await?);
+    assert!(q.enqueue(2, request(1, 2), &ratings, 10).await.is_err());
+    open()?.enqueue(2, request(2, 2), &ratings, 10).await?;
+    let a = open()?;
+    let b = open()?;
+    let (one, two) = tokio::try_join!(a.poll(1, 99, 11), b.poll(1, 99, 11))?;
+    assert_eq!(one, two);
+    assert_eq!(one.unwrap().members, [user(1), user(2)]);
+    assert!(open()?.poll(1, 100, 11).await?.is_none());
+    let socket = Tcp::bind("127.0.0.1:0".parse().unwrap(), TcpConfig::plain()).await?;
+    let addr = socket.local_addr()?;
+    let directory = Coordinator::new(Limits::default())?;
+    tokio::spawn(async move { directory.serve_as(socket.accept().await?, 1).await });
+    let mut client = Client::register(Tcp::connect(addr, TcpConfig::plain()).await?, 1, 2).await?;
+    let placed = client.assign(99).await?;
+    assert_eq!(open()?.place(&mut client, 99).await?, placed);
+    client.release(placed).await?;
+    assert!(open()?.place(&mut client, 99).await.is_err());
+    open()?.close(99).await?;
+    assert!(open()?.poll(1, 99, 11).await.is_err());
+    q.enqueue(
+        3,
+        MatchRequest {
+            members: vec![(user(1), 1), (user(2), 2)],
+            mode: 1,
+        },
+        &ratings,
+        12,
+    )
+    .await?;
+    assert!(open()?.poll(1, 101, 18).await?.is_none());
+    assert!(open()?.poll(1, 101, 14).await.is_err());
+    Ok(())
+}
+
+#[cfg(feature = "fjall")]
+#[tokio::test]
+async fn durable_party_and_intent_survive_separate_database_reopens() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let open = async || {
+        let db =
+            liltwire_storage::Database::fjall(dir.path(), "tickets", Default::default()).await?;
+        DurableQueue::new(
+            liltwire_profile::Store::database(db),
+            (1, 1),
+            policy(),
+            1,
+            4,
+        )
+    };
+    open()
+        .await?
+        .enqueue(
+            1,
+            MatchRequest {
+                mode: 1,
+                members: vec![(user(1), 1), (user(2), 2)],
+            },
+            &MemoryRatings::default(),
+            20,
+        )
+        .await?;
+    let first = open().await?.poll(1, 10, 21).await?.unwrap();
+    let q = open().await?;
+    assert_eq!(q.intents().await?, std::slice::from_ref(&first));
+    assert_eq!(q.poll(1, 10, 22).await?, Some(first));
+    assert!(q.poll(1, 11, 23).await?.is_none());
+    Ok(())
+}
