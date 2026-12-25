@@ -2,6 +2,8 @@
 
 [English](../en/contributing.md) · [框架用户指南](user-guide.md) · [实现指南](README.md) · [项目首页](../../README.zh-CN.md)
 
+[开发者指南](developer-guide.md) · [小规格 Spot 实机验证](spot-validation.md)
+
 面向修改框架源码、修复问题、补测试或维护脚手架的贡献者。下面以规则热更新为例，从复现行为走到提交评审。只想增加游戏玩法时，请先看[用户指南](user-guide.md)。
 
 ## 1. 准备工作区

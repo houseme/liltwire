@@ -2,6 +2,8 @@
 
 [中文](../zh/README.md) · [Repository home](../../README.md)
 
+[Developer guide](developer-guide.md) · [Small-instance Spot validation](spot-validation.md)
+
 [Gateway TLS and mutual authentication](gateway-tls.md) · [Release checks, alerts and recovery](operations.md)
 
 [Build a game](user-guide.md) · [Contribute to the framework](contributing.md)

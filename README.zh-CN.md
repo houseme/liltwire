@@ -4,7 +4,7 @@
 
 Liltwire 是面向多人在线游戏的 Rust 服务端框架。在 World 中定义类型化命令，由房间任务统一修改游戏状态，再把每名玩家可见的内容发给对应客户端。开发时可运行单进程服务，之后可将同一套玩法部署为独立的 Gateway 和 World。网络库、房间运行时和集群目录也可单独使用。
 
-[框架用户指南](docs/zh/user-guide.md) · [贡献者开发指南](docs/zh/contributing.md)
+[框架用户指南](docs/zh/user-guide.md) · [贡献者开发指南](docs/zh/contributing.md) · [开发者指南](docs/zh/developer-guide.md) · [小规格 Spot 实机验证](docs/zh/spot-validation.md)
 
 [生产能力与验收清单](docs/zh/production-readiness.md)涵盖模块缺口、共享灰度策略、停服排空、事件重试及各阶段验证。部署前按实际启用的业务核对 P0 条件。
 

@@ -2,6 +2,8 @@
 
 [简体中文](../zh/production-readiness.md) · [Workspace](../../README.md) · [Integration guide](README.md) · [Verification](contributing.md)
 
+[Developer guide](developer-guide.md) · [Small-instance Spot validation](spot-validation.md)
+
 [Gateway TLS and mutual authentication](gateway-tls.md) · [Release checks, alerts and recovery](operations.md)
 
 This review covers 27 library or service packages and the CLI at `8557931` plus the working tree TLS changes. Loopback examples support integration testing. Before a multi-host launch with paying players, verify the applicable P0 items below.

@@ -2,6 +2,8 @@
 
 [English](../en/README.md) · [仓库首页](../../README.zh-CN.md) · [开发路线图](../../ROADMAP.md)
 
+[开发者指南](developer-guide.md) · [小规格 Spot 实机验证](spot-validation.md)
+
 [Gateway TLS 与双向认证实战](gateway-tls.md) · [上线检查、告警与故障恢复](operations.md)
 
 [使用框架开发游戏](user-guide.md) · [参与框架开发](contributing.md)

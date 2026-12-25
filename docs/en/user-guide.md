@@ -2,6 +2,8 @@
 
 [简体中文](../zh/user-guide.md) · [Implementation guide](README.md) · [Contributing](contributing.md)
 
+[Developer guide](developer-guide.md) · [Small-instance Spot validation](spot-validation.md)
+
 [Gateway TLS and mutual authentication](gateway-tls.md) · [Release checks, alerts and recovery](operations.md)
 
 Use this guide to make a game with the framework. You will create a standalone Cargo project, run two players against the same target, change damage while the game is running and add a command. The first match runs locally without a database, gateway cluster or telemetry service.
@@ -113,6 +115,24 @@ Expect `revision=2 stale_write=false` from the profile example. Reload and recom
 2. Scope data to verified region, realm and character IDs. With `api`, mount the same `Arc<Services>` in World and GameApi as in the [cross-channel tests](../../crates/liltwire-app/tests/business.rs). It registers profile, claim and leaderboard routes. Mounting the profile route twice fails.
 3. Provide host session verification, revocation and protected transports before deployment. Use the one-time grant for long-lived connection admission. Initialize shared pools at startup and isolate independent economies by namespace.
 4. Persist results and publication intents outside the simulation tick. Deduplicate on consumption. The [settlement test](../../crates/liltwire-app/tests/settlement.rs) reopens Fjall before and after grants to verify one task reward and one season reward.
+
+### Exercise parties, seasons and purchases
+
+Run this offline integration example at the framework root. It exits on completion and requires no player credentials, payment account or database.
+
+```sh
+cargo +stable run --locked -p liltwire-app --features social,commerce,leaderboard --example live_services
+```
+
+Expect `members=2 partitions=2 settled=1 purchases=1 notifications=1`. The example checks a two-player party, settlement across two partitions and a single notification for one purchase. In-memory state disappears on exit. Integrate services explicitly in your game and choose a backend for persistent data.
+
+| Question | Action and expected result |
+| --- | --- |
+| Are Gateway and World ready? | Check the World on 18001, then the Gateway on 17001 and issue a real attack with play. Use an [operator certificate](gateway-tls.md) for mTLS diagnostics |
+| Payment succeeded but delivery is missing | Keep the order ID and ask authorized staff to reconcile the original receipt. Avoid placing a duplicate order. [Disputed orders](production-readiness.md#disputes-before-delivery) pause automatic delivery |
+| Scoring is temporarily blocked | Rankings remain readable during expansion. Preserve original results and revisions. Retry in order after publication without changing achievement times |
+| Can I report after chat closes? | Report previously received messages by ID during retention. Blocking and leaving groups remain available. Reviews require staff authorization |
+| How do I check a small host? | Prepare binaries on a build host, then verify and run them sequentially using the [Spot procedure](spot-validation.md). Measure concurrency separately |
 
 ## 7. Runnable examples
 

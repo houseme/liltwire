@@ -2,6 +2,8 @@
 
 [简体中文](../zh/contributing.md) · [Framework user guide](user-guide.md) · [Implementation guide](README.md) · [Project home](../../README.md)
 
+[Developer guide](developer-guide.md) · [Small-instance Spot validation](spot-validation.md)
+
 This guide is for contributors changing framework code, fixing bugs, adding tests or maintaining the generator. It follows a rule reload from reproduction to review. To add gameplay to your own project, start with the [user guide](user-guide.md).
 
 ## 1. Prepare a checkout

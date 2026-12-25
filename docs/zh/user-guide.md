@@ -2,6 +2,8 @@
 
 [English](../en/user-guide.md) · [实现指南](README.md) · [贡献指南](contributing.md)
 
+[开发者指南](developer-guide.md) · [小规格 Spot 实机验证](spot-validation.md)
+
 [Gateway TLS 与双向认证实战](gateway-tls.md) · [上线检查、告警与故障恢复](operations.md)
 
 本指南面向用框架开发游戏的人。你将创建一个独立的 Cargo 项目，让两名玩家攻击同一个目标，在线调整伤害，再添加一条自定义命令。完成基本流程只需本机，无需数据库、网关集群或遥测服务。
@@ -115,6 +117,24 @@ cargo +stable test --locked -p liltwire-app --features api,moderation --test bus
 2. 用服务端已校验的区域、区服、角色三元组定位数据。启用 `api` 后，参考[跨通道用例](../../crates/liltwire-app/tests/business.rs)，把同一份 `Arc<Services>` 挂进 World 并传给 GameApi。它已注册档案、领奖和排行榜，不能再单独挂载同一档案路由。
 3. 为部署接入真实 HTTP 会话验证、撤销和受保护的传输。仅将一次性票据用于长连接登录。使用持久化 Store 时，在启动阶段创建共享数据库池，独立经济体使用独立命名空间。
 4. 在 tick 外持久化对局结果和待发意图，消费端按事件去重。参考[重启后恢复结算](../../crates/liltwire-app/tests/settlement.rs)，分别在发奖前后重开 Fjall，核对任务奖励和赛季奖励各生效一次。
+
+### 跑通队伍、赛季和商城
+
+在框架根目录执行一次离线联调。不需要真实玩家凭据、支付账户或数据库。示例会自行退出。
+
+```sh
+cargo +stable run --locked -p liltwire-app --features social,commerce,leaderboard --example live_services
+```
+
+预期输出为 `members=2 partitions=2 settled=1 purchases=1 notifications=1`。它验证两名玩家组队、两个分区完成结算，以及一笔购买只产生一次通知。示例退出后内存状态会消失。自己的游戏需要显式接入服务，并为持久数据选择存储后端。
+
+| 你要确认的问题 | 操作与预期 |
+| --- | --- |
+| 网关和 World 是否可用 | 先查 World 的 18001，再查网关的 17001，最后用 play 发起实际攻击。启用管理端 mTLS 后改用[带运维证书的探针](gateway-tls.md) |
+| 已付款但还未到账 | 保留订单号，交由受权运营人员核对原流水。避免重复下单。争议暂停时不自动补发，见[争议处理](production-readiness.md#支付争议与发货拦截) |
+| 成绩暂时无法提交 | 扩容期间仍可查榜。保存原始结果及修订号，待新分区发布后按顺序重试。不要自行修改达成时间 |
+| 聊天关闭后怎样举报 | 已收到的消息在留存期内仍可按消息号举报。角色仍可屏蔽或退出群组，复核只向授权员工开放 |
+| 如何在小机器上验证 | 先在构建机生成目标程序，按[实机步骤](spot-validation.md)校验并串行执行。用独立压测评估目标在线人数 |
 
 ## 7. 独立示例索引
 

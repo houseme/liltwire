@@ -2,6 +2,8 @@
 
 [English](../en/production-readiness.md) · [项目首页](../../README.zh-CN.md) · [接入指南](README.md) · [验证约定](contributing.md)
 
+[开发者指南](developer-guide.md) · [小规格 Spot 实机验证](spot-validation.md)
+
 [Gateway TLS 与双向认证实战](gateway-tls.md) · [上线检查、告警与故障恢复](operations.md)
 
 本次基于 `8557931` 及工作区 TLS 改动复核，涵盖 27 个库或服务包及一个 CLI。下文区分已有实现、本机验证和上线前仍需完成的演练。未启用的支付或赛季路径可按实际范围验收。

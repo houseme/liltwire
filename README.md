@@ -4,7 +4,7 @@
 
 Liltwire is a Rust framework for multiplayer game servers. Define typed commands in a World, let one room task update the simulation and send each player the state they may see. Start with one process, then run the same game behind a separate Gateway. The networking library, room runtime and cluster directory also work independently.
 
-[Framework user guide](docs/en/user-guide.md) · [Contributor guide](docs/en/contributing.md)
+[Framework user guide](docs/en/user-guide.md) · [Contributor guide](docs/en/contributing.md) · [Developer guide](docs/en/developer-guide.md) · [Small-instance Spot validation](docs/en/spot-validation.md)
 
 Review the [production readiness checklist](docs/en/production-readiness.md) for package gaps, shared rollouts, draining, delivery retries and the P0 checks relevant to your deployment.
 

@@ -21,3 +21,7 @@ docs/
 !/docs/zh/gateway-tls.md
 !/docs/en/operations.md
 !/docs/zh/operations.md
+!/docs/en/developer-guide.md
+!/docs/zh/developer-guide.md
+!/docs/en/spot-validation.md
+!/docs/zh/spot-validation.md
