@@ -209,3 +209,53 @@ async fn toggling_ranked_off_does_not_cancel_an_accepted_result() -> io::Result<
     process(store.clone()).await?;
     process(store).await
 }
+
+#[cfg(feature = "fjall")]
+#[tokio::test]
+async fn partitioned_awards_resume_after_the_first_credit_and_reopen() -> io::Result<()> {
+    use liltwire_app::leaderboard::League;
+    let tmp = tempfile::tempdir()?;
+    let open = async || {
+        let db = liltwire_app::storage::Database::fjall(tmp.path(), "league", Default::default())
+            .await?;
+        let store = Store::database(db);
+        let rules = Season {
+            id: 20,
+            revision: 1,
+            start: 1,
+            end: 10,
+            currency: 7,
+            rewards: vec![30, 10],
+        };
+        let league = League::open(store.clone(), rules, 2, 2, 5).await?;
+        io::Result::Ok((league, Bank::new(store)))
+    };
+    let row = |id| ScoreEntry {
+        player: (1, 1, id),
+        score: id as i64,
+        achieved_at: 8,
+        revision: 1,
+    };
+    {
+        let (league, bank) = open().await?;
+        for id in 1..=4 {
+            assert!(league.submit(row(id), 12).await?);
+        }
+        // Simulate the first reward already having reached the ledger.
+        bank.credit(row(4).player, 7, 30, "league:20:6:0", "league")
+            .await?;
+        assert_eq!(bank.balance(row(3).player, 7).await?, 0);
+    }
+    for _ in 0..2 {
+        let (league, bank) = open().await?;
+        league.settle(6, 15, &bank).await?;
+        assert!(league.settle(7, 16, &bank).await.is_err());
+        assert_eq!(league.state().await?, SeasonState::Settled(6));
+        assert_eq!(league.archive(0).await?, [row(4), row(2)]);
+        assert_eq!(league.archive(1).await?, [row(3), row(1)]);
+        for (id, balance) in [(4, 30), (3, 10), (2, 0), (1, 0)] {
+            assert_eq!(bank.balance(row(id).player, 7).await?, balance);
+        }
+    }
+    Ok(())
+}
