@@ -5,13 +5,33 @@ listen = "127.0.0.1:7000"
 # Bound Ctrl+C shutdown. Omit to wait for clients indefinitely.
 shutdown_timeout_secs = 30
 
+# Optional TLS 1.3 policies. Paths are relative to this file. The sample
+# counter backends speak plain TCP. Use a TLS-enabled World for backend_tls.
+# [tls]
+# cert = "tls/edge.pem"
+# key = "tls/edge.key"
+# client_ca = "tls/player-ca.pem" # omit for server-only TLS
+#
+# [backend_tls]
+# ca = "tls/world-ca.pem"
+# server_name = "world.example.test"
+# cert = "tls/gateway.pem" # omit both cert and key for server-only TLS
+# key = "tls/gateway.key"
+#
+# Requires a top-level metrics address and a dedicated client CA.
+# [admin_tls]
+# cert = "tls/admin.pem"
+# key = "tls/admin.key"
+# client_ca = "tls/operator-ca.pem"
+
 [limits]
 max_sessions = 5000
 # Per-session token buckets. Omit to disable.
 # messages_per_second = 120
 # bytes_per_second = 262144
 
-# Optional loopback listeners. Enable only the entries you need.
+# With [tls], websocket becomes WSS. Omit udp and transports.cert/key.
+# Without [tls], listeners are loopback-only. Enable only what you need.
 # [transports]
 # udp = "127.0.0.1:7010"
 # websocket = "127.0.0.1:7011"

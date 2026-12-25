@@ -1,4 +1,4 @@
-//! Loopback runner for the single-owner gateway. Administrative commands are
+//! TLS or loopback runner for the single-owner gateway. Administrative commands are
 //! read from the operator's stdin. No control socket is exposed to clients.
 
 mod frontends;
@@ -6,8 +6,10 @@ mod metrics;
 use liltwire::{Tcp, TcpConfig};
 use liltwire_gateway::{
     Config, Gateway, GatewayLimits,
+    admin::AdminTls,
     discovery::{CircuitState, Discovery},
     rollout::{Rollout, SplitBy, Variant},
+    tls::{ClientTls, ServerTls},
 };
 use serde::Deserialize;
 use std::{
@@ -27,6 +29,9 @@ struct Settings {
     discovery: Option<Discovery>,
     rollout: Option<Rollout>,
     metrics: Option<SocketAddr>,
+    tls: Option<ServerTls>,
+    backend_tls: Option<ClientTls>,
+    admin_tls: Option<ServerTls>,
     shutdown_timeout_secs: Option<u32>,
     #[serde(default)]
     transports: frontends::Ports,
@@ -40,9 +45,38 @@ fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason.to_owned())
 }
 
-fn load(path: &std::path::Path) -> io::Result<Settings> {
+struct Policies {
+    front: Option<std::sync::Arc<rustls::ServerConfig>>,
+    backend: Option<liltwire::tls::TlsClient>,
+    admin: Option<AdminTls>,
+}
+
+fn load(path: &std::path::Path) -> io::Result<(Settings, Policies)> {
     let data = std::fs::read_to_string(path)?;
-    let file: Settings = toml::from_str(&data).map_err(|e| invalid(&e.to_string()))?;
+    let mut file: Settings = toml::from_str(&data).map_err(|e| invalid(e.message()))?;
+    for profile in [&mut file.tls, &mut file.admin_tls].into_iter().flatten() {
+        profile.resolve_paths(path);
+    }
+    if let Some(client) = &mut file.backend_tls {
+        client.resolve_paths(path);
+    }
+    if file.admin_tls.is_some() && file.metrics.is_none() {
+        return Err(invalid("admin_tls requires a metrics address"));
+    }
+    let policies = Policies {
+        front: file
+            .tls
+            .as_ref()
+            .map(ServerTls::build)
+            .transpose()?
+            .map(std::sync::Arc::new),
+        backend: file
+            .backend_tls
+            .as_ref()
+            .map(ClientTls::build)
+            .transpose()?,
+        admin: file.admin_tls.as_ref().map(AdminTls::new).transpose()?,
+    };
     file.routes.validate()?;
     file.limits.validate()?;
     if let Some(discovery) = &file.discovery {
@@ -58,8 +92,11 @@ fn load(path: &std::path::Path) -> io::Result<Settings> {
     }
     if let Some(addr) = file.metrics
         && (!addr.ip().is_loopback()
-            || addr == file.listen
-            || Some(addr) == file.transports.websocket
+            || frontends::conflict(addr, file.listen)
+            || file
+                .transports
+                .websocket
+                .is_some_and(|ws| frontends::conflict(addr, ws))
             || file
                 .routes
                 .backends
@@ -71,16 +108,18 @@ fn load(path: &std::path::Path) -> io::Result<Settings> {
     if file.shutdown_timeout_secs == Some(0) {
         return Err(invalid("shutdown_timeout_secs must be positive"));
     }
-    file.transports.validate(file.listen)?;
-    if !file.listen.ip().is_loopback()
-        || file.routes.backends.values().any(|b| {
-            !b.addr.ip().is_loopback()
-                || b.addr == file.listen
-                || Some(b.addr) == file.transports.websocket
-        })
-    {
+    file.transports
+        .validate(file.listen, policies.front.is_some())?;
+    if file.routes.backends.values().any(|b| {
+        (!b.addr.ip().is_loopback() && policies.backend.is_none())
+            || frontends::conflict(b.addr, file.listen)
+            || file
+                .transports
+                .websocket
+                .is_some_and(|ws| frontends::conflict(b.addr, ws))
+    }) {
         return Err(invalid(
-            "the plain development runner requires separate loopback endpoints",
+            "backends require separate endpoints and backend_tls outside loopback",
         ));
     }
     for (source, target) in &file.watch {
@@ -91,7 +130,7 @@ fn load(path: &std::path::Path) -> io::Result<Settings> {
             return Err(invalid("invalid watch mapping"));
         }
     }
-    Ok(file)
+    Ok((file, policies))
 }
 
 fn backend_report(gateway: &Gateway, args: &[&str]) -> io::Result<String> {
@@ -182,7 +221,7 @@ async fn admin(gateway: Gateway, line: String) -> io::Result<()> {
         }
         _ => {
             return Err(invalid(
-                "commands: status | stats | backends [NAME] | rollout | split REV BPS | cutover REV stable|candidate | reload | move ID EPOCH TARGET | drain SOURCE TARGET",
+                "commands: status | stats | backends [NAME] | rollout | split REV BPS | cutover REV stable|candidate | reload | reload-tls | move ID EPOCH TARGET | drain SOURCE TARGET",
             ));
         }
     }
@@ -202,7 +241,7 @@ async fn main() -> io::Result<()> {
     if args.next().is_some() || (action != "check" && action != "serve") {
         return Err(invalid(usage));
     }
-    let settings = load(&path)?;
+    let (settings, policies) = load(&path)?;
     if action == "check" {
         println!(
             "valid service={} revision={} target={}",
@@ -210,10 +249,10 @@ async fn main() -> io::Result<()> {
         );
         return Ok(());
     }
-    liltwire_observability::run("liltwire-gateway", serve(settings, path)).await
+    liltwire_observability::run("liltwire-gateway", serve(settings, policies, path)).await
 }
 
-async fn serve(settings: Settings, path: PathBuf) -> io::Result<()> {
+async fn serve(settings: Settings, policies: Policies, path: PathBuf) -> io::Result<()> {
     let gateway = match settings.discovery.clone() {
         Some(discovery) => Gateway::with_discovery(settings.routes, settings.limits, discovery)?,
         None => Gateway::with_limits(settings.routes, settings.limits)?,
@@ -222,21 +261,41 @@ async fn serve(settings: Settings, path: PathBuf) -> io::Result<()> {
         Some(policy) => gateway.with_rollout(policy)?,
         None => gateway,
     };
+    if let Some(tls) = policies.backend {
+        gateway.set_backend_tls(tls);
+    }
     let mut tasks = JoinSet::new();
     if let Some(addr) = settings.metrics {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         tracing::info!("metrics listening on {}", listener.local_addr()?);
-        tasks.spawn(metrics::serve(listener, gateway.clone()));
+        tasks.spawn(metrics::serve(
+            listener,
+            gateway.clone(),
+            policies.admin.clone(),
+        ));
     }
-    let listener = Tcp::bind(settings.listen, TcpConfig::plain()).await?;
-    let extra = frontends::Listeners::bind(&settings.transports).await?;
+    let mut listener = Tcp::bind(settings.listen, TcpConfig::plain()).await?;
+    let handshakes = std::num::NonZeroUsize::new(settings.limits.max_sessions.min(64))
+        .ok_or_else(|| invalid("empty handshake limit"))?;
+    let handshake = Duration::from_secs(5);
+    if let Some(config) = &policies.front {
+        listener.set_tls(config.clone(), handshakes, handshake)?;
+    }
+    let extra = frontends::Listeners::bind(&settings.transports, policies.front).await?;
+    let ws_tls = extra.ws_tls.clone();
     let (stop, shutdown) = tokio::sync::oneshot::channel();
     let mut frontends = tokio::spawn(extra.run(
         gateway.clone(),
         settings.transports.origin.clone(),
         shutdown,
     ));
-    tracing::info!("listening on {}", listener.local_addr()?);
+    tracing::info!(
+        tls = settings.tls.is_some(),
+        mtls = settings.tls.as_ref().is_some_and(|p| p.client_ca.is_some()),
+        backend_tls = settings.backend_tls.is_some(),
+        "listening on {}",
+        listener.local_addr()?
+    );
     let mut sessions = JoinSet::new();
     for (source, target) in settings.watch.clone() {
         let gateway = gateway.clone();
@@ -266,7 +325,14 @@ async fn serve(settings: Settings, path: PathBuf) -> io::Result<()> {
                     let gateway=gateway.clone();
                     sessions.spawn(async move{gateway.serve_session(front).await});
                 }
-                Err(e)=>{tracing::warn!(kind=?e.kind(), "gateway accept failed");tokio::time::sleep(Duration::from_millis(20)).await;}
+                Err(e) if listener.requires_tls() && matches!(e.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof |
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::TimedOut
+                ) => tracing::debug!(kind=?e.kind(), "TLS connection rejected"),
+                Err(e) => {
+                    tracing::warn!(kind=?e.kind(), "gateway accept failed");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
             },
             Some(command)=commands.recv()=>match command.split_whitespace().collect::<Vec<_>>().as_slice(){
                 ["stats"]=>eprintln!("{:?}",gateway.stats()),
@@ -279,16 +345,41 @@ async fn serve(settings: Settings, path: PathBuf) -> io::Result<()> {
                     Ok(report)=>eprint!("{report}"),
                     Err(e)=>eprintln!("control: {e}"),
                 },
-                ["reload"]=>{
-                    // Validate the whole file before publishing routes. Listener and watch
-                    // tasks keep their startup settings for the lifetime of this process.
-                    let path=path.clone();
-                    let candidate=tokio::task::spawn_blocking(move||load(&path)).await.map_err(io::Error::other)?;
-                    let result=candidate.and_then(|next|{
-                        if next.transports!=settings.transports || next.listen!=settings.listen || next.watch!=settings.watch
-                            || next.limits!=settings.limits || next.shutdown_timeout_secs!=settings.shutdown_timeout_secs
-                            || next.metrics != settings.metrics || next.discovery.is_some()!=settings.discovery.is_some() {
-                            return Err(invalid("reload only changes routes and existing discovery settings"));
+                [action @ ("reload" | "reload-tls")] => {
+                    // Parse all identities and routing constraints before applying either change.
+                    let path = path.clone();
+                    let candidate = tokio::task::spawn_blocking(move || load(&path))
+                        .await.map_err(io::Error::other)?;
+                    let rotate = *action == "reload-tls";
+                    let result = candidate.and_then(|(next, fresh)| {
+                        if next.tls != settings.tls || next.backend_tls != settings.backend_tls
+                            || next.admin_tls != settings.admin_tls || next.transports != settings.transports
+                            || next.listen != settings.listen || next.metrics != settings.metrics
+                            || next.watch != settings.watch || next.limits != settings.limits
+                            || next.shutdown_timeout_secs != settings.shutdown_timeout_secs
+                            || next.discovery.is_some() != settings.discovery.is_some() {
+                            return Err(invalid("restart to change listeners, limits, watch or TLS paths"));
+                        }
+                        if rotate {
+                            if settings.transports.quic.is_some() || settings.transports.webtransport.is_some() {
+                                return Err(invalid("restart QUIC and WebTransport to rotate their identities"));
+                            }
+                            if fresh.front.is_none() && fresh.backend.is_none() && fresh.admin.is_none() {
+                                return Err(invalid("no TLS policy configured"));
+                            }
+                            if let Some(config) = fresh.front {
+                                listener.set_tls(config.clone(), handshakes, handshake)?;
+                                if let Some(ws) = &ws_tls {
+                                    ws.send_replace(tokio_rustls::TlsAcceptor::from(config));
+                                }
+                            }
+                            if let Some(client) = fresh.backend {
+                                gateway.set_backend_tls(client);
+                            }
+                            if let (Some(admin), Some(new)) = (&policies.admin, fresh.admin) {
+                                admin.replace(new);
+                            }
+                            return Ok(());
                         }
                         if let Some(policy) = next.rollout {
                             return gateway.reload_rollout(next.routes, next.discovery, policy);
@@ -302,7 +393,8 @@ async fn serve(settings: Settings, path: PathBuf) -> io::Result<()> {
                         }
                     });
                     match result{
-                        Ok(())=>tracing::info!("applied revision {}",gateway.config().revision),
+                        Ok(()) if rotate => tracing::info!("reloaded TLS material for new connections"),
+                        Ok(()) => tracing::info!("applied revision {}", gateway.config().revision),
                         Err(e)=>tracing::warn!(kind=?e.kind(),"reload rejected"),
                     }
                 }
@@ -381,7 +473,7 @@ candidate_bps = 500
         std::fs::write(&file, format!("{config}{policy}"))?;
         assert!(load(&file).is_err());
         std::fs::write(&file, format!("{config}{policy}by = 'connection'\n"))?;
-        let settings = load(&file)?;
+        let (settings, _) = load(&file)?;
         let gateway = Gateway::new(settings.routes)?.with_rollout(settings.rollout.unwrap())?;
         assert!(rollout_command(&gateway, &["rollout"])?.contains("candidate_bps=500 "));
         assert!(rollout_command(&gateway, &["split", "1", "5000"])?.contains("revision=2 "));
@@ -421,7 +513,7 @@ candidate_bps = 500
             );
         }
         std::fs::write(&file, format!("metrics = \"127.0.0.1:7090\"\n{config}"))?;
-        assert_eq!(load(&file)?.metrics, Some(([127, 0, 0, 1], 7090).into()));
+        assert_eq!(load(&file)?.0.metrics, Some(([127, 0, 0, 1], 7090).into()));
         Ok(())
     }
 

@@ -18,6 +18,7 @@ pub mod rollout;
 pub mod room;
 pub mod routing;
 mod session;
+pub mod tls;
 pub mod wire;
 
 use liltwire::{FrameReader, FrameWriter, TcpConfig, TcpLimits, TcpSession};

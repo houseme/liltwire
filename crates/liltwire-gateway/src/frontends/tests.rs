@@ -15,17 +15,17 @@ fn reject_conflicts_and_missing_identity() {
         udp: Some(addr),
         ..Default::default()
     };
-    p.validate(addr).unwrap();
+    p.validate(addr, false).unwrap();
     p.websocket = Some(addr);
-    assert!(p.validate(addr).is_err());
+    assert!(p.validate(addr, false).is_err());
     p.websocket = None;
     p.quic = Some(addr);
-    assert!(p.validate(addr).is_err());
+    assert!(p.validate(addr, false).is_err());
     p.udp = None;
-    assert!(p.validate(addr).is_err());
+    assert!(p.validate(addr, false).is_err());
     p.quic = None;
     p.udp = Some("0.0.0.0:7000".parse().unwrap());
-    assert!(p.validate(addr).is_err());
+    assert!(p.validate(addr, false).is_err());
 }
 
 #[tokio::test]
@@ -80,7 +80,7 @@ async fn exercise() -> io::Result<()> {
         key: Some(key.clone()),
         origin: None,
     };
-    let listeners = Listeners::bind(&p).await;
+    let listeners = Listeners::bind(&p, None).await;
     fs::remove_file(cert)?;
     fs::remove_file(key)?;
     fs::remove_dir(dir)?;
@@ -187,7 +187,7 @@ async fn tcp_and_websocket_share_a_room_and_ignore_replayed_inputs() {
             done.await.map_err(io::Error::other)
         }));
         settings.transports.websocket = Some(addr);
-        let listeners = Listeners::bind(&settings.transports).await?;
+        let listeners = Listeners::bind(&settings.transports, None).await?;
         let ws_addr = listeners.ws.as_ref().unwrap().local_addr()?;
         let (stop, shutdown) = tokio::sync::oneshot::channel();
         let runner = tokio::spawn(listeners.run(gateway.clone(), None, shutdown));
@@ -239,4 +239,95 @@ async fn tcp_and_websocket_share_a_room_and_ignore_replayed_inputs() {
     .await
     .unwrap()
     .unwrap();
+}
+
+#[tokio::test]
+async fn shared_client_ca_guards_quic_and_webtransport() -> io::Result<()> {
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    timeout(Duration::from_secs(15), async {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let backend = TcpListener::bind(addr).await?;
+        let mut settings: crate::Settings =
+            toml::from_str(include_str!("../../../../room.toml")).unwrap();
+        settings.routes.backends.get_mut("arena").unwrap().addr = backend.local_addr()?;
+        let gateway = Gateway::with_limits(settings.routes, settings.limits)?;
+        let backend = tokio::spawn(counter::run(backend));
+        let dir = tempfile::tempdir()?;
+        let server =
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()])
+                .unwrap();
+        let player = rcgen::generate_simple_self_signed(vec!["player.test".into()]).unwrap();
+        let config = ServerTls {
+            cert: dir.path().join("server.pem"),
+            key: dir.path().join("server.key"),
+            client_ca: Some(dir.path().join("player.pem")),
+        };
+        fs::write(&config.cert, server.cert.pem())?;
+        fs::write(&config.key, server.signing_key.serialize_pem())?;
+        fs::write(config.client_ca.as_ref().unwrap(), player.cert.pem())?;
+        let ports = Ports {
+            quic: Some(addr),
+            webtransport: Some(addr),
+            ..Default::default()
+        };
+        let listeners = Listeners::bind(&ports, Some(config.build()?.into())).await?;
+        let quic = listeners.quic.as_ref().unwrap().local_addr()?;
+        let web = listeners.wt.as_ref().unwrap().local_addr()?;
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let runner = tokio::spawn(listeners.run(gateway, None, shutdown));
+        let exchange = async |mut session: liltwire::TcpSession| -> io::Result<()> {
+            session.try_send(Bytes::from_static(b"next"), Policy::Required)?;
+            let reply = session.recv().await?.ok_or(io::ErrorKind::UnexpectedEof)?;
+            assert_eq!(reply, 1u64.to_le_bytes()[..]);
+            Ok(())
+        };
+        for authenticated in [false, true] {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(server.cert.der().clone()).unwrap();
+            let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots);
+            let mut tls = if authenticated {
+                builder
+                    .with_client_auth_cert(
+                        vec![player.cert.der().clone()],
+                        PrivatePkcs8KeyDer::from(player.signing_key.serialize_der()).into(),
+                    )
+                    .unwrap()
+            } else {
+                builder.with_no_client_auth()
+            };
+            let endpoint = QuicEndpoint::client(addr, QuicConfig::default())?;
+            let result = async {
+                let mut conn = endpoint.connect(quic, "localhost", tls.clone()).await?;
+                exchange(conn.session(TcpConfig::plain()).await?).await
+            }
+            .await;
+            assert_eq!(result.is_ok(), authenticated, "QUIC {result:?}");
+            tls.alpn_protocols = vec![b"h3".to_vec()];
+            let endpoint = wt::Endpoint::client(
+                wt::ClientConfig::builder()
+                    .with_bind_address(addr)
+                    .with_custom_tls(tls)
+                    .build(),
+            )?;
+            let result = async {
+                let conn = endpoint
+                    .connect(format!("https://{web}/"))
+                    .await
+                    .map_err(io::Error::other)?;
+                exchange(wt::session(&conn, TcpConfig::plain(), Role::Client).await?).await
+            }
+            .await;
+            assert_eq!(result.is_ok(), authenticated, "WebTransport {result:?}");
+        }
+        stop.send(()).unwrap();
+        runner.await??;
+        backend.abort();
+        Ok(())
+    })
+    .await?
 }

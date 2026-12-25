@@ -6,10 +6,15 @@ use std::io;
 use tokio::net::TcpListener;
 
 /// Keep serving liveness and metrics while the gateway drains existing sessions.
-pub async fn serve(listener: TcpListener, gateway: Gateway) -> io::Result<()> {
+pub async fn serve(
+    listener: TcpListener,
+    gateway: Gateway,
+    tls: Option<admin::AdminTls>,
+) -> io::Result<()> {
     let monitor = gateway.clone();
-    admin::serve(
+    admin::serve_with_policy(
         listener,
+        tls,
         move || !monitor.stats().admissions_closed,
         move || gateway.prometheus(),
     )
@@ -30,7 +35,7 @@ mod tests {
         let gateway = Gateway::new(config.routes)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let task = tokio::spawn(serve(listener, gateway.clone()));
+        let task = tokio::spawn(serve(listener, gateway.clone(), None));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             for (path, code) in [("/readyz", 204), ("/readyz", 503), ("/healthz", 204)] {
                 let mut stream = TcpStream::connect(addr).await?;
@@ -60,7 +65,7 @@ mod tests {
         let expected = gateway.prometheus();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let task = tokio::spawn(serve(listener, gateway));
+        let task = tokio::spawn(serve(listener, gateway, None));
         for (path, code) in [
             ("GET /metrics", 200),
             ("POST /metrics", 404),

@@ -4,7 +4,7 @@
 
 网关将游戏长连接转发给可信后端。每个网关管理一个服务池，为每个已注册的前端维护一条活动上游流和进程内绑定。独立会话可以保留前端连接并切换后端。共享同一模拟状态的玩家需要整房迁移并重新接入。
 
-库提供[路由与交接](src/lib.rs)、[房间适配器](src/room.rs)和[本地诊断](src/admin.rs)。[可执行程序](src/main.rs)面向回环演示，上游使用明文 TCP，注册表保存在内存中。宿主负责保护链路、身份认证、持久化和故障恢复。
+库提供[路由与交接](src/lib.rs)、[房间适配器](src/room.rs)和[本地诊断](src/admin.rs)。[可执行程序](src/main.rs)默认采用回环 TCP，可分别为玩家入口、World 上游、管理接口启用 TLS。注册表保存在内存中，宿主负责账号认证、持久化和故障恢复。
 
 ## 运行本机示例
 
@@ -111,7 +111,7 @@ cargo +stable test --locked -p liltwire-app --features adapters --test scoped_ga
 
 | 设置 | 行为 |
 | --- | --- |
-| `listen`、`[transports]` | 必须配置明文长度帧 TCP。可选 UDP、二进制 WebSocket、QUIC 和 WebTransport。同一套接字类型的监听地址须使用不同回环端点。QUIC 和 WebTransport 要求 PEM 格式的 `cert` 和 `key`。浏览器使用 WebSocket 或 WebTransport 时应配置准确的 `origin`。 |
+| `listen`、`[transports]` | 主入口使用长度帧 TCP。可选 UDP、二进制 WebSocket、QUIC 和 WebTransport。同类套接字需使用不同端点。未设置 `[tls]` 时只允许回环地址，QUIC 和 WebTransport 在 `[transports]` 配置 `cert` 和 `key`。浏览器使用 WebSocket 或 WebTransport 时应配置准确的 `origin`。 |
 | `[limits]` | 所有前端共享 `max_sessions`，默认 5,000，包含等待后端确认的连接。可选正整数 `messages_per_second` 和 `bytes_per_second` 按会话允许一秒突发。首次超限即断开，超额输入不会转发。迁移保留限速预算。 |
 | `[routes]` | `service` 标识服务池。重载时须递增 `revision`。静态路由使用 `target`。每个 `[routes.backends.NAME]` 都需要独立的 `addr` 和正整数 `capacity`。 |
 | `[routes]` 下的 `window_ms`、`max_pause_ms`、`parallelism` | 分别限制单次或批量迁移总时长、冻结到激活的时长和一批迁移的并发数。暂停上限不得超过总时限。这些配置只表达预算，实际延迟需测量。 |
@@ -131,6 +131,7 @@ cargo +stable test --locked -p liltwire-app --features adapters --test scoped_ga
 | `stats` | 查看进程计数器和准入状态。转发计数表示消息已进入下一跳队列，不代表客户端已经收到。 |
 | `backends`、`backends blue` | 按名称排序查看所有实例，或精确查询一个名称。未知名称返回错误。查询不会触发探测。 |
 | `rollout`、`split REV BPS`、`cutover REV stable|candidate` | 查看发布策略、调整万分比或全量切换新连接。修改时指定当前版本。 |
+| `reload-tls` | 从原路径重新加载证书、私钥和受信根，供新连接使用。详见[换证步骤](#gateway-tls-与-mtls)。 |
 | `reload` | 重读同一文件。允许更新路由、分流和已开启的发现策略。服务名和已有后端定义保持不变。地址或容量变化时需使用新实例名。其他设置需要重启。更新无效时保留原版本。 |
 | `move 1 1 green` | 迁移会话 1 的第 1 代，请替换为实际绑定。过期代次会被拒绝。 |
 | `drain blue green` | 封停 blue 的新准入，必要时调整静态目标，迁移现有会话。单独执行此命令不会给后端下发停机许可。 |
@@ -166,7 +167,7 @@ cargo +stable test --locked -p liltwire-app --features adapters --test scoped_ga
 
 ### 按区域、区服和业务路由限制准入
 
-[作用域路由接口](src/routing.rs)供宿主通过库接入，回环程序使用普通路由。宿主验证玩家身份后授权 `RouteKey { region_id, realm_id, route }`，区域和区服 ID 都必须非零。`WorldRoutes` 将每个键映射到一组已配置的后端名称。用 `Gateway::with_routes` 创建服务池，随后调用 `serve_session_for` 或 `serve_messages_for`。这个服务池拒绝不带路由键的入口。
+[作用域路由接口](src/routing.rs)供宿主通过库接入，独立程序使用普通路由。宿主验证玩家身份后授权 `RouteKey { region_id, realm_id, route }`，区域和区服 ID 都必须非零。`WorldRoutes` 将每个键映射到一组已配置的后端名称。用 `Gateway::with_routes` 创建服务池，随后调用 `serve_session_for` 或 `serve_messages_for`。这个服务池拒绝不带路由键的入口。
 
 | 查询条件 | 处理结果 |
 | --- | --- |
@@ -206,6 +207,20 @@ cargo +stable rustdoc --locked -p liltwire-gateway --lib -- -D missing_docs -D w
 
 测试需要回环套接字。[负载检查](examples/gateway_load.rs)使用 32 个本地客户端，每阶段各发 300 个请求，单次回复超时为 3,000 毫秒，检查迁移前、中、后的计数连续性。跨主机行为、故障恢复和持续负载能力仍需单独验证。
 
-## 上游 TLS 与轮换
+## Gateway TLS 与 mTLS
 
-在接受连接前调用 `Gateway::set_backend_tls`，或在应用网关上调用 `Server::with_backend_tls`，传入验证共同服务名和根证书的 `TlsClient`。同一策略用于探测、接入、迁移与下线控制。World 端由宿主配置 `TlsListener`，按需验证客户端证书，再调用 `World::serve_backend`。替换 TLS 客户端只影响后续连接，证书失效时需排空旧连接。见[轮换测试](tests/handoff.rs)。
+在[示例配置](../../gateway.toml)中按需启用下列顶层表。所有新增表的文件路径相对 TOML 所在目录解析。证书使用 PEM，叶证书在前，随后是中间证书。私钥文件只放一把匹配的未加密私钥，限制读取权限。根证书包不能为空。
+
+| 方向 | 字段和作用 |
+| --- | --- |
+| 玩家 → Gateway `[tls]` | `cert`、`key` 为服务端身份。省略 `client_ca` 时使用单向 TLS，加上它则要求每个客户端提交受信证书。主 TCP 只接受 TLS 1.3，`transports.websocket` 自动使用 WSS，QUIC 和 WebTransport 共享策略。禁用原始 UDP，移除旧的 `transports.cert/key`。浏览器仍需通过 Origin 检查 |
+| Gateway → World `[backend_tls]` | `ca` 验证服务端，`server_name` 匹配证书 SAN，与实际拨号地址分开。mTLS 同时设置 `cert` 和 `key`，并在 World 端设置 Gateway 的客户端 CA。所有后端共用预期服务名和信任根，探测、接入、交接与下线控制均使用相同策略 |
+| 运维 → 管理接口 `[admin_tls]` | 先配置顶层 `metrics` 回环地址。必须设置 `cert`、`key`、`client_ca`。健康检查、就绪和指标请求改用 HTTPS 并携带运维证书。控制命令仍从标准输入读取 |
+
+三个方向独立启用。只有配置对应 TLS 的入口和上游可使用非回环地址。示例计数器后端使用明文，启用上游 TLS 前先替换为受保护的 World。分别使用玩家、节点、运维信任根，避免不同角色的证书互通。mTLS 校验由 [rustls](https://docs.rs/rustls/latest/rustls/server/struct.WebPkiClientVerifier.html) 执行，业务还要核对账号、票据和权限。
+
+1. 在仓库根目录执行 `cargo +stable run --locked -p liltwire-gateway -- check gateway.toml`，校验文件、密钥配对和端口约束。再用 `serve gateway.toml` 启动。实际连接时还会检查对端的证书链、服务名和有效期。
+2. 换证前先部署同时信任新旧 CA 的信任包。在相同路径替换材料，再在运行中的进程输入 `reload-tls`。加载或配对失败会保留旧配置。该命令不发布路由，`reload` 也不会换证。启用 QUIC 或 WebTransport 时需要滚动重启，更改文件路径或认证模式也要重启。
+3. 用新身份逐条验证访问和就绪。已建立的会话及控制连接沿用旧身份，排空后再移除旧 CA。主 TCP 换证时会取消尚未完成的握手。测试覆盖[独立进程、迁移、证书和节点绑定](tests/tls.rs)及[上游切换](tests/handoff.rs)。
+
+库接入使用 [`ServerTls`、`ClientTls`](src/tls.rs)。应用使用 `Server::with_tls`、`Server::with_backend_tls` 和 `Server::with_admin_tls`。自定义服务可用 `Gateway::set_backend_tls` 更新拨号策略，使用 `TlsListener` 接入 `World::serve_backend`。

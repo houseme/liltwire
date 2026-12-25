@@ -3,6 +3,7 @@
 .idea/
 *.pem
 *.key
+/tls/
 docs/
 !/docs/
 /docs/**

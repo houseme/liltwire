@@ -1,4 +1,4 @@
-//! Optional loopback listeners. The backend always sees the same Data messages.
+//! Optional transport listeners. The backend always sees the same Data messages.
 use super::invalid;
 use bytes::Bytes;
 use liltwire::{
@@ -6,16 +6,16 @@ use liltwire::{
     quic::{QuicConfig, QuicConnection, QuicEndpoint},
     websocket, webtransport as wt,
 };
-use liltwire_gateway::Gateway;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use liltwire_gateway::{Gateway, tls::ServerTls};
 use serde::Deserialize;
 use std::{hash::RandomState, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, UdpSocket},
     sync::mpsc,
     task::JoinSet,
     time::timeout,
 };
+use tokio_rustls::TlsAcceptor;
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const UDP_MAX: usize = 1200;
@@ -25,7 +25,7 @@ const MAX_PEERS: usize = 1024;
 #[derive(Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Ports {
-    /// Plain WebSocket listener for binary application messages.
+    /// WebSocket or WSS listener for binary application messages.
     pub websocket: Option<SocketAddr>,
     /// Datagram listener with temporary peer-address sessions.
     pub udp: Option<SocketAddr>,
@@ -41,25 +41,43 @@ pub struct Ports {
     pub origin: Option<String>,
 }
 
+pub(super) fn conflict(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() != 0
+        && a.port() == b.port()
+        && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+}
+
 impl Ports {
     /// Check socket conflicts and the TLS identity before binding any endpoints.
-    pub fn validate(&self, tcp: SocketAddr) -> io::Result<()> {
+    pub fn validate(&self, tcp: SocketAddr, secure: bool) -> io::Result<()> {
         for group in [
             [Some(tcp), self.websocket, None],
             [self.udp, self.quic, self.webtransport],
         ] {
             for (i, addr) in group.iter().enumerate() {
                 if let Some(addr) = addr
-                    && (!addr.ip().is_loopback()
-                        || (addr.port() != 0 && group[..i].contains(&Some(*addr))))
+                    && ((!secure && !addr.ip().is_loopback())
+                        || group[..i]
+                            .iter()
+                            .flatten()
+                            .any(|other| conflict(*addr, *other)))
                 {
                     return Err(invalid(
-                        "listeners require distinct loopback addresses within each socket namespace",
+                        "listeners require distinct addresses and TLS outside loopback",
                     ));
                 }
             }
         }
-        self.tls()?;
+        if secure {
+            if self.udp.is_some() {
+                return Err(invalid("raw UDP is incompatible with a protected frontend"));
+            }
+            if self.cert.is_some() || self.key.is_some() {
+                return Err(invalid("configure the listener identity only in [tls]"));
+            }
+        } else {
+            self.tls()?;
+        }
         Ok(())
     }
     fn tls(&self) -> io::Result<Option<rustls::ServerConfig>> {
@@ -73,27 +91,20 @@ impl Ports {
         let (Some(cert), Some(key)) = (&self.cert, &self.key) else {
             return Err(invalid("QUIC and WebTransport require cert and key"));
         };
-        let chain = CertificateDer::pem_file_iter(cert)
-            .map_err(io::Error::other)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(io::Error::other)?;
-        let key = PrivateKeyDer::from_pem_file(key).map_err(io::Error::other)?;
-        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(io::Error::other)?
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .map_err(io::Error::other)?;
-        config.alpn_protocols = vec![b"h3".to_vec()];
-        Ok(Some(config))
+        ServerTls {
+            cert: cert.clone(),
+            key: key.clone(),
+            client_ca: None,
+        }
+        .build()
+        .map(Some)
     }
 }
 
 /// Optional frontend sockets, pending QUIC accepts and live UDP peer queues.
 pub struct Listeners {
     ws: Option<TcpListener>,
+    pub(super) ws_tls: Option<tokio::sync::watch::Sender<TlsAcceptor>>,
     wt: Option<wt::Endpoint<wt::endpoint::endpoint_side::Server>>,
     quic: Option<Arc<QuicEndpoint>>,
     udp: Option<Arc<UdpSocket>>,
@@ -103,8 +114,15 @@ pub struct Listeners {
 
 impl Listeners {
     /// Open the enabled listeners together. A bind failure drops prior sockets.
-    pub async fn bind(p: &Ports) -> io::Result<Self> {
-        let tls = p.tls()?;
+    pub async fn bind(p: &Ports, primary: Option<Arc<rustls::ServerConfig>>) -> io::Result<Self> {
+        let ws_tls = primary
+            .as_ref()
+            .filter(|_| p.websocket.is_some())
+            .map(|cfg| tokio::sync::watch::Sender::new(TlsAcceptor::from(cfg.clone())));
+        let tls = match primary {
+            Some(server) => Some((*server).clone()),
+            None => p.tls()?,
+        };
         let ws = match p.websocket {
             Some(addr) => Some(TcpListener::bind(addr).await?),
             None => None,
@@ -122,16 +140,20 @@ impl Listeners {
             _ => None,
         };
         let wt = match (p.webtransport, tls) {
-            (Some(addr), Some(tls)) => Some(wt::Endpoint::server(
-                wt::ServerConfig::builder()
-                    .with_bind_address(addr)
-                    .with_custom_tls(tls)
-                    .build(),
-            )?),
+            (Some(addr), Some(mut tls)) => {
+                tls.alpn_protocols = vec![b"h3".to_vec()];
+                Some(wt::Endpoint::server(
+                    wt::ServerConfig::builder()
+                        .with_bind_address(addr)
+                        .with_custom_tls(tls)
+                        .build(),
+                )?)
+            }
             _ => None,
         };
         Ok(Self {
             ws,
+            ws_tls,
             wt,
             udp,
             quic,
@@ -173,7 +195,18 @@ impl Listeners {
                 }
                 incoming=async{self.ws.as_ref().unwrap().accept().await},if active && self.ws.is_some()=>{
                     let (stream,_)=incoming?;
-                    sessions.spawn(serve_ws(gateway.clone(),stream,origin.clone()));
+                    let tls=self.ws_tls.as_ref().map(|config|config.borrow().clone());
+                    let gateway=gateway.clone();
+                    let origin=origin.clone();
+                    sessions.spawn(async move{
+                        match tls{
+                            Some(acceptor)=>{
+                                let secure=timeout(HANDSHAKE,acceptor.accept(stream)).await??;
+                                serve_ws(gateway,secure,origin).await
+                            }
+                            None=>serve_ws(gateway,stream,origin).await,
+                        }
+                    });
                 }
                 incoming=async{self.wt.as_ref().unwrap().accept().await},if active && self.wt.is_some()=>{
                     let gateway=gateway.clone();
@@ -226,7 +259,11 @@ impl Listeners {
     }
 }
 
-async fn serve_ws(gateway: Gateway, stream: TcpStream, origin: Option<String>) -> io::Result<()> {
+async fn serve_ws(
+    gateway: Gateway,
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    origin: Option<String>,
+) -> io::Result<()> {
     let mut ws = websocket::accept_origin(stream, origin.as_deref()).await?;
     let (tx, rx) = mpsc::channel(4);
     let (out, mut replies) = mpsc::channel(4);

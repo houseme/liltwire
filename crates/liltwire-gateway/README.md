@@ -4,7 +4,7 @@
 
 This crate routes long-lived game connections to trusted backends. A gateway owns one service pool. Each registered frontend has one active upstream stream and a process-local binding. Independent sessions can move to a new backend while keeping the frontend connected. Players sharing one simulation must move together and reconnect.
 
-The library exposes [routing and handoff](src/lib.rs), [room adapters](src/room.rs) and [local diagnostics](src/admin.rs). The [binary](src/main.rs) runs loopback examples. It uses plain TCP upstreams and keeps the registry in memory. Use protected links and supply authentication, persistence and recovery in the host.
+The library exposes [routing and handoff](src/lib.rs), [room adapters](src/room.rs) and [local diagnostics](src/admin.rs). The [binary](src/main.rs) defaults to loopback TCP. Configure TLS independently for players, upstream Worlds and diagnostics. The registry stays in memory. The host supplies account authentication, persistence and recovery.
 
 ## Run a local demonstration
 
@@ -111,7 +111,7 @@ The [two-World test](../liltwire-app/tests/scoped_gateway.rs) checks targeted ac
 
 | Setting | Behavior |
 | --- | --- |
-| `listen`, `[transports]` | Plain framed TCP is required. Optional UDP, binary WebSocket, QUIC and WebTransport listeners use distinct loopback addresses within each socket namespace. QUIC and WebTransport require PEM `cert` and `key`. Configure the exact browser `origin` for WebSocket and WebTransport. |
+| `listen`, `[transports]` | Framed TCP is required. Optional UDP, binary WebSocket, QUIC and WebTransport listeners need distinct endpoints within each socket namespace. Without `[tls]`, use loopback and set `transports.cert/key` for QUIC and WebTransport. Configure the exact browser `origin` for WebSocket and WebTransport. |
 | `[limits]` | `max_sessions` defaults to 5,000 across frontends, including pending attachments. Optional positive `messages_per_second` and `bytes_per_second` allow one second of burst credit per session. The first excess input closes that session before forwarding. Budgets survive handoff. |
 | `[routes]` | `service` identifies the pool. `revision` must increase on reload. Static routing uses `target`. Each `[routes.backends.NAME]` defines a unique `addr` and positive `capacity`. |
 | `window_ms`, `max_pause_ms`, `parallelism` under `[routes]` | Total move or batch deadline, freeze-to-activation budget and concurrent moves per drain. The pause must fit the window. Measure actual latency separately. |
@@ -131,6 +131,7 @@ Enter these commands on the gateway's standard input. Read-only queries print to
 | `stats` | Show process counters and current admission state. Forwarding counters measure admission to the next queue, without confirming client delivery. |
 | `backends`, `backends blue` | Inspect all instances in name order or one exact name. Unknown names return an error. No probe is sent. |
 | `rollout`, `split REV BPS`, `cutover REV stable|candidate` | Inspect the policy, change basis points or switch all new connections. Edits require the current revision. |
+| `reload-tls` | Read certificates, keys and roots from unchanged paths for new connections. See [rotation](#gateway-tls-and-mtls). |
 | `reload` | Re-read the same file. Update routes, rollout and an already enabled discovery policy. Keep the service and existing backend definitions unchanged. Use new names for new addresses or capacities. Other settings require restart. Invalid updates leave the old revision active. |
 | `move 1 1 green` | Move session 1 at epoch 1. Substitute the actual binding. A stale epoch is rejected. |
 | `drain blue green` | Seal blue, redirect its static target if necessary and move its current sessions. The command alone never grants shutdown permission. |
@@ -166,7 +167,7 @@ The [ticketed registry](src/identity/tickets.rs) is an alternative to callback-b
 
 ### Restrict admission by region, realm and route
 
-The [scoped routing API](src/routing.rs) is available to library hosts. The loopback runner uses unscoped routing. After authenticating a player, the host authorizes `RouteKey { region_id, realm_id, route }`. Both IDs must be nonzero. `WorldRoutes` maps each key to a set of configured backend names. Create a scoped pool with `Gateway::with_routes`, then call `serve_session_for` or `serve_messages_for`. Unscoped entry points reject connections on this pool.
+The [scoped routing API](src/routing.rs) is available to library hosts. The standalone runner uses unscoped routing. After authenticating a player, the host authorizes `RouteKey { region_id, realm_id, route }`. Both IDs must be nonzero. `WorldRoutes` maps each key to a set of configured backend names. Create a scoped pool with `Gateway::with_routes`, then call `serve_session_for` or `serve_messages_for`. Unscoped entry points reject connections on this pool.
 
 | Lookup | Result |
 | --- | --- |
@@ -206,6 +207,20 @@ cargo +stable rustdoc --locked -p liltwire-gateway --lib -- -D missing_docs -D w
 
 Tests need loopback sockets. The [load check](examples/gateway_load.rs) runs 32 local clients with 300 requests per phase and a 3,000 ms reply timeout. It checks counter continuity before, during and after migration. Verify cross-host behavior, failure recovery and sustained capacity separately.
 
-## Upstream TLS and rotation
+## Gateway TLS and mTLS
 
-Install `Gateway::set_backend_tls` or `Server::with_backend_tls` before serving. Supply a `TlsClient` for the shared service name and trust roots. Probes, attach, handoff and retirement use the same policy. Configure a `TlsListener` with client verification as appropriate and pass accepted sessions to `World::serve_backend`. Rotation affects new connections. Drain existing connections when retiring credentials. See [rotation tests](tests/handoff.rs).
+Enable the top-level tables independently in [gateway.toml](../../gateway.toml). Paths in these tables resolve against the containing TOML file. Use PEM chains with the leaf first, followed by intermediates. Restrict access to each matching unencrypted private key file. Use one key per file and nonempty trust bundles.
+
+| Connection | Settings |
+| --- | --- |
+| Player to Gateway, `[tls]` | Supply `cert` and `key` for server authentication. Add `client_ca` to require a trusted client certificate. The main TCP endpoint requires TLS 1.3. WebSocket becomes WSS. QUIC and WebTransport inherit the policy. Remove raw UDP and legacy `transports.cert/key`. Origin checks still apply |
+| Gateway to World, `[backend_tls]` | Set `ca` and `server_name` to verify the service SAN independently of the dial address. For mTLS set both `cert` and `key`, and configure the World to trust the Gateway client CA. All backends share these roots and service name for probes, attach, handoff and retirement |
+| Operator to diagnostics, `[admin_tls]` | Enable a top-level loopback `metrics` address and set `cert`, `key` and `client_ca`. Use HTTPS and an operator certificate for health, readiness and metrics. Administrative commands remain on stdin |
+
+Non-loopback endpoints require TLS on the corresponding hop. Replace the plain sample counter backends with TLS-enabled Worlds before enabling upstream TLS. Use separate trust bundles for players, nodes and operators. [rustls](https://docs.rs/rustls/latest/rustls/server/struct.WebPkiClientVerifier.html) verifies client certificates. The application must still validate accounts, tickets and permissions.
+
+1. From the workspace root run `cargo +stable run --locked -p liltwire-gateway -- check gateway.toml` to validate files, key pairs and endpoint constraints. Start with `serve gateway.toml`. Peer chain, name and validity checks happen at connection time.
+2. For rotation distribute overlapping trust bundles first. Replace files at the same paths, then enter `reload-tls` on stdin. File or key validation errors preserve the active policies. Use `reload` separately for routes. Restart for path or authentication mode changes and when running QUIC or WebTransport.
+3. Test new identities on each connection and verify readiness. Drain existing sessions and control streams before removing old roots. Rotation cancels pending handshakes on the main TCP listener. See [process, migration and node identity tests](tests/tls.rs) and [upstream rotation](tests/handoff.rs).
+
+Use [`ServerTls` and `ClientTls`](src/tls.rs) with `Server::with_tls`, `Server::with_backend_tls` and `Server::with_admin_tls`. Custom hosts can update dial policy using `Gateway::set_backend_tls` and pass sessions from a `TlsListener` to `World::serve_backend`.
