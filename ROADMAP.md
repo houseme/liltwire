@@ -2,9 +2,9 @@
 
 [项目首页](README.zh-CN.md) · [实现与接入](docs/zh/README.md) · [贡献与验证](docs/zh/contributing.md)
 
-本次核查基于 `0.1.0-beta.1`、`60b8248` 及本轮换证与部分退款改动。按 Cargo 元数据，27 个库或服务包和 1 个 CLI 共包含 101 个集成测试目标、56 个示例目标。测试目标和实际执行的用例数分开统计。
+本次核查基于 `0.1.0-beta.1`、`66a5771` 及本轮赛季扩容与历史 SDK 测试。按 Cargo 元数据，27 个库或服务包和 1 个 CLI 共包含 101 个集成测试目标、56 个示例目标。测试目标和实际执行的用例数分开统计。
 
-**尚未全部验收。** 按[原验收条件](#3-实施结果与验收边界)逐项核对，M1–M4 已有完整的本地验证，R1–R6、灰度和 P2 都有可运行实现。本轮补齐独立网关 QUIC、WebTransport 证书和信任根热更新，增加已履约订单按件部分退款的审核与回收。跨主机故障、真实支付和实机容量仍需在目标环境验收。
+**尚未全部验收。** 按[原验收条件](#3-实施结果与验收边界)逐项核对，M1–M4 已有完整的本地验证，R1–R6、灰度和 P2 都有可运行实现。本轮补充进行中赛季扩分区、迁移中断恢复和历史生成器样本互通。跨主机故障、真实支付和实机容量仍需在目标环境验收。
 
 ### 本次逐项核查
 
@@ -15,8 +15,8 @@
 | R2 | 独立 Gateway 与应用入口已接入 TLS 1.3、客户端证书、节点名册授权、管理面 mTLS 和独立网关换证。已测双网关离线撤销与重开、QUIC 和 WebTransport 原端口换证与会话连续性 | 实际网络分区、旧证书排空及运维证书权限审计 |
 | R3 | 订单、核销、账本、邮件、Outbox、死信审计和已履约整单与按件部分退款冲正均有实现 | 真实渠道核对、同单多次退款、非整件退款、履约中退款和争议处理 |
 | 灰度 | 双人审批、历史记录、版本条件更新、错误率回滚和逐实例确认已有测试 | 在真实审批系统和多主机环境验证隔离、恢复时间和数据丢失窗口 |
-| R4 | [只读归档迁移](crates/liltwire-leaderboard/src/league.rs)支持原分区数的整数倍扩分区，最后发布清单。验证并发重试、冲突拒绝、损坏检测与[独立 Fjall 重开](crates/liltwire-app/tests/settlement.rs) | 在线赛季仍使用固定分区。需实测目标规模下的结算与迁移耗时 |
-| R5 | 旧版声明生成的 SDK 可互通。[基线 CI](https://github.com/houseme/liltwire/actions/runs/51709962167) 成功，下载的 release-proof.toml 与本地记录逐字节一致 | 补历史发行客户端、移动浏览器和实机弱网测试 |
+| R4 | [只读归档迁移](crates/liltwire-leaderboard/src/league.rs)支持原分区数的整数倍扩分区，最后发布清单。验证并发重试、冲突拒绝、损坏检测与[独立 Fjall 重开](crates/liltwire-app/tests/settlement.rs) | [进行中赛季](crates/liltwire-leaderboard/README.zh-CN.md#进行中赛季扩分区)可扩容，迁移时计分与结算暂停。需实测目标规模下的暂停窗口和结算耗时 |
+| R5 | 当前生成器和[历史生成器样本](crates/liltwire-protocol/tests/fixtures/f222a39)均已验证。[基线 CI](https://github.com/houseme/liltwire/actions/runs/51709962167) 成功，下载的 release-proof.toml 与本地记录逐字节一致 | 补历史发行客户端、移动浏览器和实机弱网测试 |
 | R6 | [容量告警](crates/liltwire-app/src/capacity.rs)可通过 with_alerts 在 /metrics 导出五类状态，过期样本会抑制旧告警 | 接入目标环境通知，按[固定负载](#5-容量实测与后续工作)复测吞吐和尾延迟 |
 | P2 | 在原有 `social`、`commerce` 基础上补充 [`SocialFeatures`](crates/liltwire-app/src/social.rs)，可单独关闭好友、队伍、公会和聊天。停用后仍可退出、屏蔽、举报和复核 | 宿主需同步同一区服的策略并明确内容留存、投诉与审计流程 |
 
@@ -137,6 +137,19 @@ git diff --check
 外部数据库按[存储](crates/liltwire-storage/README.zh-CN.md)、[适配器](crates/liltwire-adapters/README.zh-CN.md)及[服务提供方](crates/liltwire-providers/README.zh-CN.md)的说明使用独立一次性实例。区分本机回环、外部后端、跨主机故障和真实客户端结果。任何一组通过都不能替代其他组。
 
 ### 本次复核与新增验证
+
+本地全特性回归通过 618 项、失败 0 项、默认忽略 49 项。忽略项中另行验证 5 项，剩余 44 项本轮未执行。格式、严格 Clippy、严格 Rustdoc 和 Git 差异检查通过。尚未推送或执行本轮远程 CI。
+
+- R4 新增 `League::expand` 和 `League::partitions`。开放赛季可以扩到原分区数的整数倍，最多 256 个分区。迁移时保留旧榜查询，暂停写入与结算。已测连续扩容、冲突中断后重开、旧写入者隔离、版本兼容、计分及结算竞争，以及迁移后的归档和奖励去重。升级和输入重试见[运维手册](docs/zh/operations.md)。
+- R5 使用历史提交 `f222a39` 的生成器产出并固定两份 SDK 样本。浏览器直接编译历史 TypeScript 编解码器。Rust 旧路由绑定复用当前运行时。单独执行 Chrome 和 SDK 的 5 项测试均通过。样本来源及复验步骤见[协议文档](crates/liltwire-protocol/README.zh-CN.md#固定历史生成器的互通测试)。还需验证实际发行包、移动端和真实网络条件。
+
+```sh
+cargo +stable test --locked -p liltwire-leaderboard
+cargo +stable test --locked -p liltwire-app --features progression,leaderboard,scheduler,fjall --test settlement
+cargo +stable test --locked --workspace --all-features --test browser --test generate -- --ignored
+```
+
+### 网关换证与按件冲正验收（66a5771）
 
 本地全特性测试 614 项通过、0 失败、47 项默认忽略。QUIC 单特性测试 6 项通过。格式、严格 Clippy、严格 Rustdoc 和 Git 差异检查均通过。本轮只验证本地环境，未重新运行忽略项、外部支付或远程 CI。
 
