@@ -67,6 +67,11 @@ pub struct League {
 impl League {
     /// Create or verify the current plan. Grace is in Unix seconds after the
     /// exclusive season end. Only results achieved inside the season qualify.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid rules, capacities or grace overflow. A different plan under this season
+    /// ID returns `AlreadyExists`. During expansion reopen the source count.
     pub async fn open(
         store: Store,
         season: Season,
@@ -114,6 +119,10 @@ impl League {
     /// Return the active partition count and any unfinished expansion target.
     /// After a lost reply, reopen the reported source plan and retry the same
     /// target only when it is still pending. This never creates a season.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` for a missing season. Propagates storage and decoding errors.
     pub async fn partitions(store: &Store, season: u64) -> io::Result<(u16, Option<u16>)> {
         match store.read::<Layout>(&format!("league:v1:{season}")).await? {
             Layout::Missing => Err(NotFound.into()),
@@ -149,6 +158,11 @@ impl League {
     }
 
     /// Read the durable barrier guarding this settlement.
+    ///
+    /// # Errors
+    ///
+    /// During expansion returns `WouldBlock`. After publication an obsolete handle returns
+    /// `AlreadyExists`. Reopen using [`Self::partitions`].
     pub async fn state(&self) -> io::Result<SeasonState> {
         Ok(self
             .store
@@ -160,6 +174,12 @@ impl League {
 
     /// Submit with trusted receipt time. A full shard rejects new players
     /// explicitly while allowing existing players to advance a revision.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid times, closed seasons and stale layouts. During a split retain the
+    /// original trusted receipt time and retry unconfirmed revisions in order. A full shard
+    /// returns `StorageFull` for a new player.
     pub async fn submit(&self, entry: ScoreEntry, now: u64) -> io::Result<bool> {
         if now < entry.achieved_at
             || now >= self.plan.close
@@ -190,6 +210,11 @@ impl League {
 
     /// Merge per-shard prefixes in canonical order. Open seasons have no
     /// cross-shard snapshot guarantee. At most 1024 global ranks are returned.
+    ///
+    /// # Errors
+    ///
+    /// Requires a limit in 1..=1024. A missing published destination or mismatched season is
+    /// invalid. If publication races the merge, refresh the layout before retrying.
     pub async fn top(&self, limit: usize) -> io::Result<Vec<ScoreEntry>> {
         if !(1..=1024).contains(&limit) {
             return Err(InvalidInput.into());
@@ -214,6 +239,12 @@ impl League {
 
     /// Freeze every shard, then post by immutable global rank. Retry with
     /// the original settlement ID after any interruption.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an early or zero settlement ID and conflicting settlement attempts. Expansion
+    /// temporarily blocks settlement. Ledger failures may follow earlier awards, so always
+    /// retry the original settlement ID.
     pub async fn settle(&self, id: u64, now: u64, bank: &dyn Economy) -> io::Result<()> {
         if id == 0 || now < self.plan.close {
             return Err(InvalidInput.into());
@@ -257,6 +288,8 @@ impl League {
             top.sort_unstable_by_key(ScoreEntry::order);
             top.truncate(season.rewards.len());
         }
+        // All shards are frozen before any external credit. The global rank
+        // now identifies the same player across retries of this settlement.
         for (rank, (row, amount)) in top.iter().zip(&season.rewards).enumerate() {
             bank.credit(
                 row.player,
@@ -280,6 +313,10 @@ impl League {
     }
 
     /// Export a complete frozen partition after successful settlement.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid shard, unfinished settlement or mismatched frozen board.
     pub async fn archive(&self, n: u16) -> io::Result<Vec<ScoreEntry>> {
         if n >= self.plan.shards {
             return Err(InvalidInput.into());
@@ -359,6 +396,12 @@ impl League {
     /// During migration, rankings remain readable. Retry submissions and settlement after cutover.
     /// The host must keep unacknowledged inputs. Old handles reject operations
     /// after cutover. Old partitions stay frozen to fence in-flight writers.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid target counts and a season already in settlement. A different pending
+    /// target blocks progress. On failure check [`Self::partitions`] before retrying. Never
+    /// overwrite conflicting staged boards.
     pub async fn expand(&self, shards: u16) -> io::Result<Self> {
         if shards <= self.plan.shards || shards > 256 || !shards.is_multiple_of(self.plan.shards) {
             return Err(InvalidInput.into());
@@ -440,6 +483,11 @@ impl League {
     ///
     /// Publish the immutable index last. Interrupted copies may leave unreferenced
     /// content, reused by identical retries. Never delete shared parts in place.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid partition counts and incomplete seasons. Conflicting data at an
+    /// immutable key returns `AlreadyExists`. Interrupted copies may retain reusable parts.
     pub async fn export_archive(&self, target: &Store, shards: u16) -> io::Result<LeagueArchive> {
         if !(1..=256).contains(&shards) || !shards.is_multiple_of(self.plan.shards) {
             return Err(InvalidInput.into());
@@ -475,6 +523,11 @@ impl League {
 
 impl LeagueArchive {
     /// Open a published index. Partition bytes are checked on each read.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid season or shard count, a missing index and invalid manifest data.
+    /// Partition integrity is checked lazily by [`Self::partition`].
     pub async fn open(store: &Store, season: u64, shards: u16) -> io::Result<Self> {
         if season == 0 || !(1..=256).contains(&shards) {
             return Err(InvalidInput.into());
@@ -514,6 +567,11 @@ impl LeagueArchive {
         self.len() == 0
     }
     /// Read one zero-based partition and reject missing or damaged content.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the partition number is out of range or a referenced part is missing, corrupt
+    /// or undecodable.
     pub async fn partition(&self, n: u16) -> io::Result<Vec<ScoreEntry>> {
         let hash = *self.index.parts.get(usize::from(n)).ok_or(InvalidInput)?;
         let data = self.store.get(&part_key(hash)).await?.ok_or(InvalidData)?;
