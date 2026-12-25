@@ -93,6 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - [Grid](src/aoi.rs) 使用稀疏网格索引整数坐标。`visible` 排除观察者自身，包含半径边界上的实体，结果按 ID 排序。使用 `changes` 时为每个观察者保留独立的上次可见集合。发布前先过滤私有字段。
 - 每个可见范围单独维护一份 [History](src/netcode.rs)。`frame` 以客户端确认的最后**已应用**步骤为基准。基准不可用，或增量条目比全量条目更多时，返回全量视图。遇到 `Apply::NeedFull` 时请求 `frame(None)`。代次变化时重置历史、客户端副本、预测状态和确认记录。
+- 需要接收乱序增量时用 [BufferedReplica::new(epoch, max_entities, max_pending)](src/netcode/buffered.rs)。`push` 返回 `None` 表示等待基线或已有更新的同基线帧。收到基线后自动连续应用，只确认 `replica().tick()`。按不同基线计数，每个基线只保留最新帧。超限或跳过无法补齐的基线时返回 `Some(Apply::NeedFull)`，请求全量。宿主限制字节数及等待时间，超时调用 `discard_pending()` 后请求全量。坏增量不会部分写入，先前成功应用的帧保留。
 - `Prediction::reconcile` 接收权威状态与最后已应用的输入序号，再按顺序重放未确认输入。预测缓冲区满时返回 `WouldBlock`。为 `in_range` 单独保留权威位置历史。采样缺失、时间在未来或采样已过期时返回 `None`。宿主负责校验射击时刻并限制序列化数据大小。
 
 每个远端实体使用独立的 [Interpolation](src/netcode/presentation.rs) 缓冲区。按单调不减的到达时间插入完整状态，例如在收到 `Apply::Applied` 后从 `Replica::state` 提取位置。缓冲区允许 tick 乱序，忽略重复样本，只保留最近的若干步。到达抖动与迟到样本会在设定范围内增加渲染延迟。将上下限设为相同值可固定延迟。`sample(tick, fraction)` 扣除延迟后返回前后两个状态的引用和插值比例，超出保留范围则返回 `None`。实体瞬移、移除或更换数据流时重置缓冲区。
@@ -126,3 +127,7 @@ RUSTDOCFLAGS="-D missing_docs -D warnings" cargo +stable doc --locked --no-deps 
 ```
 
 Rust 测试覆盖[房间调度](tests/room.rs)、[匹配和视野](tests/gameplay.rs)、[场景代次](tests/scene.rs)、[状态同步](tests/netcode.rs)、[冻结和回放](tests/simulation.rs)、[存档恢复](tests/storage.rs)和[事务重试](tests/transaction.rs)。本地文件系统及进程退出测试无法证明部署环境下的断电持久性。
+
+## 弱网视图压测
+
+运行 `cargo +stable run --locked --release -p liltwire-game --example view_load -- buffered`，再将最后一个参数改为 `plain`。两种接收端使用相同的固定发送计划和随机种子，按 0%、2%、10% 模拟丢包。`need_full` 记录请求信号次数，发送方每 32 步固定发送全量帧。指标说明和复测记录见[路线图](../../ROADMAP.md#5-容量实测与后续工作)。

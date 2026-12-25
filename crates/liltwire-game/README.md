@@ -93,6 +93,7 @@ A successful enqueue confirms admission only. `subscribe().latest()` reads the c
 
 - [Grid](src/aoi.rs) indexes integer positions in sparse cells. `visible` excludes the observer, includes the radius boundary and sorts IDs. Keep a separate previous set per observer for `changes`. Filter private fields before publishing.
 - Record one [History](src/netcode.rs) per visibility scope. `frame` uses the last **applied** tick acknowledged by the client. An unavailable base or a patch with more entries than a full frame yields a full view. On `Apply::NeedFull`, request `frame(None)`. Reset history, replica, prediction and acknowledgements when the epoch changes.
+- To accept reordered deltas, use [BufferedReplica::new(epoch, max_entities, max_pending)](src/netcode/buffered.rs). `push` returns `None` for a missing future base or a superseded delta. Each distinct base holds only the newest delta. A matching base drains the chain. Acknowledge only `replica().tick()`. Request a full update on `Some(Apply::NeedFull)` after overflow or an unrecoverable gap. Bound bytes and wait time in the host. On timeout call `discard_pending()` and request a full view. Invalid patches leave the valid prefix installed.
 - `Prediction::reconcile` accepts an authoritative state and the last applied input sequence, then replays outstanding inputs in order. A full prediction buffer returns `WouldBlock`. Keep a separate authoritative position history for `in_range`. Missing, future or expired samples yield `None`. The host validates shot timing and bounds serialized data.
 
 Use one [Interpolation](src/netcode/presentation.rs) buffer per remote entity. Insert complete states with monotonic arrival times, for example from `Replica::state` after `Apply::Applied`. The buffer accepts out-of-order ticks, skips duplicates and retains the newest samples. Arrival jitter and late samples increase the delay within the configured tick bounds. Set both bounds equal for a fixed delay. `sample(tick, fraction)` subtracts that delay and returns two borrowed states and a blend fraction, or `None` outside the retained interval. Reset the buffer on teleport, despawn or stream change.
@@ -126,3 +127,7 @@ RUSTDOCFLAGS="-D missing_docs -D warnings" cargo +stable doc --locked --no-deps 
 ```
 
 The Rust suites cover [room scheduling](tests/room.rs), [matchmaking and visibility](tests/gameplay.rs), [scene generations](tests/scene.rs), [replication](tests/netcode.rs), [freeze and replay](tests/simulation.rs), [checkpoint recovery](tests/storage.rs) and [transaction retries](tests/transaction.rs). Local filesystem and process-exit tests do not establish power-loss durability on a deployment filesystem.
+
+## View load
+
+Run `cargo +stable run --locked --release -p liltwire-game --example view_load -- buffered` and repeat with `plain`. Both receivers use the same seeded packet schedule at 0%, 2% and 10% simulated loss. The sender emits a full checkpoint every 32 steps. The `need_full` counter measures requests, not extra packets sent.

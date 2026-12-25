@@ -251,3 +251,125 @@ fn postcard_round_trip_reconstructs_every_pair_of_small_rosters() -> io::Result<
     }
     Ok(())
 }
+
+fn update(tick: u64, base: Option<u64>) -> Frame<u64> {
+    Frame {
+        epoch: 1,
+        tick,
+        base,
+        entries: vec![(1, Some(tick))],
+    }
+}
+
+#[test]
+fn buffered_chains_reconstruct_every_arrival_order() -> io::Result<()> {
+    use liltwire_game::netcode::BufferedReplica;
+    let frames = [
+        update(0, None),
+        update(2, Some(0)),
+        update(4, Some(2)),
+        update(9, Some(4)),
+    ];
+    for a in 0..4 {
+        for b in (0..4).filter(|i| *i != a) {
+            for c in (0..4).filter(|i| *i != a && *i != b) {
+                let mut view = BufferedReplica::new(1, 2, 3)?;
+                for i in [a, b, c, 6 - a - b - c] {
+                    let old = view.replica().tick();
+                    let result = view.push(frames[i].clone())?;
+                    assert_ne!(result, Some(Apply::NeedFull));
+                    if result.is_none() {
+                        assert_eq!(view.replica().tick(), old);
+                    }
+                    let count = view.pending_len();
+                    view.push(frames[i].clone())?;
+                    assert_eq!(view.pending_len(), count);
+                }
+                assert_eq!(view.replica().tick(), Some(9));
+                assert_eq!(view.stats().applied, 4);
+                assert_eq!(view.stats().full, 1);
+                assert_eq!(view.stats().resyncs, 0);
+                assert_eq!(view.replica().state()[&1], 9);
+                assert_eq!(view.pending_len(), 0);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn buffered_gaps_and_superseded_bases_recover_with_bounded_memory() -> io::Result<()> {
+    use liltwire_game::netcode::BufferedReplica;
+    assert!(BufferedReplica::<u64>::new(1, 1, 0).is_err());
+    let mut view = BufferedReplica::new(1, 1, 1)?;
+    assert_eq!(view.push(update(0, None))?, Some(Apply::Applied));
+    assert_eq!(view.push(update(3, Some(2)))?, None);
+    assert_eq!(view.push(update(4, Some(2)))?, None);
+    assert_eq!(view.pending_len(), 1);
+    assert_eq!(view.push(update(2, Some(0)))?, Some(Apply::Applied));
+    assert_eq!(view.replica().tick(), Some(4));
+    assert_eq!(view.push(update(8, Some(6)))?, None);
+    assert_eq!(view.push(update(9, Some(8)))?, Some(Apply::NeedFull));
+    assert_eq!(view.pending_len(), 0);
+    assert_eq!(view.replica().tick(), Some(4));
+    view.push(update(11, Some(10)))?;
+    assert_eq!(view.push(update(12, None))?, Some(Apply::Applied));
+    assert_eq!(view.pending_len(), 0);
+    assert_eq!(view.push(update(11, Some(10)))?, Some(Apply::Stale));
+    view.push(update(19, Some(14)))?;
+    assert_eq!(view.push(update(15, Some(12)))?, Some(Apply::NeedFull));
+    assert_eq!(view.replica().tick(), Some(15));
+    assert_eq!(view.push(update(20, None))?, Some(Apply::Applied));
+    view.push(update(22, Some(21)))?;
+    view.discard_pending();
+    view.push(update(21, None))?;
+    assert_eq!(view.replica().tick(), Some(21));
+    assert_eq!(view.stats().resyncs, 2);
+    assert_eq!(view.stats().overflows, 1);
+    Ok(())
+}
+
+#[test]
+fn buffered_frames_are_validated_before_storage_and_again_at_their_base() -> io::Result<()> {
+    use liltwire_game::netcode::BufferedReplica;
+    let mut view = BufferedReplica::new(1, 2, 3)?;
+    let delta = update(4, Some(3));
+    for bad in [
+        Frame {
+            epoch: 2,
+            ..delta.clone()
+        },
+        Frame {
+            base: Some(4),
+            ..delta.clone()
+        },
+        Frame {
+            entries: vec![(0, None)],
+            ..delta.clone()
+        },
+        Frame {
+            entries: vec![(2, None), (2, None)],
+            ..delta.clone()
+        },
+        Frame {
+            entries: vec![(1, None), (2, None), (3, None)],
+            ..delta.clone()
+        },
+    ] {
+        assert_eq!(view.push(bad).unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(view.pending_len(), 0);
+    }
+    view.push(Frame {
+        entries: vec![(1, Some(99)), (2, None)],
+        ..delta
+    })?;
+    view.push(update(5, Some(4)))?;
+    assert_eq!(
+        view.push(update(3, None)).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(view.replica().state(), &BTreeMap::from([(1, 3)]));
+    assert_eq!(view.replica().tick(), Some(3));
+    assert_eq!(view.pending_len(), 0);
+    Ok(())
+}

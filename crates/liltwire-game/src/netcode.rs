@@ -6,6 +6,8 @@
 //! Hosts must authenticate the stream and bound decoded payload and input sizes.
 //! Counts here limit entities, retained ticks and queued inputs, not bytes.
 
+mod buffered;
+pub use buffered::{BufferedReplica, ViewStats};
 mod input;
 pub use input::{
     Input, InputAck, InputPacket, InputReceiver, InputSender, ReceivedInputs, TickEstimate,
