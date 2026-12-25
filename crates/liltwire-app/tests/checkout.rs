@@ -249,6 +249,35 @@ macro_rules! sql {
             assert!(shop.archive(1, 88, 50).await?);
             assert_eq!(accept().await?, (1, false));
             assert_eq!(shop.settlement(1, &bank).await?, Settlement::Confirmed(a));
+            #[cfg(feature = "ops")]
+            {
+                use liltwire_app::{
+                    commerce::{ReversalKind, ReversalNotice, ReversalState},
+                    ops::{OperatorIdentity, Permission},
+                };
+                let actor = |id| OperatorIdentity {
+                    id,
+                    permission: Permission::Admin,
+                };
+                let notice = ReversalNotice {
+                    order: 1,
+                    kind: ReversalKind::Refund,
+                    transaction: "charge-1".into(),
+                    reference: "refund-1".into(),
+                    provider: "local".into(),
+                    amount: Money::new("USD", 100)?,
+                    payer: Some("payer".into()),
+                    environment: Some("live".into()),
+                };
+                assert!(shop.open_reversal(actor(1), &notice, 51).await?);
+                shop.approve_reversal(actor(2), 1, 9, 52).await?;
+                let (x, y) =
+                    tokio::try_join!(shop.apply_reversal(1, &bank), shop.apply_reversal(1, &bank))?;
+                assert_eq!(x, y);
+                assert!(matches!(x, ReversalState::Recovered(_)));
+                assert_eq!(bank.balance(PLAYER, 7).await?, 0);
+                assert_eq!(bank.purchase_receipt(1).await?, Some(receipt));
+            }
             assert_eq!(queue.stats().await?.pending, 2);
             let mut topics = vec![];
             for _ in 0..2 {

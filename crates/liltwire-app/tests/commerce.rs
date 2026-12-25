@@ -268,3 +268,179 @@ async fn reconcile_detects_a_lost_reply_and_a_mismatched_bank_without_posting() 
     );
     Ok(())
 }
+
+#[cfg(feature = "ops")]
+mod reversals {
+    use super::*;
+    use liltwire_app::{
+        commerce::{ReversalKind, ReversalNotice, ReversalState},
+        ops::{OperatorIdentity, Permission},
+    };
+
+    fn actor(id: u64) -> OperatorIdentity {
+        OperatorIdentity {
+            id,
+            permission: Permission::Admin,
+        }
+    }
+    fn notice() -> ReversalNotice {
+        ReversalNotice {
+            order: 1,
+            kind: ReversalKind::Refund,
+            provider: "alipay".into(),
+            transaction: "tx1".into(),
+            reference: "refund-1".into(),
+            amount: Money::new("USD", 200).unwrap(),
+            payer: Some("verified".into()),
+            environment: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn archived_refund_is_reviewed_before_any_debit_and_replays_one_operation()
+    -> io::Result<()> {
+        let store = Store::memory();
+        let shop = Shop::new(store.clone());
+        start(store.clone()).await?;
+        assert!(shop.open_reversal(actor(1), &notice(), 60).await.is_err());
+        finish(store.clone()).await?;
+        shop.archive(1, 7, 50).await?;
+        let bank = Bank::new(store);
+        for mismatch in [
+            ReversalNotice {
+                amount: Money::new("USD", 100).unwrap(),
+                ..notice()
+            },
+            ReversalNotice {
+                transaction: "wrong".into(),
+                ..notice()
+            },
+            ReversalNotice {
+                provider: "apple".into(),
+                ..notice()
+            },
+            ReversalNotice {
+                environment: Some("test".into()),
+                ..notice()
+            },
+            ReversalNotice {
+                payer: None,
+                ..notice()
+            },
+        ] {
+            assert!(shop.open_reversal(actor(1), &mismatch, 60).await.is_err());
+        }
+        assert!(shop.open_reversal(actor(1), &notice(), 60).await?);
+        assert!(!shop.open_reversal(actor(1), &notice(), 61).await?);
+        assert!(
+            shop.open_reversal(
+                actor(1),
+                &ReversalNotice {
+                    kind: ReversalKind::Chargeback,
+                    ..notice()
+                },
+                61
+            )
+            .await
+            .is_err()
+        );
+        assert!(shop.apply_reversal(1, &bank).await.is_err());
+        assert!(shop.approve_reversal(actor(1), 1, 10, 65).await.is_err());
+        assert!(
+            shop.approve_reversal(
+                OperatorIdentity {
+                    id: 2,
+                    permission: Permission::Support
+                },
+                1,
+                10,
+                65
+            )
+            .await
+            .is_err()
+        );
+        assert!(shop.approve_reversal(actor(2), 1, 10, 65).await?);
+        assert!(!shop.approve_reversal(actor(2), 1, 10, 65).await?);
+        assert!(shop.approve_reversal(actor(3), 1, 11, 66).await.is_err());
+        assert_eq!(bank.balance(P, 2).await?, 14);
+        assert!(shop.apply_reversal(1, &Bank::memory()).await.is_err());
+        let (a, b) =
+            tokio::try_join!(shop.apply_reversal(1, &bank), shop.apply_reversal(1, &bank))?;
+        assert_eq!(a, b);
+        assert!(matches!(a, ReversalState::Recovered(_)));
+        assert_eq!(bank.balance(P, 2).await?, 0);
+        assert!(matches!(shop.status(1).await?, OrderStatus::Fulfilled(_)));
+        assert_eq!(shop.stock(7).await?, 2);
+        assert_eq!(shop.reversal(1).await?.review.unwrap().operator, 2);
+        assert!(shop.unresolved_reversals(1, 0, 32).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chargeback_with_insufficient_units_keeps_original_decision() -> io::Result<()> {
+        let s = Store::memory();
+        start(s.clone()).await?;
+        finish(s.clone()).await?;
+        let bank = Bank::new(s.clone());
+        let shop = Shop::new(s);
+        bank.debit(P, 2, 1, "spent", "item").await?;
+        shop.open_reversal(
+            actor(1),
+            &ReversalNotice {
+                kind: ReversalKind::Chargeback,
+                ..notice()
+            },
+            60,
+        )
+        .await?;
+        shop.approve_reversal(actor(2), 1, 10, 65).await?;
+        let decision = shop.apply_reversal(1, &bank).await?;
+        assert!(matches!(decision, ReversalState::Insufficient(_)));
+        bank.credit(P, 2, 1, "later", "bonus").await?;
+        assert_eq!(shop.apply_reversal(1, &bank).await?, decision);
+        assert_eq!(bank.balance(P, 2).await?, 14);
+        assert_eq!(shop.unresolved_reversals(1, 0, 32).await?[0].order, 1);
+        assert!(shop.resolve_reversal(actor(3), 1, 11, 70).await?);
+        assert!(!shop.resolve_reversal(actor(3), 1, 11, 70).await?);
+        let case = shop.reversal(1).await?;
+        assert_eq!(case.state, decision);
+        assert_eq!(case.resolution.unwrap().ticket, 11);
+        assert!(shop.unresolved_reversals(1, 0, 32).await?.is_empty());
+        Ok(())
+    }
+
+    #[cfg(feature = "fjall")]
+    #[tokio::test]
+    async fn reconcile_after_a_lost_debit_reply_and_restart() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let open = async || {
+            liltwire_app::storage::Database::fjall(tmp.path(), "reversal", Default::default())
+                .await
+                .map(Store::database)
+        };
+        {
+            let store = open().await?;
+            start(store.clone()).await?;
+            finish(store.clone()).await?;
+            let shop = Shop::new(store.clone());
+            shop.open_reversal(actor(1), &notice(), 60).await?;
+            shop.approve_reversal(actor(2), 1, 10, 65).await?;
+            Bank::new(store)
+                .debit(P, 2, 14, "shop:reversal:1", "refund")
+                .await?;
+        }
+        let store = open().await?;
+        let bank = Bank::new(store.clone());
+        let shop = Shop::new(store);
+        assert_eq!(
+            shop.unresolved_reversals(1, 0, 8).await?[0].state,
+            ReversalState::Approved
+        );
+        assert_eq!(
+            shop.apply_reversal(1, &bank).await?,
+            ReversalState::Recovered(2)
+        );
+        assert_eq!(bank.balance(P, 2).await?, 0);
+        Ok(())
+    }
+}

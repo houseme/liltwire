@@ -3,6 +3,10 @@
 //! Use one dedicated namespace per merchant and retain all idempotency records.
 mod archive;
 pub use archive::{ArchiveRecord, ShopStats};
+#[cfg(feature = "ops")]
+mod reversal;
+#[cfg(feature = "ops")]
+pub use reversal::{ReversalCase, ReversalKind, ReversalNotice, ReversalReview, ReversalState};
 
 use crate::{
     adapters::outbox::OutboxStore,
