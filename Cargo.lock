@@ -2030,6 +2030,7 @@ name = "liltwire-app"
 version = "0.1.0-beta.1"
 dependencies = [
  "async-trait",
+ "blake3",
  "bytes",
  "futures-util",
  "liltwire",

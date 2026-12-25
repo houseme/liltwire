@@ -51,6 +51,7 @@ fjall = ["dep:liltwire-storage", "liltwire-storage/fjall", "liltwire-providers/f
 sqlite = ["liltwire-providers/sqlite"]
 
 [dependencies]
+blake3.workspace = true
 liltwire-actor.workspace = true
 async-trait = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

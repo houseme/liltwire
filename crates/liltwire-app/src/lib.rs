@@ -108,6 +108,13 @@ pub use liltwire_observability as observability;
     feature = "redis",
     feature = "fjall"
 ))]
+pub mod recovery;
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "redis",
+    feature = "fjall"
+))]
 pub use liltwire_storage as storage;
 pub use server::{AppConfig, Server};
 pub use world::{
