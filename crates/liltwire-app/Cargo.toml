@@ -25,7 +25,7 @@ flags-http = ["flags", "liltwire-flags/http"]
 analytics = ["dep:liltwire-analytics"]
 api = ["dep:async-trait", "dep:serde_json", "dep:liltwire-api", "profile", "mailbox", "economy", "leaderboard"]
 default = []
-adapters = ["dep:liltwire-adapters"]
+adapters = ["dep:liltwire-adapters", "dep:async-trait"]
 kubernetes = ["adapters", "liltwire-adapters/kubernetes"]
 sql = ["postgres", "mysql"]
 providers = ["liltwire-providers/providers"]
@@ -89,6 +89,7 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+sqlx.workspace = true
 async-trait.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }

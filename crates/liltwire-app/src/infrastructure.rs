@@ -39,6 +39,50 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Shared generation floors on the same non-evicting CAS backend as profiles.
+/// Use a separate protected namespace and retain records across all restarts.
+#[cfg(feature = "profile")]
+#[derive(Clone)]
+pub struct AccountFloors(crate::profile::Store);
+
+#[cfg(feature = "profile")]
+impl AccountFloors {
+    /// Reuse one bounded pool. An in-memory store only covers local replicas.
+    pub fn new(store: crate::profile::Store) -> Self {
+        Self(store)
+    }
+}
+
+#[cfg(feature = "profile")]
+#[async_trait::async_trait]
+impl AccountVersionStore for AccountFloors {
+    async fn minimum_generation(&self, account: u64) -> io::Result<u64> {
+        if account == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.0.read(&format!("auth:floor:{account}")).await
+    }
+}
+
+#[cfg(feature = "profile")]
+#[async_trait::async_trait]
+impl crate::adapters::state::MutableAccountVersionStore for AccountFloors {
+    async fn raise(&self, account: u64, minimum: u64) -> io::Result<u64> {
+        if account == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if minimum == 0 {
+            return self.minimum_generation(account).await;
+        }
+        self.0
+            .update(&format!("auth:floor:{account}"), |current: &mut u64| {
+                *current = (*current).max(minimum);
+                Ok(*current)
+            })
+            .await
+    }
+}
+
 /// Trusted result of validating a login or reconnect frame.
 pub struct VerifiedLogin {
     /// The authorized account, character, region, realm and revocation generation.
@@ -46,6 +90,102 @@ pub struct VerifiedLogin {
     /// Stable, unique ticket ID and authenticated absolute expiry. Required when
     /// a replay store is installed. Never use raw credentials as the ID.
     pub ticket: Option<(String, SystemTime)>,
+}
+
+/// Raise the authoritative generation before notifying issuers and gateway
+/// control queues. On a partial notification failure retry with the same floor.
+/// Offline replicas must use the same store when they return.
+pub async fn revoke_account(
+    versions: &dyn crate::adapters::state::MutableAccountVersionStore,
+    account: u64,
+    minimum: u64,
+    worlds: &[crate::World],
+    bus: &dyn SessionControlTransport,
+    gateways: &[&str],
+) -> io::Result<u64> {
+    let report = revoke_account_report(versions, account, minimum, worlds, bus, gateways).await?;
+    if let Some((_, kind)) = report
+        .world_failures
+        .first()
+        .or(report.gateway_failures.first())
+    {
+        return Err((*kind).into());
+    }
+    Ok(report.floor)
+}
+
+/// Result after the shared account store confirmed the floor. Target indexes
+/// refer to the caller's input slices. Enqueue success does not confirm eviction.
+#[derive(Debug)]
+#[must_use = "check both failure lists and retry missing notifications"]
+pub struct RevocationReport {
+    /// Effective floor, which can exceed the requested minimum.
+    pub floor: u64,
+    /// Local issuers that could not apply the floor.
+    pub world_failures: Vec<(usize, ErrorKind)>,
+    /// Gateway queues that were unreachable or exceeded the fan-out deadline.
+    pub gateway_failures: Vec<(usize, ErrorKind)>,
+}
+
+/// Raise a durable floor before sending any control notices. Each phase has
+/// a five-second I/O deadline. At most sixteen gateway sends run concurrently.
+/// On a store timeout the write outcome is unknown. Retry the same minimum.
+pub async fn revoke_account_report(
+    versions: &dyn crate::adapters::state::MutableAccountVersionStore,
+    account: u64,
+    minimum: u64,
+    worlds: &[crate::World],
+    bus: &dyn SessionControlTransport,
+    gateways: &[&str],
+) -> io::Result<RevocationReport> {
+    use futures_util::{StreamExt, stream};
+    if account == 0 || minimum == 0 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let floor = timeout(DEADLINE, versions.raise(account, minimum)).await??;
+    if floor < minimum {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let world_failures = worlds
+        .iter()
+        .enumerate()
+        .filter_map(|(index, world)| {
+            world
+                .revoke_before(account, floor)
+                .err()
+                .map(|e| (index, e.kind()))
+        })
+        .collect();
+    let deadline = Instant::now() + DEADLINE;
+    let mut sends = stream::iter(gateways.iter().copied().enumerate())
+        .map(|(index, name)| async move {
+            let notice = SessionControl::Revoke {
+                account_id: account,
+                min_generation: floor,
+            };
+            let result = if Instant::now() >= deadline {
+                Err(io::Error::from(ErrorKind::TimedOut))
+            } else {
+                timeout_at(deadline, bus.send_control(name, notice))
+                    .await
+                    .map_err(io::Error::from)
+                    .and_then(|r| r)
+            };
+            (index, result)
+        })
+        .buffer_unordered(16);
+    let mut gateway_failures = Vec::new();
+    while let Some((index, result)) = sends.next().await {
+        if let Err(error) = result {
+            gateway_failures.push((index, error.kind()));
+        }
+    }
+    gateway_failures.sort_unstable_by_key(|(index, _)| *index);
+    Ok(RevocationReport {
+        floor,
+        world_failures,
+        gateway_failures,
+    })
 }
 
 /// A best-effort transition for a single gateway connection.

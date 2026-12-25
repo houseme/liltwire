@@ -186,6 +186,11 @@ mod endpoints {
         async fn authorize(&self, bearer: &str) -> Result<Session, ApiError> {
             let session = self.auth.authorize(bearer).await?;
             session.identity.validate().map_err(|_| ApiError::Denied)?;
+            #[cfg(feature = "adapters")]
+            self.world
+                .check_generation(session.identity)
+                .await
+                .map_err(error)?;
             owned_profile(&self.services.profiles, session.identity)
                 .await
                 .map_err(|e| {
@@ -203,7 +208,8 @@ mod endpoints {
     impl<A: Authorize> Router for GameApi<A> {
         async fn login(&self, session: Session) -> Result<LoginTicket, ApiError> {
             self.world
-                .issue_login(session.identity, session.last_sequence)
+                .issue_checked(session.identity, session.last_sequence)
+                .await
                 .map_err(error)
         }
         async fn profile(&self, id: Identity) -> ApiResponse {

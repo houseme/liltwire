@@ -2060,6 +2060,7 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
+ "sqlx",
  "tempfile",
  "tokio",
  "tokio-util",

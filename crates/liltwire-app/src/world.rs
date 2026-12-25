@@ -107,6 +107,28 @@ impl Context {
         })
     }
 
+    /// Check the shared account floor and then the local writer generation
+    /// after waiting for a queue or external service. This is a sampled check.
+    /// A durable effect must still fence its own commit and handle retries.
+    #[cfg(feature = "adapters")]
+    pub async fn revalidate(&self) -> Result<(), Failure> {
+        let world = World(self.runtime.upgrade().ok_or(Failure::Stale)?);
+        if let Some(id) = self.identity {
+            world
+                .check_generation(id)
+                .await
+                .map_err(|e| match e.kind() {
+                    io::ErrorKind::PermissionDenied => Failure::Stale,
+                    io::ErrorKind::TimedOut => Failure::Timeout,
+                    _ => Failure::Internal,
+                })?;
+        }
+        if world.online_generation(self.player) != Some(self.generation) {
+            return Err(Failure::Stale);
+        }
+        Ok(())
+    }
+
     /// Borrow the nearest value of this type supplied by upstream [Next::run_with].
     /// Lookup walks the command's extensions from newest to oldest.
     pub fn extension<T: Send + Sync + 'static>(&self) -> Option<&T> {
@@ -144,9 +166,7 @@ impl Context {
         }
         let runtime = self.runtime.upgrade().ok_or(Failure::Stale)?;
         let (bus, resolver) = runtime.app.push.as_ref().ok_or(Failure::Internal)?;
-        if runtime.registry.online_generation(self.player) != Some(self.generation) {
-            return Err(Failure::Stale);
-        }
+        self.revalidate().await?;
         let payload = encode(value)?;
         bus.push(resolver.as_ref(), target, E::ID, &payload)
             .await
@@ -260,6 +280,10 @@ impl Routes {
 
 /// Assemble routes, admission checks and lifecycle hooks for a single authorization scope.
 pub struct WorldBuilder {
+    #[cfg(feature = "adapters")]
+    versions: Option<Arc<dyn crate::adapters::state::AccountVersionStore>>,
+    #[cfg(feature = "adapters")]
+    account_recheck: Option<Duration>,
     #[cfg(feature = "moderation")]
     moderation: Option<Arc<crate::moderation::ModerationService>>,
     #[cfg(feature = "adapters")]
@@ -275,6 +299,10 @@ pub struct WorldBuilder {
 impl WorldBuilder {
     fn new(room: u64, login: Login, idle: Option<Duration>) -> Self {
         Self {
+            #[cfg(feature = "adapters")]
+            versions: None,
+            #[cfg(feature = "adapters")]
+            account_recheck: None,
             #[cfg(feature = "moderation")]
             moderation: None,
             #[cfg(feature = "adapters")]
@@ -286,6 +314,30 @@ impl WorldBuilder {
             guards: vec![],
             layers: vec![],
         }
+    }
+
+    /// Require a shared generation floor for issuance, login, resume and live activity.
+    /// Use [World::issue_checked] for this World and the same store on every gateway.
+    #[cfg(feature = "adapters")]
+    pub fn account_versions(
+        mut self,
+        versions: Arc<dyn crate::adapters::state::AccountVersionStore>,
+    ) -> io::Result<Self> {
+        if !matches!(self.login, Login::Ticket(_)) {
+            return Err(invalid("account versions require a ticketed World"));
+        }
+        self.versions = Some(versions);
+        Ok(self)
+    }
+
+    /// Recheck the shared generation even on quiet connections. Losing a
+    /// control notice cannot keep an idle writer indefinitely. Defaults to
+    /// 15 seconds with [Self::account_versions]. Requires that store and an
+    /// interval of at least one millisecond. Validated by [Self::build].
+    #[cfg(feature = "adapters")]
+    pub fn account_recheck_interval(mut self, period: Duration) -> Self {
+        self.account_recheck = Some(period);
+        self
     }
 
     /// Check authoritative sanctions before both ticket redemption and resume.
@@ -401,6 +453,14 @@ impl WorldBuilder {
             .is_some_and(|d| d.is_zero() || tokio::time::Instant::now().checked_add(d).is_none())
         {
             return Err(invalid("invalid session idle timeout"));
+        }
+        #[cfg(feature = "adapters")]
+        if self.account_recheck.is_some_and(|period| {
+            self.versions.is_none()
+                || period < Duration::from_millis(1)
+                || tokio::time::Instant::now().checked_add(period).is_none()
+        }) {
+            return Err(invalid("invalid account generation recheck policy"));
         }
         let registry = match &self.login {
             Login::Credential(_) => SessionRegistry::new(capacity, grace)?,
@@ -526,8 +586,39 @@ impl Player {
     pub(crate) fn logout(self) {
         self.session.logout();
     }
-    pub(crate) fn revoked(&self) -> impl Future<Output = ()> + Send + use<> {
-        self.session.revoked()
+    pub(crate) fn revoked<'a>(
+        &self,
+        world: &'a World,
+    ) -> impl Future<Output = io::Result<()>> + Send + use<'a> {
+        let revoked = self.session.revoked();
+        #[cfg(feature = "adapters")]
+        let identity = self.session.identity();
+        async move {
+            #[cfg(feature = "adapters")]
+            if let Some(id) = identity
+                && world.0.app.versions.is_some()
+            {
+                let period = world
+                    .0
+                    .app
+                    .account_recheck
+                    .unwrap_or(Duration::from_secs(15));
+                let monitor = async {
+                    loop {
+                        tokio::time::sleep(period).await;
+                        world.check_generation(id).await?;
+                    }
+                };
+                return tokio::select! {
+                    () = revoked => Ok(()),
+                    result = monitor => result,
+                };
+            }
+            #[cfg(not(feature = "adapters"))]
+            let _ = world;
+            revoked.await;
+            Ok(())
+        }
     }
     pub(crate) fn renew_ticket(&mut self, presented: &[u8]) -> io::Result<([u8; 32], u32)> {
         let ttl = self.session.renew_ticket(presented)?;
@@ -635,6 +726,25 @@ impl World {
     /// revoked identity and [io::ErrorKind::WouldBlock] when pending grants
     /// reach capacity. A grant alone does not reserve a player seat.
     pub fn issue_login(&self, identity: Identity, last_sequence: u64) -> io::Result<LoginTicket> {
+        #[cfg(feature = "adapters")]
+        if self.0.app.versions.is_some() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        self.issue(identity, last_sequence)
+    }
+
+    /// Issue a ticket after consulting the configured shared revocation floor.
+    pub async fn issue_checked(
+        &self,
+        identity: Identity,
+        last_sequence: u64,
+    ) -> io::Result<LoginTicket> {
+        #[cfg(feature = "adapters")]
+        self.check_generation(identity).await?;
+        self.issue(identity, last_sequence)
+    }
+
+    fn issue(&self, identity: Identity, last_sequence: u64) -> io::Result<LoginTicket> {
         if self.admissions_closed() {
             return Err(io::ErrorKind::NotConnected.into());
         }
@@ -785,8 +895,36 @@ impl World {
         }
     }
 
-    #[cfg(feature = "moderation")]
-    pub(crate) async fn check_moderation(&self, login: &[u8]) -> io::Result<()> {
+    #[cfg(feature = "adapters")]
+    pub(crate) async fn check_generation(&self, id: Identity) -> io::Result<()> {
+        if let Some(store) = &self.0.app.versions {
+            let floor = timeout(DEADLINE, store.minimum_generation(id.account_id)).await??;
+            if id.generation < floor {
+                self.revoke_before(id.account_id, floor)?;
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "adapters")]
+    pub(crate) async fn check_live(&self, player: &Player) -> io::Result<()> {
+        if let Some(id) = player.session.identity() {
+            self.check_generation(id).await?;
+        }
+        if !player.current() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "adapters")]
+    pub(crate) async fn check_ticket(&self, login: &[u8]) -> io::Result<()> {
+        if self.0.app.versions.is_some() {
+            self.check_generation(self.verify_ticket(login)?.identity)
+                .await?;
+        }
+        #[cfg(feature = "moderation")]
         if let Some(service) = &self.0.app.moderation {
             service
                 .check_identity(self.verify_ticket(login)?.identity)
@@ -901,6 +1039,14 @@ impl World {
             if !session.is_current() {
                 return Err(Failure::Stale);
             }
+            #[cfg(feature = "adapters")]
+            self.check_live(player).await.map_err(|e| {
+                if e.kind() == io::ErrorKind::PermissionDenied {
+                    Failure::Stale
+                } else {
+                    Failure::Busy
+                }
+            })?;
             let entry = self
                 .0
                 .app
@@ -934,7 +1080,7 @@ impl World {
             for guard in &self.0.app.guards {
                 guard(&ctx)?;
             }
-            Next {
+            let result = Next {
                 ctx: &ctx,
                 session,
                 global: &self.0.app.layers,
@@ -942,7 +1088,14 @@ impl World {
                 handler: &entry.handler,
             }
             .run(data)
-            .await
+            .await?;
+            // The account can be revoked while a handler is suspended. Keep
+            // the final check inside the same lane and original deadline.
+            #[cfg(feature = "adapters")]
+            if self.0.app.versions.is_some() {
+                ctx.revalidate().await?;
+            }
+            Ok(result)
         };
         self.0.calls.fetch_add(1, Relaxed);
         let result =

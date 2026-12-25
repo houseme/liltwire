@@ -89,7 +89,8 @@ impl World {
             region_id: admission.region_id,
             realm_id: admission.realm_id,
         };
-        self.issue_login(identity, admission.last_sequence)
+        self.issue_checked(identity, admission.last_sequence)
+            .await
             .map_err(|error| match error.kind() {
                 ErrorKind::PermissionDenied => ProviderError::InvalidCredentials,
                 _ => ProviderError::Unavailable,

@@ -348,3 +348,105 @@ async fn account_canary_cutover_and_rollback_keep_live_links_and_verified_resume
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn shared_revocation_reaches_two_gateways_and_a_restarted_issuer() -> io::Result<()> {
+    use liltwire_app::adapters::state::{MemoryAccountVersionStore, MutableAccountVersionStore};
+    let versions = Arc::new(MemoryAccountVersionStore::new());
+    let issuer = |room| {
+        World::ticketed(
+            room,
+            TicketPolicy {
+                region_id: 7,
+                realm_id: 1,
+                ..Default::default()
+            },
+        )
+        .account_versions(versions.clone())?
+        .mount(Profile)?
+        .build(4, WAIT)
+    };
+    let mut clients = Vec::new();
+    let stop = CancellationToken::new();
+    let mut tasks = Vec::new();
+    let mut issuers = Vec::new();
+    for n in 1..=2 {
+        let world = issuer(n)?;
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let mut config = AppConfig {
+            listen: bind,
+            world: bind,
+            gateway_admin: bind,
+            world_admin: bind,
+            capacity: 8,
+        };
+        let backend = Server::world(&config, world.clone()).await?;
+        config.world = backend.local_addr()?;
+        let w = world.clone();
+        let mut adapters = GatewayAdapters::new(&format!("gateway-{n}"), move |frame| {
+            std::future::ready(w.verify_ticket(&frame))
+        });
+        adapters.versions = Some(versions.clone());
+        let gateway = Server::gateway(&config)
+            .await?
+            .with_gateway_adapters(adapters)?;
+        let addr = gateway.local_addr()?;
+        for service in [backend, gateway] {
+            let quit = stop.clone();
+            tasks.push(tokio::spawn(service.run_until(async move {
+                quit.cancelled().await;
+                Ok(())
+            })));
+        }
+        let ticket = world.issue_checked(id(1), 0).await?;
+        let mut c = Client::login(
+            Tcp::connect(addr, TcpConfig::plain()).await?,
+            ticket.as_bytes(),
+        )
+        .await?;
+        assert_eq!(c.call::<Profile>(()).await?.0, n);
+        clients.push((addr, c, world.issue_checked(id(1), 1).await?));
+        issuers.push(world);
+    }
+    versions.raise(6, 3).await?;
+    for (addr, mut client, old) in clients {
+        assert!(client.call::<Profile>(()).await.is_err());
+        assert!(
+            Client::resume(
+                Tcp::connect(addr, TcpConfig::plain()).await?,
+                client.disconnect()
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            Client::login(
+                Tcp::connect(addr, TcpConfig::plain()).await?,
+                old.as_bytes()
+            )
+            .await
+            .is_err()
+        );
+    }
+    let restarted = issuer(1)?;
+    assert!(restarted.issue_checked(id(1), 0).await.is_err());
+    let ticket = restarted
+        .issue_checked(
+            Identity {
+                generation: 3,
+                ..id(1)
+            },
+            0,
+        )
+        .await?;
+    restarted
+        .local_client(ticket.as_bytes())
+        .await?
+        .logout()
+        .await?;
+    stop.cancel();
+    for task in tasks {
+        timeout(WAIT, task).await???;
+    }
+    Ok(())
+}

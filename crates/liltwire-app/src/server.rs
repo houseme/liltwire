@@ -713,8 +713,8 @@ impl World {
                 loop {
                     match peer.recv().await? {
                         Some(Message::Data(login)) => {
-                            #[cfg(feature = "moderation")]
-                            self.check_moderation(&login).await?;
+                            #[cfg(feature = "adapters")]
+                            self.check_ticket(&login).await?;
                             return io::Result::Ok(login);
                         }
                         Some(Message::Freeze) => peer.reject_freeze().await?,
@@ -735,13 +735,13 @@ impl World {
             result => result?,
         };
         peer.send(reply)?;
-        let revoked = player.revoked();
+        let revoked = player.revoked(self);
         let idle = self.idle_timeout();
         let timer = tokio::time::sleep(idle.unwrap_or_default());
         tokio::pin!(revoked, timer);
         loop {
             let packet = tokio::select! {
-                () = &mut revoked => return Ok(()),
+                result = &mut revoked => return result,
                 () = &mut timer, if idle.is_some() => return Err(ErrorKind::TimedOut.into()),
                 packet = peer.recv() => match packet? {
                     None => return Ok(()),
@@ -754,6 +754,8 @@ impl World {
                 },
                 event = player.events.recv() => {
                     let Some(event) = event else { return Ok(()) };
+                    #[cfg(feature = "adapters")]
+                    self.check_live(&player).await?;
                     if !player.current() { return Ok(()) }
                     peer.send(event)?;
                     continue;
@@ -769,8 +771,12 @@ impl World {
                 return peer.finish(Bytes::from_static(&[0x83])).await;
             }
             let (response, active) = if packet.as_ref() == HEARTBEAT {
+                #[cfg(feature = "adapters")]
+                self.check_live(&player).await?;
                 (Bytes::from_static(HEARTBEAT_ACK), true)
             } else if let Some(ticket) = packet.strip_prefix(RENEW) {
+                #[cfg(feature = "adapters")]
+                self.check_live(&player).await?;
                 if ticket.len() != 32 {
                     return Err(ErrorKind::InvalidData.into());
                 }
