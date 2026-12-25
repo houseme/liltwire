@@ -60,7 +60,7 @@ Check the [independent revision floor](../../crates/liltwire-cluster/README.md#i
 | Missing sequence or dead letter | Check Subscription::next_sequence, the original event and prior effects. Record operator, reason and result through ReplayBook | Ordered progress, one effect per business ID and reviewed unknown outcomes |
 | Interrupted matchmaking or settlement | Look up the original room before creating another. Retry frozen partitions with the same settlement ID. Export archives after settlement | One room per party. Verify global ranking, rewarded and unrewarded balances and all partitions |
 
-See [production readiness](production-readiness.md). Single-authority file locking does not provide cross-host arbitration. Reversals recover eligible ledger credits. Provider refunds, partial refunds, disputed fulfillment and stock restoration require separate checks.
+See [production readiness](production-readiness.md). Single-authority file locking does not provide cross-host arbitration. Reversals recover eligible ledger credits. A fulfilled order allows one reversal covering all or some whole items. Provider refunds, multiple refunds, fractional amounts, disputed fulfillment and stock restoration require separate checks.
 
 ## 5. Social controls per realm
 

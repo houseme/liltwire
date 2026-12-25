@@ -1,4 +1,4 @@
-//! Record independently verified, full-order reversals. Only an approved case
+//! Record independently verified reversals. Only an approved case
 //! can debit in-game units. No API in this module initiates a provider refund.
 use super::{
     Action, AssetKind, Economy, Money, OrderStatus, Request, Settlement, Shop, TransferState,
@@ -17,6 +17,37 @@ pub enum ReversalKind {
     Refund,
     /// The provider confirmed a final chargeback.
     Chargeback,
+    /// One final refund of whole items, strictly fewer than were purchased.
+    /// Upgrade every reader before persisting this variant.
+    PartialRefund {
+        /// Item count verified by the merchant against the refund evidence.
+        quantity: u32,
+    },
+}
+
+impl ReversalKind {
+    // Use only the immutable checkout. Divide before multiplying so even a
+    // large original order can be reversed without overflow or rounding.
+    fn amounts(self, order: &super::Order) -> io::Result<(Money, u64)> {
+        let mut amount = order.total.clone();
+        let Self::PartialRefund { quantity } = self else {
+            return Ok((amount, order.units));
+        };
+        let purchased = order.purchase.quantity;
+        if quantity == 0 || quantity >= purchased {
+            return Err(InvalidInput.into());
+        }
+        if amount.minor_units <= 0
+            || amount.minor_units % i64::from(purchased) != 0
+            || order.units == 0
+            || !order.units.is_multiple_of(u64::from(purchased))
+        {
+            return Err(InvalidData.into());
+        }
+        amount.minor_units = amount.minor_units / i64::from(purchased) * i64::from(quantity);
+        let units = order.units / u64::from(purchased) * u64::from(quantity);
+        Ok((amount, units))
+    }
 }
 
 /// Trusted provider reconciliation result. Never accept this from a client
@@ -32,7 +63,7 @@ pub struct ReversalNotice {
     pub transaction: String,
     /// Provider refund or chargeback reference, unique within the channel.
     pub reference: String,
-    /// Positive full amount in the original currency.
+    /// Verified reversal amount in the original currency.
     pub amount: Money,
     /// Payer binding from the original charge.
     pub payer: Option<String>,
@@ -79,7 +110,7 @@ pub struct ReversalCase {
     pub submitted_at: u64,
     /// Last confirmed ledger workflow state.
     pub state: ReversalState,
-    /// Independent approval authorizing one full in-game debit.
+    /// Independent approval authorizing the exact in-game debit.
     pub review: Option<ReversalReview>,
     /// Manual closure of a submitted or insufficient case. It issues no debit.
     pub resolution: Option<ReversalReview>,
@@ -95,8 +126,9 @@ fn key(id: u64) -> String {
 impl Shop {
     /// Open a case against a fulfilled order, including an archived one. The
     /// provider reference is permanently bound before recording the case.
-    /// Retry interrupted submissions with identical evidence. Partial refunds
-    /// and orders still in fulfillment require separate manual reconciliation.
+    /// Retry interrupted submissions with identical evidence. Only one case
+    /// is permitted per order, even for a partial refund. Multiple refunds
+    /// and orders still in fulfillment require manual reconciliation.
     pub async fn open_reversal(
         &self,
         actor: OperatorIdentity,
@@ -115,10 +147,11 @@ impl Shop {
         let OrderStatus::Fulfilled(credit) = order.state else {
             return Err(WouldBlock.into());
         };
+        let (amount, _) = notice.kind.amounts(&order)?;
         if at < order.paid_at
             || order.transaction.as_ref() != Some(&notice.transaction)
             || order.purchase.provider != notice.provider
-            || order.total != notice.amount
+            || amount != notice.amount
             || order.purchase.environment != notice.environment
             || order.purchase.payer != notice.payer
         {
@@ -208,7 +241,7 @@ impl Shop {
             .collect())
     }
 
-    /// Approve exactly one recovery against a verified full reversal.
+    /// Approve exactly one recovery against a verified reversal.
     pub async fn approve_reversal(
         &self,
         actor: OperatorIdentity,
@@ -306,14 +339,16 @@ impl Shop {
         if Self::check_credit(&order, bank).await? != Settlement::Confirmed(case.credit) {
             return Err(InvalidData.into());
         }
+        let (_, units) = case.kind.amounts(&order)?;
         let debit = Request {
             player: order.purchase.player,
             asset: AssetKind::Currency(order.currency),
             action: Action::Debit,
-            amount: order.units,
+            amount: units,
             request_id: format!("shop:reversal:{id}"),
             reason: match case.kind {
                 ReversalKind::Refund => "refund",
+                ReversalKind::PartialRefund { .. } => "partial_refund",
                 ReversalKind::Chargeback => "chargeback",
             }
             .into(),
@@ -339,6 +374,7 @@ impl Shop {
             .update(&key(id), |cases: &mut Cases| {
                 let current = cases.get_mut(&id).ok_or(InvalidData)?;
                 if current.review != case.review
+                    || current.kind != case.kind
                     || current.reference != case.reference
                     || !(current.state == ReversalState::Approved || current.state == result)
                 {

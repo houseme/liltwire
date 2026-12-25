@@ -491,6 +491,113 @@ mod reversals {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn partial_refund_reconciles_a_lost_reply_and_excludes_another_case() -> io::Result<()> {
+        let store = Store::memory();
+        start(store.clone()).await?;
+        finish(store.clone()).await?;
+        let shop = Shop::new(store.clone());
+        let bank = Bank::new(store);
+        let partial = ReversalNotice {
+            kind: ReversalKind::PartialRefund { quantity: 1 },
+            amount: Money::new("USD", 100).unwrap(),
+            ..notice()
+        };
+        shop.open_reversal(actor(1), &partial, 60).await?;
+        let other = ReversalNotice {
+            reference: "different".into(),
+            ..partial
+        };
+        assert_eq!(
+            shop.open_reversal(actor(1), &other, 61)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        shop.approve_reversal(actor(2), 1, 10, 65).await?;
+        let receipt = bank
+            .debit(P, 2, 7, "shop:reversal:1", "partial_refund")
+            .await?;
+        assert_eq!(
+            shop.apply_reversal(1, &bank).await?,
+            ReversalState::Recovered(receipt.operation_id)
+        );
+        assert_eq!(bank.balance(P, 2).await?, 7);
+        // Existing Postcard discriminants are part of the durable journal format.
+        assert_eq!(postcard::to_allocvec(&ReversalKind::Refund).unwrap(), [0]);
+        assert_eq!(
+            postcard::to_allocvec(&ReversalKind::Chargeback).unwrap(),
+            [1]
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "fjall")]
+    #[tokio::test]
+    async fn partial_refund_requires_exact_items_and_replays_after_restart() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let open = async || {
+            liltwire_app::storage::Database::fjall(tmp.path(), "partial", Default::default())
+                .await
+                .map(Store::database)
+        };
+        let refund = |quantity, amount| ReversalNotice {
+            kind: ReversalKind::PartialRefund { quantity },
+            amount: Money::new("USD", amount).unwrap(),
+            ..notice()
+        };
+        {
+            let store = open().await?;
+            let shop = Shop::new(store.clone());
+            start(store.clone()).await?;
+            assert!(
+                shop.open_reversal(actor(1), &refund(1, 100), 60)
+                    .await
+                    .is_err()
+            );
+            finish(store.clone()).await?;
+            shop.archive(1, 7, 50).await?;
+            for bad in [
+                refund(0, 100),
+                refund(2, 200),
+                refund(3, 300),
+                refund(1, 99),
+                refund(1, 101),
+                ReversalNotice {
+                    amount: Money::new("EUR", 100).unwrap(),
+                    ..refund(1, 100)
+                },
+            ] {
+                assert!(shop.open_reversal(actor(1), &bad, 60).await.is_err());
+            }
+            assert!(shop.open_reversal(actor(1), &refund(1, 100), 60).await?);
+            assert!(!shop.open_reversal(actor(1), &refund(1, 100), 61).await?);
+            assert!(shop.open_reversal(actor(1), &notice(), 61).await.is_err());
+            assert!(shop.approve_reversal(actor(1), 1, 10, 65).await.is_err());
+            shop.approve_reversal(actor(2), 1, 10, 65).await?;
+            let bank = Bank::new(store);
+            let (a, b) =
+                tokio::try_join!(shop.apply_reversal(1, &bank), shop.apply_reversal(1, &bank))?;
+            assert_eq!(a, b);
+            assert!(matches!(a, ReversalState::Recovered(_)));
+        }
+        let store = open().await?;
+        let bank = Bank::new(store.clone());
+        let shop = Shop::new(store);
+        assert!(matches!(
+            shop.apply_reversal(1, &bank).await?,
+            ReversalState::Recovered(_)
+        ));
+        assert_eq!(bank.balance(P, 2).await?, 7);
+        assert_eq!(shop.stock(7).await?, 2);
+        assert_eq!(
+            shop.reversal(1).await?.kind,
+            ReversalKind::PartialRefund { quantity: 1 }
+        );
+        Ok(())
+    }
+
     #[cfg(feature = "fjall")]
     #[tokio::test]
     async fn reconcile_after_a_lost_debit_reply_and_restart() -> io::Result<()> {
