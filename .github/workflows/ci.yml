@@ -1,0 +1,69 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  workspace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Check formatting
+        run: cargo +stable fmt --all --check
+      - name: Test default features
+        run: cargo +stable test --locked --workspace
+      - name: Check released contracts, game configuration and rollback target
+        run: |
+          cargo +stable run --locked -p liltwire-cli -- protocol check crates/liltwire-protocol/tests/fixtures/business_v1.rs crates/liltwire-app/src/business.rs
+          cargo +stable run --locked -p liltwire-cli -- protocol release crates/liltwire-protocol/tests/fixtures/encounter_v1.rs tools/liltwire-cli/templates/lib.rs tools/liltwire-cli/templates/rules.toml tools/liltwire-cli/tests/fixtures/encounter-release.toml > target/release-proof.toml
+          cat target/release-proof.toml
+      - name: Check generated SDKs and reconnect in headless Chrome
+        run: |
+          npm install --prefix "$RUNNER_TEMP/liltwire-sdk" --no-save --ignore-scripts typescript@5.9.3
+          export PATH="$RUNNER_TEMP/liltwire-sdk/node_modules/.bin:$PATH"
+          cargo +stable test --locked -p liltwire-protocol --test generate -- --include-ignored
+          cargo +stable test --locked -p liltwire-app --test browser -- --include-ignored
+      - name: Test opt-in runtime and durable rollout
+        run: |
+          cargo +stable test --locked -p liltwire-app --features tellus --test tellus
+          cargo +stable test --locked -p liltwire-app --features adapters,fjall --test rollout_store
+          cargo +stable test --locked -p liltwire-app --features commerce,social,ops,fjall --test commerce --test social --test checkout --test rollout_store --test crash_recovery
+          cargo +stable test --locked -p liltwire-matchmaking --features fjall
+      - name: Check all features and targets
+        run: cargo +stable clippy --locked --workspace --all-features --all-targets -- -D warnings
+      - name: Test all features
+        run: cargo +stable test --locked --workspace --all-features
+      - name: Check API documentation
+        env:
+          RUSTDOCFLAGS: -D warnings -D missing_docs
+        run: cargo +stable doc --locked --workspace --all-features --no-deps
+      - name: Generate and test a standalone game
+        run: |
+          game="$(mktemp -d)"
+          cargo +stable run --locked -p liltwire-cli -- init all --dir "$game"
+          cd "$game"
+          cargo +stable generate-lockfile
+          cargo +stable test --locked
+          cargo +stable test --locked --features tellus
+          cargo +stable check --locked --features adapters,fjall
+          cargo +stable check --locked --features commerce,social,fjall
