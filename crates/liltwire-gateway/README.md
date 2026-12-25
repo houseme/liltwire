@@ -205,3 +205,7 @@ cargo +stable rustdoc --locked -p liltwire-gateway --lib -- -D missing_docs -D w
 ```
 
 Tests need loopback sockets. The [load check](examples/gateway_load.rs) runs 32 local clients with 300 requests per phase and a 3,000 ms reply timeout. It checks counter continuity before, during and after migration. Verify cross-host behavior, failure recovery and sustained capacity separately.
+
+## Upstream TLS and rotation
+
+Install `Gateway::set_backend_tls` or `Server::with_backend_tls` before serving. Supply a `TlsClient` for the shared service name and trust roots. Probes, attach, handoff and retirement use the same policy. Configure a `TlsListener` with client verification as appropriate and pass accepted sessions to `World::serve_backend`. Rotation affects new connections. Drain existing connections when retiring credentials. See [rotation tests](tests/handoff.rs).

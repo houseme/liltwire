@@ -205,3 +205,7 @@ cargo +stable rustdoc --locked -p liltwire-gateway --lib -- -D missing_docs -D w
 ```
 
 测试需要回环套接字。[负载检查](examples/gateway_load.rs)使用 32 个本地客户端，每阶段各发 300 个请求，单次回复超时为 3,000 毫秒，检查迁移前、中、后的计数连续性。跨主机行为、故障恢复和持续负载能力仍需单独验证。
+
+## 上游 TLS 与轮换
+
+在接受连接前调用 `Gateway::set_backend_tls`，或在应用网关上调用 `Server::with_backend_tls`，传入验证共同服务名和根证书的 `TlsClient`。同一策略用于探测、接入、迁移与下线控制。World 端由宿主配置 `TlsListener`，按需验证客户端证书，再调用 `World::serve_backend`。替换 TLS 客户端只影响后续连接，证书失效时需排空旧连接。见[轮换测试](tests/handoff.rs)。

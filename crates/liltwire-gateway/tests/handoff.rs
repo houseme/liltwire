@@ -839,3 +839,43 @@ async fn rollout_cutover_keeps_established_sessions_and_rollback_fences_a_prepar
     old.close().await;
     assert_eq!(gateway.stats().active_sessions, 0);
 }
+
+#[tokio::test]
+async fn verified_backend_tls_rotates_without_a_plaintext_fallback() -> io::Result<()> {
+    use liltwire::tls::{TlsClient, TlsListener, server_config_builder};
+    use rustls::{RootCertStore, pki_types::PrivatePkcs8KeyDer};
+    let id = rcgen::generate_simple_self_signed(vec!["world.test".into()]).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(id.cert.der().clone()).unwrap();
+    let server = server_config_builder()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![id.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(id.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    let a = TcpListener::bind("127.0.0.1:0").await?;
+    let b = TcpListener::bind("127.0.0.1:0").await?;
+    let gateway = Gateway::new(config(&a, &b, 1, "a", 2))?;
+    let addr = a.local_addr()?;
+    let mut listener = TlsListener::from_listener(
+        a,
+        server.into(),
+        TcpConfig::plain(),
+        2.try_into().unwrap(),
+        IO_TIMEOUT,
+    )?;
+    let client =
+        |roots| TlsClient::new(roots, "world.test".try_into().unwrap(), IO_TIMEOUT, None).unwrap();
+    gateway.set_backend_tls(client(RootCertStore::empty()));
+    let (_, bad) = tokio::join!(listener.accept(), gateway.connect_backend(addr));
+    assert!(bad.is_err());
+    gateway.set_backend_tls(client(roots));
+    let (accepted, mut connected) =
+        tokio::try_join!(listener.accept(), gateway.connect_backend(addr))?;
+    connected.try_send(Bytes::from_static(b"probe"), Policy::Required)?;
+    let mut accepted = accepted;
+    assert_eq!(accepted.recv().await?.unwrap(), b"probe"[..]);
+    Ok(())
+}

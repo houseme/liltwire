@@ -66,14 +66,23 @@ impl TlsClient {
     ) -> io::Result<TcpSession> {
         config.ensure_plain()?;
         let permit = config.connection_permit()?;
+        let stream = self.connect_stream(address).await?;
+        stream.get_ref().0.set_nodelay(config.nodelay())?;
+        TcpSession::start(stream, config, Role::Client, permit)
+    }
+
+    /// Open a verified stream for protocols requiring synchronous frame writes.
+    /// The caller bounds connection concurrency and the TCP connect deadline.
+    pub async fn connect_stream(
+        &self,
+        address: impl ToSocketAddrs,
+    ) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
         let stream = TcpStream::connect(address).await?;
-        stream.set_nodelay(config.nodelay())?;
-        let stream = timeout(
+        timeout(
             self.handshake_timeout,
             self.connector.connect(self.server_name.clone(), stream),
         )
-        .await??;
-        TcpSession::start(stream, config, Role::Client, permit)
+        .await?
     }
 }
 

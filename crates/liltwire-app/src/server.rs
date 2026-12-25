@@ -260,6 +260,16 @@ impl Server {
         Ok(self)
     }
 
+    /// Configure verified upstream TLS for probes, admission and handoff.
+    /// Serve the World using a TLS listener and [World::serve_backend].
+    pub fn with_backend_tls(self, client: liltwire::tls::TlsClient) -> io::Result<Self> {
+        let Service::Gateway(gateway) = &self.service else {
+            return Err(invalid("upstream TLS requires a gateway"));
+        };
+        gateway.set_backend_tls(client);
+        Ok(self)
+    }
+
     /// Attach a sticky account rollout to a fixed, verified gateway and return
     /// a shared control handle for versioned ramps and cutovers. Use trusted
     /// issuers for process-local tickets. Auto-refresh sources own their own
@@ -573,8 +583,9 @@ async fn probe_pool(gateway: &Gateway, route: Option<u16>) -> u64 {
     let (revision, addresses) = gateway.probe_targets(route);
     let mut probes = JoinSet::new();
     for addr in addresses {
+        let gateway = gateway.clone();
         probes.spawn(async move {
-            timeout(Duration::from_millis(500), probe_world(addr)).await??;
+            timeout(Duration::from_millis(500), probe_world(&gateway, addr)).await??;
             io::Result::Ok(addr)
         });
     }
@@ -590,8 +601,8 @@ async fn probe_pool(gateway: &Gateway, route: Option<u16>) -> u64 {
     0
 }
 
-async fn probe_world(addr: SocketAddr) -> io::Result<()> {
-    let mut link = Tcp::connect(addr, TcpConfig::plain()).await?;
+async fn probe_world(gateway: &Gateway, addr: SocketAddr) -> io::Result<()> {
+    let mut link = gateway.connect_backend(addr).await?;
     link.try_send(Bytes::from_static(PROBE), Policy::Required)?;
     if link.recv().await?.as_deref() != Some(READY) {
         return Err(ErrorKind::InvalidData.into());
@@ -672,14 +683,20 @@ impl World {
             Message::Rejected.encode()?
         } else if first.as_ref() == PROBE {
             Bytes::from_static(READY)
-        } else if matches!(Message::decode(first)?, Message::Attach { .. }) {
+        } else if let Message::Attach { id, epoch } = Message::decode(first)? {
+            use tracing::Instrument;
             link.try_send(Message::Attached.encode()?, Policy::Required)?;
             return liltwire_observability::observe(
                 liltwire_observability::Operation::Session,
                 self.session(Peer {
                     link,
                     upstream: true,
-                }),
+                })
+                .instrument(tracing::debug_span!(
+                    "world.upstream",
+                    gateway.connection = id,
+                    gateway.epoch = epoch
+                )),
             )
             .await;
         } else {

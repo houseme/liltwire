@@ -296,6 +296,7 @@ impl Registry {
 
 struct Inner {
     state: Mutex<Registry>,
+    backend_tls: Mutex<Option<Arc<liltwire::tls::TlsClient>>>,
     transport: TcpConfig,
     limits: GatewayLimits,
     rate_limited_sessions: AtomicU64,
@@ -477,6 +478,7 @@ impl Gateway {
                 uncertain: BTreeSet::new(),
                 watching: BTreeSet::new(),
             }),
+            backend_tls: Mutex::new(None),
             transport,
             limits,
             rate_limited_sessions: AtomicU64::new(0),
@@ -485,6 +487,33 @@ impl Gateway {
             server_messages: AtomicU64::new(0),
             server_bytes: AtomicU64::new(0),
         })))
+    }
+
+    /// Require verified TLS for new upstream connections, including migrations.
+    /// Install before serving. Replacing the client rotates credentials for
+    /// subsequent connections without interrupting established sessions.
+    pub fn set_backend_tls(&self, client: liltwire::tls::TlsClient) {
+        *self
+            .0
+            .backend_tls
+            .lock()
+            .expect("backend TLS lock poisoned") = Some(Arc::new(client));
+    }
+
+    /// Connect a trusted backend address under the same transport policy as attach.
+    /// The caller must bound the complete connection attempt with a deadline.
+    pub async fn connect_backend(&self, addr: SocketAddr) -> io::Result<TcpSession> {
+        let tls = self
+            .0
+            .backend_tls
+            .lock()
+            .expect("backend TLS lock poisoned")
+            .clone();
+        let config = self.0.transport.clone();
+        match tls {
+            Some(client) => client.connect(addr, config).await,
+            None => liltwire::Tcp::connect(addr, config).await,
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Registry> {
@@ -936,10 +965,30 @@ impl Gateway {
         // Send directly on a dedicated control socket, without a background
         // queue that might emit a stop permission after dropping this future.
         let io_timeout = Duration::from_secs(5);
+        let tls = self
+            .0
+            .backend_tls
+            .lock()
+            .expect("backend TLS lock poisoned")
+            .clone();
+        if let Some(client) = tls {
+            let stream = tokio::time::timeout(io_timeout, client.connect_stream(address)).await??;
+            return self.watch_stream(stream, source, target, io_timeout).await;
+        }
         let stream =
             tokio::time::timeout(io_timeout, tokio::net::TcpStream::connect(address)).await??;
         stream.set_nodelay(true)?;
-        let (read, write) = stream.into_split();
+        self.watch_stream(stream, source, target, io_timeout).await
+    }
+
+    async fn watch_stream(
+        &self,
+        stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        source: &str,
+        target: &str,
+        io_timeout: Duration,
+    ) -> io::Result<usize> {
+        let (read, write) = tokio::io::split(stream);
         let mut reader = FrameReader::new(read, 64, io_timeout)?;
         let mut writer = FrameWriter::new(write, 64, io_timeout)?;
         writer.send(&Message::Watch.encode()?).await?;

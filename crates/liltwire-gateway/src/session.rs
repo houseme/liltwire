@@ -2,7 +2,7 @@
 //! occurs outside this task, so a slow candidate never stalls the active link.
 
 use crate::{Gateway, Plan, Quarantine, Registration, wire::Message};
-use liltwire::{Policy, Tcp, TcpSession};
+use liltwire::{Policy, TcpSession};
 use std::{
     io::{self, ErrorKind},
     net::SocketAddr,
@@ -20,7 +20,7 @@ pub(super) struct Link(TcpSession);
 
 impl Link {
     pub(super) async fn connect(gateway: &Gateway, addr: SocketAddr) -> io::Result<Self> {
-        Ok(Self(Tcp::connect(addr, gateway.0.transport.clone()).await?))
+        Ok(Self(gateway.connect_backend(addr).await?))
     }
 
     pub(super) fn send(&mut self, msg: Message) -> io::Result<()> {
@@ -114,6 +114,11 @@ pub(super) async fn run(
     }
     let current = timeout_at(deadline, async {
         let mut backend = Link::connect(&registration.gateway, addr).await?;
+        tracing::debug!(
+            gateway.connection = registration.id,
+            gateway.epoch = 1u64,
+            "attaching upstream session"
+        );
         backend.send(Message::Attach {
             id: registration.id,
             epoch: 1,
