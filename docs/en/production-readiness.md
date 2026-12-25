@@ -80,9 +80,18 @@ With `commerce,ops`, trusted operations staff can submit a verified full refund,
 
 For `ReversalKind::PartialRefund { quantity }`, use a positive item count below the original quantity. Supply the confirmed refund amount in `ReversalNotice.amount`. Both the original price and the granted units must divide exactly by the purchase quantity. For two items costing 200 minor units and granting 14 game units, refunding one requires 100 minor units in the same currency and recovers 7 game units. Retry ambiguous results with the original request ID.
 
-Upgrade every reversal reader and writer before recording the new variant. Existing enum discriminants are preserved. Old binaries cannot decode a shard containing a partial reversal. Retain compatible readers during rollback.
+### Multiple refunds and pending fulfillment
 
-The host independently verifies the provider decision and staff identity. No provider refund is initiated here. Multiple refunds on the same order, fractional amounts, disputed charges and refunds during fulfillment need separate handling.
+Upgrade all readers, writers and staff tools before using new variants. Existing enum discriminants are preserved. Old binaries cannot read a shard containing an unknown variant. Retain compatible readers during rollback. The host verifies the provider decision and staff identity. No provider refund is initiated here.
+
+1. Give each confirmed provider refund a distinct reference. Supply its individual amount in the original currency through both `ReversalKind::AmountRefund { minor_units }` and `ReversalNotice.amount`. Never submit a cumulative amount.
+2. Call `shop.open_reversal_case(actor, &notice, now)`. The result is the case ID and a creation flag. An identical retry returns the same ID and false. Conflicting evidence, short ID collisions and over-refunds fail. The reference is bound first. Reconcile failures with the same evidence and never infer a case ID.
+3. Use the returned ID for all subsequent operations. Legacy IDs equal order IDs. New IDs use the upper half of u64. Preserve them exactly, for example with decimal strings. Read one decision with `reversal(case_id)` or all cases with `order_reversals(order, after, limit)`. Page using the last `case_id()`, up to 64 per page. IDs are unordered in time. Restart each sweep at zero.
+4. Amount refunds for Paid or Credited orders enter `AwaitingFulfillment`. Continue original delivery including mail and Outbox. Call `reconcile_reversal(case_id, &bank)` to verify the completed ledger credit and advance to Submitted. An incomplete order returns WouldBlock. Investigate credit mismatches. Reconciliation never posts a debit or blocks original delivery.
+5. Approve each case independently and call `apply_reversal(case_id, &bank)`. Retries use `shop:reversal:{case_id}`. For 20 units bought at 200 minor units, refunds of 50 and 150 collect 5 and 15 units. A refund of 1 cannot convert exactly and is rejected.
+6. One shard CAS reserves the cumulative amount and inserts the case. Legacy refunds, pending deliveries, unapproved cases, insufficient funds and manual closures all consume the cap. Back up case shards, reference indexes, order history and ledger together.
+
+Handle inexact conversions, prepayment cancellation, delivery interception, pending disputes and cross-currency refunds separately.
 
 ### Shared account rollout for fixed pools
 

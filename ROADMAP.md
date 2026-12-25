@@ -2,9 +2,9 @@
 
 [项目首页](README.zh-CN.md) · [实现与接入](docs/zh/README.md) · [贡献与验证](docs/zh/contributing.md)
 
-本次核查基于 `0.1.0-beta.1`、`66a5771` 及本轮赛季扩容与历史 SDK 测试。按 Cargo 元数据，27 个库或服务包和 1 个 CLI 共包含 101 个集成测试目标、56 个示例目标。测试目标和实际执行的用例数分开统计。
+本次核查基于 `0.1.0-beta.1`、`2418532` 及本轮多笔退款与履约中核对改动。按 Cargo 元数据，27 个库或服务包和 1 个 CLI 共包含 101 个集成测试目标、56 个示例目标。测试目标和实际执行的用例数分开统计。
 
-**尚未全部验收。** 按[原验收条件](#3-实施结果与验收边界)逐项核对，M1–M4 已有完整的本地验证，R1–R6、灰度和 P2 都有可运行实现。本轮补充进行中赛季扩分区、迁移中断恢复和历史生成器样本互通。跨主机故障、真实支付和实机容量仍需在目标环境验收。
+**尚未全部验收。** 按[原验收条件](#3-实施结果与验收边界)逐项核对，M1–M4 已有完整的本地验证，R1–R6、灰度和 P2 都有可运行实现。本轮补充同单多笔退款、非整件金额精确换算、履约中登记与逐案对账。跨主机故障、真实支付和实机容量仍需在目标环境验收。
 
 ### 本次逐项核查
 
@@ -13,7 +13,7 @@
 | M1–M4 | 已实现计划停服封存、邮件双入口、有界乱序缓冲、协议变更检查。[首期清单](#2-首期交付与设计)列出失败用例 | 随变更持续回归 |
 | R1 | 已实现单权威日志、增量模式、进程故障恢复及房间值代次检查。已补[独立最低修订号](crates/liltwire-cluster/README.zh-CN.md#独立最低修订号)，拒绝回退的全量与增量目录 | 跨机仲裁、独立业务数据库的提交隔离、独立卷和掉电演练 |
 | R2 | 独立 Gateway 与应用入口已接入 TLS 1.3、客户端证书、节点名册授权、管理面 mTLS 和独立网关换证。已测双网关离线撤销与重开、QUIC 和 WebTransport 原端口换证与会话连续性 | 实际网络分区、旧证书排空及运维证书权限审计 |
-| R3 | 订单、核销、账本、邮件、Outbox、死信审计和已履约整单与按件部分退款冲正均有实现 | 真实渠道核对、同单多次退款、非整件退款、履约中退款和争议处理 |
+| R3 | 订单、核销、账本、邮件、Outbox 和死信审计已实现。[冲正](crates/liltwire-app/src/commerce/reversal.rs)支持同一订单多笔金额退款和履约中登记，完成履约且核对原入账后再审核扣回 | 真实渠道核对、无法精确折算的金额、履约拦截、争议处理 |
 | 灰度 | 双人审批、历史记录、版本条件更新、错误率回滚和逐实例确认已有测试 | 在真实审批系统和多主机环境验证隔离、恢复时间和数据丢失窗口 |
 | R4 | [只读归档迁移](crates/liltwire-leaderboard/src/league.rs)支持原分区数的整数倍扩分区，最后发布清单。验证并发重试、冲突拒绝、损坏检测与[独立 Fjall 重开](crates/liltwire-app/tests/settlement.rs) | [进行中赛季](crates/liltwire-leaderboard/README.zh-CN.md#进行中赛季扩分区)可扩容，迁移时计分与结算暂停。需实测目标规模下的暂停窗口和结算耗时 |
 | R5 | 当前生成器和[历史生成器样本](crates/liltwire-protocol/tests/fixtures/f222a39)均已验证。[基线 CI](https://github.com/houseme/liltwire/actions/runs/51709962167) 成功，下载的 release-proof.toml 与本地记录逐字节一致 | 补历史发行客户端、移动浏览器和实机弱网测试 |
@@ -97,7 +97,7 @@
 | --- | --- | --- |
 | 缓解目录写放大 | [增量存储](crates/liltwire-cluster/src/directory/journal.rs)和[故障测试](crates/liltwire-cluster/tests/directory.rs)已落地 | 默认仍为原全量格式。可在新目录启用 `Coordinator::incremental` 或 `Realm::incremental`，使用匹配的基础快照和增量文件进行恢复。升级前核对[格式和备份边界](crates/liltwire-cluster/README.zh-CN.md#可选增量模式) |
 | 商户归档 | [归档与容量](crates/liltwire-app/src/commerce/archive.rs)提供 `stats`、`terminal_orders`、`archive` 和 `archive_record` | 1,024 个名额只计算活跃日志内订单。归档前升级所有读写进程。仅取消或完成履约的订单可移出，原始订单、库存、去重索引和收据需一致保留 |
-| 退款和拒付 | [业务号对账](crates/liltwire-economy/src/lib.rs) · [冲正审核](crates/liltwire-app/src/commerce/reversal.rs) · [并发及重开测试](crates/liltwire-app/tests/commerce.rs) | `commerce,ops` 支持已履约、整单退款、单次按件部分退款或最终拒付的游戏币回收。宿主核实渠道结果，另一名管理员批准。余额不足时保留拒绝流水并人工复核。不会发起外部退款或自动回补库存 |
+| 退款和拒付 | [业务号对账](crates/liltwire-economy/src/lib.rs) · [冲正审核](crates/liltwire-app/src/commerce/reversal.rs) · [并发及重开测试](crates/liltwire-app/tests/commerce.rs) | `commerce,ops` 支持整单退款、按件退款、逐笔金额退款和最终拒付的游戏币回收。宿主核实渠道结果，另一名管理员批准。余额不足时保留拒绝流水并人工复核。不会发起外部退款或自动回补库存 |
 | 发布回执 | [逐副本确认](crates/liltwire-app/src/rollout.rs) · [换实例和错误策略测试](crates/liltwire-app/tests/rollout_store.rs) | 使用每次启动唯一的实例名。发布端检查 `missing_replicas`，再以同一预期修订号做条件发布。安装回执和当前健康检查分别验收 |
 
 ### 最短联调路径
@@ -138,6 +138,17 @@ git diff --check
 
 ### 本次复核与新增验证
 
+本地全特性回归通过 622 项、失败 0 项、默认忽略 49 项。本轮未重跑忽略项、真实渠道和远程 CI。格式、严格 Clippy、严格 Rustdoc 和 Git 差异检查通过。
+
+- R3 对同一订单的每笔已核实退款分配独立案例号。按冻结订单的金额比例精确折算游戏币，无法整除时拒绝自动扣回。所有案例共享同一累计额度，已人工结案的退款仍占额度。审批、重放和巡检游标使用案例号。
+- 已测同一订单多笔独立审批、归档后并发超额、应答丢失与 Fjall 重开、错误金额及币种、等待发货与通知队列阻塞。履约中登记不会中止发货。原账本尚未确认时不允许扣回。见[操作与升级步骤](docs/zh/production-readiness.md#同一订单多笔退款与履约中登记)。
+
+```sh
+cargo +stable test --locked -p liltwire-app --features commerce,ops,fjall --test commerce --test checkout
+```
+
+### 赛季扩容与历史 SDK 验收（2418532）
+
 本地全特性回归通过 618 项、失败 0 项、默认忽略 49 项。忽略项中另行验证 5 项，剩余 44 项本轮未执行。格式、严格 Clippy、严格 Rustdoc 和 Git 差异检查通过。尚未推送或执行本轮远程 CI。
 
 - R4 新增 `League::expand` 和 `League::partitions`。开放赛季可以扩到原分区数的整数倍，最多 256 个分区。迁移时保留旧榜查询，暂停写入与结算。已测连续扩容、冲突中断后重开、旧写入者隔离、版本兼容、计分及结算竞争，以及迁移后的归档和奖励去重。升级和输入重试见[运维手册](docs/zh/operations.md)。
@@ -154,7 +165,7 @@ cargo +stable test --locked --workspace --all-features --test browser --test gen
 本地全特性测试 614 项通过、0 失败、47 项默认忽略。QUIC 单特性测试 6 项通过。格式、严格 Clippy、严格 Rustdoc 和 Git 差异检查均通过。本轮只验证本地环境，未重新运行忽略项、外部支付或远程 CI。
 
 - R2 新增[传输层换证用例](crates/liltwire-gateway/src/frontends/tests.rs)。QUIC 和 WebTransport 换证后，已建立的连接能继续操作原计数器，新连接拒绝原客户端证书和旧服务端信任根。独立 Gateway 同时开启 TCP、WSS 和两种 UDP 传输时可执行 `reload-tls`。不同入口依次切换，仍需排空旧连接。见[操作手册](docs/zh/gateway-tls.md)。
-- R3 [按件部分退款](crates/liltwire-app/tests/commerce.rs)要求渠道终态已由宿主核实，使用冻结订单计算金额和游戏币，独立管理员批准后才回收。已验证归档、金额不符、重复提交、并发、应答丢失和 Fjall 重开。每单一案，升级全部读写端后再使用新枚举。见[冲正操作](docs/zh/production-readiness.md)。
+- R3 [按件部分退款](crates/liltwire-app/tests/commerce.rs)要求渠道终态已由宿主核实，使用冻结订单计算金额和游戏币，独立管理员批准后才回收。已验证归档、金额不符、重复提交、并发、应答丢失和 Fjall 重开。当时的按件接口使用订单号作为案例号，后续多笔退款使用独立案例号。见[冲正操作](docs/zh/production-readiness.md)。
 
 ```sh
 cargo +stable test --locked -p liltwire-gateway --bin liltwire-gateway --test tls
@@ -275,6 +286,6 @@ done
 ### 上线前仍需完成
 
 1. **单权威故障边界**。全量模式重写整份快照，增量模式最多重写 32 个脏房间。需要按实际拓扑变更频率和信箱负载评估写放大。主机故障转移要独立验证仲裁、隔离、可信版本下限、掉电和备份恢复。房间值的条件写保护不到其他独立数据库。
-2. **运营与支付**。按真实渠道测试凭据轮换、退款、拒付、通知延迟与对账差异。同一订单多次退款、非整件金额退款、履约尚未完成的退款和渠道争议仍需独立处理。按实际审批系统验证审核人身份和每台网关的版本结果。模拟供应商只用于测试。仍需演练告警、限流、止损和人工补偿。
+2. **运营与支付**。按真实渠道测试凭据轮换、退款、拒付、通知延迟与对账差异。无法精确折算的金额、自动中止履约和渠道争议仍需独立处理。按实际审批系统验证审核人身份和每台网关的版本结果。模拟供应商只用于测试。仍需演练告警、限流、止损和人工补偿。
 3. **业务数据容量**。小区服社交、商户账本和持久匹配各有单键串行更新点。先建立按区服和商户的容量预算，临近上限时实施带审计的归档与迁移，保留去重水位。社交内容的展示转义、投诉复核和保留时长由宿主负责。
 4. **多环境验证**。按目标机型和流量分布开展跨主机分区、持续负载、移动浏览器和滚动重启演练，记录可接受的恢复时间与数据丢失窗口。基线远程 CI 已通过，仍需部署环境验证。
