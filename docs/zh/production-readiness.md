@@ -100,10 +100,26 @@ async fn update_room(
 
 [订单测试](../../crates/liltwire-app/tests/checkout.rs)使用离线验证器模拟签名失败和金额冲突，覆盖队列满、已入账但未更新商户状态、重连后并发补发。[SQL 绑定测试](../../crates/liltwire-economy/tests/payment_atomic.rs)在独占空库中验证冲突和重放。真实渠道还需独立沙箱与对账演练。
 
+### 支付争议与发货拦截
+
+[争议接口](../../crates/liltwire-app/src/commerce/dispute.rs)供受信运营后台使用。启用 `commerce,ops` 才能暂停和裁决。所有启用 `commerce` 的履约进程均执行拦截。每单只支持一次发货前争议。宿主负责核实渠道证据、操作员身份及权限，并将工单绑定到原订单、商户、渠道交易和环境。
+
+**先升级再启用**。暂停接单和补发，排空旧版写入者，核对仍处于 Paid 的历史订单是否已经入账，再升级所有读写进程。新版正常发货也会写入 Delivering，旧版无法读取新状态。禁止混跑或直接降级。配置中必须使用原订单对应的账本，确保同一商户的所有写入者共用同一份日志。
+
+| 当前状态 | 操作 | 结果 |
+| --- | --- | --- |
+| Paid | 运营人员或管理员调用 `hold_dispute(actor, order, ticket, at, &bank)` | 先核对原账本没有入账，再与发货竞争同一次条件更新。成功转 Disputed。发货先获得 Delivering 时拦截失败，按原业务号核对，不能假设未发货 |
+| Disputed | 通过 `disputed_orders(after, limit)` 每页查询 1–64 项，用 `status` 获取工单 | 不进入 pending，直接 fulfill 返回 WouldBlock，不入账、不发邮件、不发事件。相同申请人和工单重试返回 false，不重复登记 |
+| Disputed | 另一名管理员使用原工单调用 `decide_dispute(actor, order, ticket, outcome, at)` | Release 转 Cleared，Withhold 转 Withheld。冲突裁决被拒绝。相同审核人、工单和决定重试返回 false |
+| Cleared | 由 fulfill 或 recover_pending 恢复 | 先保存不可变审核记录，再按原订单号幂等执行入账、邮件和 Outbox。备份时保留 `shop:dispute:v1:{order}` |
+| Withheld | 核对 `settlement` 并按需归档 | 永久禁止本单发货。保留渠道交易与通知绑定，不自动退款或回补库存。归档前后均可用 `dispute_decision` 查裁决 |
+
+已有金额退款处于 AwaitingFulfillment 时，等待裁决。放行后继续原核对流程。永久拦截后执行 `reconcile_reversal`，仅在原账本确认无入账时转 NoDelivery 并退出待处理列表，不会扣回玩家资产。已经开始入账的订单不能被此流程撤销，需按最终渠道结果进入冲正或人工核对。
+
 ### 终态归档与冲正
 
 1. 通过 `Shop::stats()` 检查活跃订单、可用名额、终态和待履约数。用 `terminal_orders(after, limit)` 每页查询 1–64 个可归档订单号。对账调用 `settlement(id, &bank)`，它用原始业务参数找回流水号。已入账且待投递时返回 `Delivering`，沿用原订单处理。账本有拒绝记录或收据不一致时停止重发并核查。
-2. 升级所有读写进程后才开始[归档](../../crates/liltwire-app/src/commerce/archive.rs)。由受信任务调用 `archive(id, operator, unix_seconds)`，只处理 `Cancelled` 和 `Fulfilled`。先保存不可变订单、首次归档操作者与时间，再保留渠道交易号和首个通知号绑定，最后通过条件写从活跃日志移除订单并推进累计计数。中断后重试同一订单，已经归档返回 `false`。归档后的 `status`、`expected` 和 `settlement` 仍可查询。首次归档在日志尾加入版本标记，旧版本将拒绝读取，禁止直接降级。
+2. 升级所有读写进程后才开始[归档](../../crates/liltwire-app/src/commerce/archive.rs)。由受信任务调用 `archive(id, operator, unix_seconds)`，只处理 `Cancelled`、`Fulfilled` 和 `Withheld`。先保存不可变订单、首次归档操作者与时间，再保留渠道交易号和首个通知号绑定，最后通过条件写从活跃日志移除订单并推进累计计数。中断后重试同一订单，已经归档返回 `false`。归档后的 `status`、`expected` 和 `settlement` 仍可查询。首次归档在日志尾加入版本标记，旧版本将拒绝读取，禁止直接降级。
 3. **归档只释放活跃日志名额。** 存储必须保留归档正文、去重索引、原商户日志、账本和审核记录。迁移时一致备份，禁止只还原其中部分。保留期限和归档访问权限需由宿主制定。
 4. 使用 `commerce,ops` 后，运营人员或管理员将已独立核实的**整单退款、按件部分退款或最终拒付**用 `open_reversal` 登记。核对原订单、渠道、交易号、金额与币种、付款人、环境。这个接口用于已履约订单，每单保留一个以订单号为案例号的旧版冲正名额。多笔退款使用下述金额接口。审核人必须为另一名管理员，调用 `approve_reversal` 后才能执行 `apply_reversal`。原购买流水保留，游戏币按对应件数的原发放额、稳定请求号 `shop:reversal:{order}` 回收一次，库存不自动回补。
 5. 逐片扫描 `unresolved_reversals` 的 0–63 号分片，每页 1–64 条。每片最多 4,096 个案例。仅自动重试 `Approved`。余额不足保留 `Insufficient` 及拒绝流水，禁止改用新号自动扣款。人工核对后才用 `resolve_reversal` 附外部工单关闭未审批或余额不足的案例。已批准且执行结果未知时必须先核对原扣款。参见[退款与拒付测试](../../crates/liltwire-app/tests/commerce.rs)。
@@ -121,7 +137,7 @@ async fn update_room(
 5. 每笔分别由另一名管理员调用 `approve_reversal` 批准，再用 `apply_reversal(case_id, &bank)` 执行。重试沿用 `shop:reversal:{case_id}`。原订单冻结金额为 200、发放 20 游戏币时，分别退 50 和 150 会回收 5 和 15。若单笔退款为 1，需要回收 0.1 游戏币，接口拒绝自动处理。计算使用整数比例，不进行舍入。
 6. 同一分片的条件写同时检查累计金额和插入案例。旧版按件冲正、等待履约、待审批、余额不足及人工关闭的记录均占用原退款额度。人工结案不会让相同的渠道退款可再次扣回。账本、归档、案例分片和渠道编号索引应一起备份。
 
-框架不发起真实退款。渠道签名、退款终态、拒付裁决与工作人员身份由受信宿主核实，禁止将玩家原文构造成 `ReversalNotice`。不能精确折算的退款、支付成功前撤销、履约拦截、未决争议和跨币种退款需独立处理。
+框架不发起真实退款。渠道签名、退款终态、拒付裁决与工作人员身份由受信宿主核实，禁止将玩家原文构造成 `ReversalNotice`。不能精确折算的退款、支付成功前撤销、已开始履约后的撤销、外部渠道裁决和跨币种退款需独立处理。
 
 ### 多签发方撤销与静默连接
 

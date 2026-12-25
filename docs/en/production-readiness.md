@@ -103,9 +103,23 @@ Use `WorldBuilder::account_versions` and `GatewayAdapters::versions` with the sa
 
 World checks login, resume, commands, heartbeat, renewal, pushes and successful replies. Quiet sessions recheck every 15 seconds by default. Set `account_recheck_interval` to tune this against storage capacity. Failed idle checks close the session. Account for active handler and storage latency in the eviction budget. Call `ctx.revalidate().await?` after queueing and still fence durable commits separately. See [missed notifications and in-flight revocation](../../crates/liltwire-app/tests/session_governance.rs) and [two-gateway coverage](../../crates/liltwire-app/tests/scoped_gateway.rs).
 
+### Disputes before delivery
+
+The [dispute workflow](../../crates/liltwire-app/src/commerce/dispute.rs) requires commerce and ops for holds and decisions. Every commerce worker enforces the hold. The host authenticates staff and binds a verified ticket to the original order, merchant, payment transaction and environment. One dispute is supported before the first delivery attempt.
+
+**Upgrade before enabling**. Pause intake and recovery, drain old writers and reconcile legacy Paid orders against the original ledger. Upgrade all readers and writers together. Normal fulfillment now writes Delivering, which old readers cannot decode. Avoid mixed binaries or a direct downgrade.
+
+1. For a Paid order, operations staff or an administrator call `hold_dispute(actor, order, ticket, at, &bank)`. The original ledger must show no credit. A journal CAS selects either Disputed or Delivering. A failed hold cannot establish non-delivery. Reconcile the original order before further action.
+2. Page through `disputed_orders(after, limit)` with a limit of 1–64. Inspect status for the original ticket. Disputed orders stay out of pending recovery. Direct fulfillment returns WouldBlock without a credit, receipt or Outbox event.
+3. A different administrator calls `decide_dispute(actor, order, ticket, outcome, at)` with the matching ticket. An identical retry returns false. A conflicting decision fails.
+4. Release moves to Cleared. Resume with fulfill or recover_pending. The release decision is preserved before credit. Back up `shop:dispute:v1:{order}` alongside the journal and archive.
+5. Withhold permanently prevents delivery and preserves charge bindings. Inventory and external payments remain unchanged. Read the disposition through `dispute_decision` before or after archival. Reconcile waiting refunds using `reconcile_reversal`. A withheld order with no ledger credit ends in NoDelivery without a debit.
+
+Once fulfillment has claimed the order, use reconciliation or reversals based on verified external outcomes.
+
 ### Order archival and reversals
 
-Check `Shop::stats`, page through `terminal_orders` and use `settlement` to recover a ledger operation by its original request. A delivering order can resume with the original ID. Investigate conflicting or rejected credits. Upgrade all writers and readers before the first `archive` call. Only cancelled or fulfilled orders may retire. The archived copy, first operator and time, and charge bindings precede removal from the active journal. An interrupted copy can be retried. The archive counter extends the original encoding and blocks legacy readers. Retain and restore the active and archived records, bindings and ledger together.
+Check `Shop::stats`, page through `terminal_orders` and use `settlement` to recover a ledger operation by its original request. A delivering order can resume with the original ID. Investigate conflicting or rejected credits. Upgrade all writers and readers before the first `archive` call. Only cancelled, withheld or fulfilled orders may retire. The archived copy, first operator and time, and charge bindings precede removal from the active journal. An interrupted copy can be retried. The archive counter extends the original encoding and blocks legacy readers. Retain and restore the active and archived records, bindings and ledger together.
 
 With `commerce,ops`, trusted operations staff can submit a verified full refund, partial item refund or final chargeback against a fulfilled order using `open_reversal`. Require a separate administrator and a ticket for `approve_reversal`. Only then call `apply_reversal` to collect the corresponding in-game units once. Retain the original payment and stock history. Scan `unresolved_reversals` across 64 shards, up to 64 cases per page and 4,096 retained cases per shard. Retry only approved cases with the original ID. Insufficient balances retain the refused operation for manual reconciliation. Use `resolve_reversal` with a separate ticket to close an unresolved submission or refusal. Reconcile ambiguous approved debits before attempting manual closure.
 
@@ -122,7 +136,7 @@ Upgrade all readers, writers and staff tools before using new variants. Existing
 5. Approve each case independently and call `apply_reversal(case_id, &bank)`. Retries use `shop:reversal:{case_id}`. For 20 units bought at 200 minor units, refunds of 50 and 150 collect 5 and 15 units. A refund of 1 cannot convert exactly and is rejected.
 6. One shard CAS reserves the cumulative amount and inserts the case. Legacy refunds, pending deliveries, unapproved cases, insufficient funds and manual closures all consume the cap. Back up case shards, reference indexes, order history and ledger together.
 
-Handle inexact conversions, prepayment cancellation, delivery interception, pending disputes and cross-currency refunds separately.
+Handle inexact conversions, prepayment cancellation, cancellation after a delivery claim, external dispute adjudication and cross-currency refunds separately.
 
 ### Shared account rollout for fixed pools
 

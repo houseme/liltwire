@@ -245,6 +245,7 @@ cargo +stable run --locked -p liltwire-app --features social,commerce,leaderboar
 
 - [Social](src/social.rs) 每个区域和区服使用一个 CAS 记录。队伍最多 8 人、公会 64 人。一个角色在每类中只加入一个组。组长退出时由最小角色号接任。聊天按发送者和服务端秒限 5 条，正文最多 512 字节，只保留最近 512 条。举报另存证据，复核通过后由受控运营流程执行处罚。不得把 `reports` 和 `review` 挂到玩家可访问的路由。
 - 启用 `social` 后，`Social::new` 默认开放全部社交能力。用 `with_features(SocialFeatures { guilds: false, ..Default::default() })` 可单独关闭公会。同样可设置 `friends`、`parties`、`chat`。停用的操作返回 `Unsupported`。关闭好友同时阻止新私聊，关闭队伍同时阻止组队匹配。聊天开启时历史消息沿用原接收范围和屏蔽规则。移除好友、退出、屏蔽和举报复核始终可用。所有副本应使用同一策略。
+- 启用 `commerce,ops` 后使用 [发货前争议处理](../../docs/zh/production-readiness.md#支付争议与发货拦截)。`hold_dispute` 与发货竞争订单状态，`decide_dispute` 由另一名管理员裁决。启用新版发货流程前先升级所有读写端并排空旧进程。
 - [Shop](src/commerce.rs) 按商户使用专用、不可淘汰的存储。每份日志上限 256 个商品、1,024 个活跃订单。更新可用库存时提高版本，不含已预留单位。先调用 `reserve`，用受信渠道的 `accept_notification` 核对原始通知，再用 `fulfill` 发放并写回执。占用邮件 ID 高半区。超时用相同订单号调用 `recover_pending`，逐项核对。使用 `settlement` 查询原始入账，按[终态归档与冲正流程](../../docs/zh/production-readiness.md#终态归档与冲正)释放活跃名额，保留原订单和渠道去重信息。
 - 配置 `adapters` 和 `profile` 后，用 [AccountFloors](src/infrastructure.rs) 共享账号代次，开启 `WorldBuilder::account_versions` 后改用 `World::issue_checked` 签发。网关设置同一个 `GatewayAdapters::versions`。调用 `revoke_account_report` 确认写入并单独补送失败通知。静默连接由定时检查回收。独立检查旧处理器已发生的写入。
 - 固定网关启用 `ops` 和存储特性后可用 [RolloutStore](src/rollout.rs) 双人审批。先升级全部读端，再调用 `publish_approved`。审核人必须为另一名管理员。按 `history` 查看前序版本，使用绑定版本的 `FailureWindow` 做条件回滚。需要逐实例确认时，网关使用 `watch_replica`，发布端用 `missing_replicas` 检查当前启动实例。旧格式没有历史链接。生产部署应保留独立审核记录。
