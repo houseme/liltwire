@@ -1,7 +1,35 @@
 //! Publish a pre-sampled aggregate without I/O on the HTTP scrape path.
 use crate::{adapters::outbox::OutboxStats, cluster::DirectoryStats, game::netcode::ViewStats};
-use std::{fmt::Write, time::Instant};
-use tokio::sync::watch;
+use std::{fmt::Write, time::Duration};
+use tokio::{sync::watch, time::Instant};
+
+/// Local alert thresholds for one sampling scope.
+#[derive(Clone, Copy, Debug)]
+pub struct CapacityLimits {
+    /// Stop trusting a sample at this age. Zero rejects every sample.
+    pub stale_after: Duration,
+    /// Warn when the shortest known lease has at most this much time left.
+    pub minimum_lease: Duration,
+    /// Warn when a ready event has waited this long at capture time.
+    pub outbox_lag: Duration,
+    /// Maximum number of dead letters tolerated without an alert.
+    pub tolerated_dead: u64,
+}
+
+/// Conditions a host can use for alerting or a local readiness probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapacityAlert {
+    /// No successful sample yet.
+    Missing,
+    /// Last sample is too old for individual alerts.
+    Stale,
+    /// The shortest observed lease is expiring or has elapsed.
+    LeaseExpiring,
+    /// A ready event reached the configured waiting time.
+    OutboxLag,
+    /// Too many events require manual handling.
+    DeadLetters,
+}
 
 #[derive(Clone, Copy)]
 struct Sample {
@@ -34,6 +62,34 @@ impl CapacityMetrics {
             replays,
             captured: Instant::now(),
         }));
+    }
+
+    /// Evaluate one coherent snapshot without I/O. Only report data quality
+    /// when the sample is missing or stale. Leases count down between samples.
+    pub fn alerts(&self, limits: CapacityLimits) -> Vec<CapacityAlert> {
+        let Some(sample) = *self.0.borrow() else {
+            return vec![CapacityAlert::Missing];
+        };
+        let age = sample.captured.elapsed();
+        if age >= limits.stale_after {
+            return vec![CapacityAlert::Stale];
+        }
+        let mut alerts = Vec::new();
+        if sample
+            .directory
+            .minimum_lease
+            .is_some_and(|ttl| ttl.saturating_sub(age) <= limits.minimum_lease)
+        {
+            alerts.push(CapacityAlert::LeaseExpiring);
+        }
+        let lag = sample.outbox.oldest_lag;
+        if !lag.is_zero() && lag >= limits.outbox_lag {
+            alerts.push(CapacityAlert::OutboxLag);
+        }
+        if sample.outbox.dead > limits.tolerated_dead {
+            alerts.push(CapacityAlert::DeadLetters);
+        }
+        alerts
     }
 
     /// Append fixed-cardinality Prometheus text to a host scrape.

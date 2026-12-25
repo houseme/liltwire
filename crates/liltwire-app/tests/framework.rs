@@ -814,3 +814,59 @@ async fn capacity_metrics_are_served_without_player_labels() -> io::Result<()> {
     stop.send(()).unwrap();
     runner.await?
 }
+
+#[cfg(feature = "adapters")]
+#[tokio::test(start_paused = true)]
+async fn capacity_alerts_age_leases_suppress_stale_data_and_recover() {
+    use liltwire_app::{
+        adapters::outbox::OutboxStats,
+        capacity::{CapacityAlert::*, CapacityLimits, CapacityMetrics},
+        cluster::DirectoryStats,
+    };
+    let metrics = CapacityMetrics::default();
+    let reader = metrics.clone();
+    let limits = CapacityLimits {
+        stale_after: Duration::from_secs(5),
+        minimum_lease: Duration::from_secs(1),
+        outbox_lag: Duration::from_secs(2),
+        tolerated_dead: 1,
+    };
+    let mut directory = DirectoryStats {
+        revision: 10,
+        rooms: 1,
+        queued: 0,
+        queued_bytes: 0,
+        rejected: 0,
+        minimum_lease: Some(Duration::from_secs(3)),
+    };
+    assert_eq!(reader.alerts(limits), [Missing]);
+    metrics.record(
+        directory,
+        OutboxStats {
+            pending: 1,
+            dead: 2,
+            oldest_lag: Duration::from_secs(2),
+        },
+        Default::default(),
+        0,
+    );
+    assert_eq!(reader.alerts(limits), [OutboxLag, DeadLetters]);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(
+        reader.alerts(limits),
+        [LeaseExpiring, OutboxLag, DeadLetters]
+    );
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert_eq!(reader.alerts(limits), [Stale]);
+    directory.minimum_lease = None;
+    metrics.record(
+        directory,
+        OutboxStats {
+            dead: 1,
+            ..Default::default()
+        },
+        Default::default(),
+        1,
+    );
+    assert!(reader.alerts(limits).is_empty());
+}
