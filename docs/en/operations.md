@@ -32,6 +32,8 @@ Old acknowledgements cannot establish readiness for restarted processes. Account
 
 ## 3. Capacity sampling and response
 
+Pass `metrics.clone().with_alerts(limits)` to `Server::with_capacity_metrics` to expose five `liltwire_capacity_alert{reason="…"}` gauges. Fixed reasons are `missing`, `stale`, `lease_expiring`, `outbox_lag` and `dead_letters`. Use `liltwire_capacity_alert == 1` to select active conditions. Inactive gauges are zero. Monitor scrape failures separately. Handles without with_alerts keep the original metrics.
+
 Enable `adapters`. Create one [CapacityMetrics](../../crates/liltwire-app/src/capacity.rs) per sampling scope and pass a clone to `Server::with_capacity_metrics`. Collect directory, Outbox, view and replay counters in the background. Call `record` only after every source succeeds. Preserve the previous sample on failure. Scrapes read precomputed data.
 
 | Alert | Trigger | Response |
@@ -47,6 +49,8 @@ For the [clock test](../../crates/liltwire-app/tests/framework.rs), use stale_af
 Check `liltwire_capacity_sample_available` and `liltwire_capacity_sample_age_ms` before `liltwire_directory_minimum_lease_ms`, `liltwire_outbox_oldest_ms`, `liltwire_outbox_dead` and `liltwire_view_full_ratio`. The exported lease reflects capture time. The alert deducts elapsed time. Call `alerts` to evaluate local conditions. The host owns notifications and readiness decisions. Keep `readiness_probe` fast and local. Exclude accounts, orders and message contents from metric labels.
 
 ## 4. Recovery order
+
+Check the [independent revision floor](../../crates/liltwire-cluster/README.md#independent-revision-floor) before recovery. Follow the [partition migration steps](../../crates/liltwire-leaderboard/README.md#read-only-migration-of-settled-seasons) for copying settled seasons.
 
 | Incident | Recovery | Evidence before readmission |
 | --- | --- | --- |

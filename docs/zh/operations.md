@@ -32,6 +32,8 @@ cargo +stable run --locked -p liltwire-cli -- protocol release \
 
 ## 3. 容量采样与响应
 
+要让外部监控系统直接抓取判断结果，将 `metrics.clone().with_alerts(limits)` 传给 `Server::with_capacity_metrics`。每次抓取会写出五条 `liltwire_capacity_alert{reason="…"}`，值 1 表示触发，0 表示未触发。固定原因依次为 `missing`、`stale`、`lease_expiring`、`outbox_lag`、`dead_letters`。监控查询可用 `liltwire_capacity_alert == 1`。若整个端点抓取失败，需独立监测探针可用性。未调用 with_alerts 的句柄沿用原有指标集。
+
 启用 `adapters`，为每个采样范围创建一份 [CapacityMetrics](../../crates/liltwire-app/src/capacity.rs)。把克隆交给 `Server::with_capacity_metrics`。后台汇总目录、Outbox、视图和重放计数，全部读取成功后调用 `record`。部分来源失败时保留原样本，避免把旧数据标为刚采集。HTTP 抓取只读样本。
 
 | alerts 返回值 | 触发条件 | 首先处理 |
@@ -47,6 +49,8 @@ cargo +stable run --locked -p liltwire-cli -- protocol release \
 查看 `liltwire_capacity_sample_available` 和 `liltwire_capacity_sample_age_ms` 后，再看 `liltwire_directory_minimum_lease_ms`、`liltwire_outbox_oldest_ms`、`liltwire_outbox_dead` 和 `liltwire_view_full_ratio`。指标中的租约为采样值，告警判断会扣除样本年龄。告警由宿主调用 `alerts` 获取，不会自动发送通知或停服。可通过 `readiness_probe` 接入快速本地判断。避免在探针内查询远端依赖或使用账号、订单、消息正文作为指标标签。
 
 ## 4. 事故处理顺序
+
+恢复时先核对[独立修订号记录](../../crates/liltwire-cluster/README.zh-CN.md#独立最低修订号)。已结算赛季可按[分区迁移流程](../../crates/liltwire-leaderboard/README.zh-CN.md#已结算赛季的只读迁移)复制到独立存储。
 
 | 故障 | 恢复操作 | 恢复准入前的证据 |
 | --- | --- | --- |

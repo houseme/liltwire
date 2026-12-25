@@ -2,25 +2,25 @@
 
 [项目首页](README.zh-CN.md) · [实现与接入](docs/zh/README.md) · [贡献与验证](docs/zh/contributing.md)
 
-本次核查基于 `0.1.0-beta.1`、`8557931` 和工作区新增实现。按 Cargo 元数据，27 个库或服务包和 1 个 CLI 共包含 101 个集成测试目标、56 个示例目标。测试目标和实际执行的用例数分开统计。
+本次核查基于 `0.1.0-beta.1`、`50b84ab` 和工作区新增实现。按 Cargo 元数据，27 个库或服务包和 1 个 CLI 共包含 101 个集成测试目标、56 个示例目标。测试目标和实际执行的用例数分开统计。
 
-**尚未全部验收。** 按[原验收条件](#3-实施结果与验收边界)逐项核对，M1–M4 已有完整的本地验证，R1–R6、灰度和 P2 都有可运行实现。此次集中补齐 Gateway 证书接入、节点授权、分区结算恢复验证、发布证据留存和容量告警。跨主机故障、真实支付和实机容量仍需在目标环境验收。
+**尚未全部验收。** 按[原验收条件](#3-实施结果与验收边界)逐项核对，M1–M4 已有完整的本地验证，R1–R6、灰度和 P2 都有可运行实现。本轮增加独立修订号保护、已结算赛季归档迁移和告警指标，并核实上次远程发布记录。跨主机故障、真实支付和实机容量仍需在目标环境验收。
 
 ### 本次逐项核查
 
 | 计划 | 核查结果与本次补齐 | 仍需完成 |
 | --- | --- | --- |
 | M1–M4 | 已实现计划停服封存、邮件双入口、有界乱序缓冲、协议变更检查。[首期清单](#2-首期交付与设计)列出失败用例 | 随变更持续回归 |
-| R1 | 已实现单权威日志、增量模式、进程故障恢复及房间值代次检查 | 跨机仲裁、独立业务数据库的提交隔离、可信最低版本和掉电演练 |
-| R2 | 原先已有上游库接口，独立 Gateway 和应用入口缺少完整证书配置。本次接入 TLS 1.3、客户端证书、节点名册授权、管理面 mTLS 和独立网关换证。已测两个 Gateway 和两个 World 的离线撤销与重开 | 实际网络分区、旧证书排空及运维证书权限审计。QUIC 和 WebTransport 换证需重启 |
+| R1 | 已实现单权威日志、增量模式、进程故障恢复及房间值代次检查。已补[独立最低修订号](crates/liltwire-cluster/README.zh-CN.md#独立最低修订号)，拒绝回退的全量与增量目录 | 跨机仲裁、独立业务数据库的提交隔离、独立卷和掉电演练 |
+| R2 | 独立 Gateway 与应用入口已接入 TLS 1.3、客户端证书、节点名册授权、管理面 mTLS 和独立网关换证。已测两个 Gateway 和两个 World 的离线撤销与重开 | 实际网络分区、旧证书排空及运维证书权限审计。QUIC 和 WebTransport 换证需重启 |
 | R3 | 订单、核销、账本、邮件、Outbox、死信审计和已履约整单冲正均有实现 | 真实渠道核对、部分退款、履约中退款和争议处理 |
 | 灰度 | 双人审批、历史记录、版本条件更新、错误率回滚和逐实例确认已有测试 | 在真实审批系统和多主机环境验证隔离、恢复时间和数据丢失窗口 |
-| R4 | 原分区测试只用内存。本次增加 [Fjall 分区结算重开](crates/liltwire-app/tests/settlement.rs)，模拟首笔已入账，再两次打开存储核对全局奖项、余额和分区归档 | 目标规模下的结算时长、扩分区和归档迁移 |
-| R5 | 旧版声明生成的 SDK 可互通。原发布检查只输出日志，本次 [CI](.github/workflows/ci.yml) 增加按提交和运行次数保留 `release-proof.toml` 的步骤 | 远程核实构建产物，补历史发行客户端、移动浏览器和实机弱网测试 |
-| R6 | 原先仅导出采样值。本次 [容量告警](crates/liltwire-app/src/capacity.rs) 区分未采样、过期、租约不足、发件箱积压与死信超限，过期时抑制旧数据告警 | 接入部署环境的告警通知，按[固定负载](#5-容量实测与后续工作)重测吞吐和尾延迟 |
+| R4 | [只读归档迁移](crates/liltwire-leaderboard/src/league.rs)支持原分区数的整数倍扩分区，最后发布清单。验证并发重试、冲突拒绝、损坏检测与[独立 Fjall 重开](crates/liltwire-app/tests/settlement.rs) | 在线赛季仍使用固定分区。需实测目标规模下的结算与迁移耗时 |
+| R5 | 旧版声明生成的 SDK 可互通。[基线 CI](https://github.com/houseme/liltwire/actions/runs/51709962167) 成功，下载的 release-proof.toml 与本地记录逐字节一致 | 补历史发行客户端、移动浏览器和实机弱网测试 |
+| R6 | [容量告警](crates/liltwire-app/src/capacity.rs)可通过 with_alerts 在 /metrics 导出五类状态，过期样本会抑制旧告警 | 接入目标环境通知，按[固定负载](#5-容量实测与后续工作)复测吞吐和尾延迟 |
 | P2 | 在原有 `social`、`commerce` 基础上补充 [`SocialFeatures`](crates/liltwire-app/src/social.rs)，可单独关闭好友、队伍、公会和聊天。停用后仍可退出、屏蔽、举报和复核 | 宿主需同步同一区服的策略并明确内容留存、投诉与审计流程 |
 
-### 本次 TLS 接入路径
+### TLS 接入路径
 
 - 独立网关参考 [gateway.toml](gateway.toml) 和[配置说明](crates/liltwire-gateway/README.zh-CN.md#gateway-tls-与-mtls)。`[tls]` 保护 TCP、WSS、QUIC 和 WebTransport。`client_ca` 要求客户端证书。原始 UDP 与该模式互斥。`[backend_tls]` 单独保护上游。`[admin_tls]` 要求运维证书并保持回环监听。
 - 应用与生成工程参考[按进程配置](tools/liltwire-cli/templates/README.zh-CN.md#启用-tls-与双向认证)。证书验证和账号登录分别执行。集群以 `TlsListener::accept_authenticated` 返回的节点号调用 `serve_as`，由宿主维护允许的证书和区服名册。
@@ -138,6 +138,21 @@ git diff --check
 
 ### 本次复核与新增验证
 
+基于 `50b84ab` 的本地改动执行全特性测试，612 项通过、0 失败、47 项忽略。通过格式、严格 Clippy、严格 Rustdoc 和 Git 差异检查。远程 CI 证据仅对应 `50b84ab`，不覆盖工作区新增代码。
+
+```sh
+cargo +stable test --locked -p liltwire-cluster independent_floor
+cargo +stable test --locked -p liltwire-leaderboard
+cargo +stable test --locked -p liltwire-app --features progression,leaderboard,scheduler,fjall --test settlement partitioned_awards
+cargo +stable test --locked -p liltwire-app --features adapters --test framework capacity_
+```
+
+- R1 验证已应答的增量写入不能通过恢复旧快照回退。独立记录损坏会封停目录。每次启动均需在提供服务前接入保护，同时回滚两份存储仍有风险。
+- R4 归档使用独立键空间，目标分区数最多 256。保留源数据直至复核完成。未发布分片可能占用空间，清理前需要核对引用。
+- R6 通过真实 HTTP 抓取及虚拟时钟核对告警出现、过期与恢复。见[监控接入](docs/zh/operations.md)。
+
+### TLS 与业务模块验收记录（50b84ab）
+
 ```sh
 cargo +stable run --locked -p liltwire-gateway -- check gateway.toml
 cargo +stable test --locked -p liltwire-gateway --test tls
@@ -236,4 +251,4 @@ done
 1. **单权威故障边界**。全量模式重写整份快照，增量模式最多重写 32 个脏房间。需要按实际拓扑变更频率和信箱负载评估写放大。主机故障转移要独立验证仲裁、隔离、可信版本下限、掉电和备份恢复。房间值的条件写保护不到其他独立数据库。
 2. **运营与支付**。按真实渠道测试凭据轮换、退款、拒付、通知延迟与对账差异。部分退款、履约尚未完成的退款和渠道争议仍需独立处理。按实际审批系统验证审核人身份和每台网关的版本结果。模拟供应商只用于测试。仍需演练告警、限流、止损和人工补偿。
 3. **业务数据容量**。小区服社交、商户账本和持久匹配各有单键串行更新点。先建立按区服和商户的容量预算，临近上限时实施带审计的归档与迁移，保留去重水位。社交内容的展示转义、投诉复核和保留时长由宿主负责。
-4. **多环境验证**。按目标机型和流量分布开展跨主机分区、持续负载、移动浏览器和滚动重启演练，记录可接受的恢复时间与数据丢失窗口。当前没有远程 CI 和线上部署结果。
+4. **多环境验证**。按目标机型和流量分布开展跨主机分区、持续负载、移动浏览器和滚动重启演练，记录可接受的恢复时间与数据丢失窗口。基线远程 CI 已通过，仍需部署环境验证。
