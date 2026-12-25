@@ -57,7 +57,7 @@ pub async fn shutdown_signal() -> io::Result<()> {
 }
 
 /// One instance of the configured service. Capacity includes reservations.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Backend {
     /// Dedicated upstream endpoint. Two instance names cannot alias one address.
@@ -67,7 +67,7 @@ pub struct Backend {
 }
 
 /// One logical service, its admission target and its compatible instances.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// Logical pool identity. A live reload cannot change this name.

@@ -11,7 +11,7 @@ use std::{collections::BTreeSet, io, sync::Arc};
 const SCALE: u16 = 10_000;
 
 /// Unit of selection. The standalone runner has no account verifier.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SplitBy {
     /// Require a nonzero, authenticated account ID for unpinned admissions.
@@ -34,7 +34,7 @@ pub enum Variant {
 /// version's destinations are intersected with the authorized route, health,
 /// circuit and capacity at admission. An unavailable group never spills over.
 /// Account lists are server-side data. Do not log the raw policy.
-#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Rollout {
     /// Stable experiment identifier. Changing it reshuffles the sample.
@@ -124,11 +124,19 @@ impl Rollout {
         }
     }
 
+    pub(super) fn active_groups(&self) -> impl Iterator<Item = &BTreeSet<String>> {
+        [
+            (self.candidate_bps < SCALE || !self.exclude_accounts.is_empty())
+                .then_some(&self.stable),
+            (self.candidate_bps > 0 || !self.include_accounts.is_empty())
+                .then_some(&self.candidate),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     pub(super) fn active(&self, name: &str) -> bool {
-        (self.candidate_bps < SCALE || !self.exclude_accounts.is_empty())
-            && self.stable.contains(name)
-            || (self.candidate_bps > 0 || !self.include_accounts.is_empty())
-                && self.candidate.contains(name)
+        self.active_groups().any(|group| group.contains(name))
     }
 }
 
@@ -204,11 +212,10 @@ impl Registry {
         // A later health-only refresh can still withdraw every destination.
         if let (Some(pool), Some(health)) = (&self.pool, discovery) {
             let now = tokio::time::Instant::now();
-            for group in [&policy.stable, &policy.candidate] {
-                if group.first().is_some_and(|name| policy.active(name))
-                    && !group
-                        .iter()
-                        .any(|name| health.healthy.contains(name) && pool.available(name, now))
+            for group in policy.active_groups() {
+                if !group
+                    .iter()
+                    .any(|name| health.healthy.contains(name) && pool.available(name, now))
                 {
                     return Err(busy("rollout group has no healthy destination"));
                 }
@@ -268,6 +275,43 @@ impl Gateway {
         state.config.revision = revision;
         state.rollout = Some(policy);
         Ok(revision)
+    }
+
+    /// Follow an externally versioned policy for a fixed pool. A follower
+    /// may skip revisions. Only an identical retry returns `Ok(false)`.
+    /// Validate pool identity, version and availability under the admission lock.
+    pub fn apply_rollout_snapshot(
+        &self,
+        base: &Config,
+        revision: u64,
+        policy: Rollout,
+    ) -> io::Result<bool> {
+        let mut state = self.lock();
+        let mut current = state.config.clone();
+        let installed = current.revision;
+        current.revision = base.revision;
+        if &current != base
+            || installed < base.revision
+            || revision < installed
+            || state.rollout.is_none()
+        {
+            return Err(invalid("stale rollout or different pool"));
+        }
+        if revision == installed {
+            return if state.rollout.as_ref() == Some(&policy) {
+                Ok(false)
+            } else {
+                Err(invalid("conflicting rollout revision"))
+            };
+        }
+        state.check_rollout(
+            &policy,
+            &state.config,
+            state.pool.as_ref().map(|p| &p.policy),
+        )?;
+        state.config.revision = revision;
+        state.rollout = Some(policy);
+        Ok(true)
     }
 
     /// Change the percentage while retaining explicit account assignments.

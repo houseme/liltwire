@@ -345,6 +345,16 @@ fn group_selection_intersects_discovery_with_routes_and_exact_issuers() {
             .is_err()
     );
     assert!(gateway.resolve_owner(Some(other), "spare").is_err());
+    let pool = config();
+    let mut replies = [pool.backends["blue"].addr, pool.backends["green"].addr].into();
+    assert!(!gateway.probes_ready(Some(key.route), 1, &replies));
+    replies.insert(pool.backends["spare"].addr);
+    assert!(gateway.probes_ready(Some(key.route), 1, &replies));
+    gateway.cutover(1, Variant::Stable).unwrap();
+    assert!(!gateway.probes_ready(Some(key.route), 1, &replies));
+    assert!(gateway.probes_ready(Some(key.route), 2, &[pool.backends["blue"].addr].into()));
+    gateway.close_admissions();
+    assert!(!gateway.probes_ready(Some(key.route), 2, &replies));
     assert_eq!(
         gateway
             .backend_stats(None)

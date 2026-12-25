@@ -201,6 +201,19 @@ impl Registration {
 }
 
 impl Registry {
+    // An explicit entry, including an empty one, takes precedence over route
+    // zero. Keep endpoint selection and reply validation on the same rule.
+    fn probe_routes(&self, route: u16) -> impl Iterator<Item = &BTreeSet<String>> {
+        self.routes.iter().flat_map(move |groups| {
+            groups.iter().filter_map(move |(key, names)| {
+                (key.route == route
+                    || (key.route == 0
+                        && !groups.contains_key(&crate::routing::RouteKey { route, ..*key })))
+                .then_some(names)
+            })
+        })
+    }
+
     // The caller has already selected the static target or intersected its
     // route with the discovery health set.
     pub(super) fn available_slots(&self, name: &str, now: Instant) -> usize {
@@ -352,17 +365,8 @@ impl Gateway {
         {
             return (revision, Vec::new());
         }
-        let routed = state.routes.as_ref().zip(route).map(|(groups, route)| {
-            groups
-                .iter()
-                .filter(|(key, _)| {
-                    key.route == route
-                        || (key.route == 0
-                            && !groups.contains_key(&crate::routing::RouteKey { route, ..**key }))
-                })
-                .flat_map(|(_, names)| names)
-                .collect::<BTreeSet<_>>()
-        });
+        let routed =
+            route.map(|route| state.probe_routes(route).flatten().collect::<BTreeSet<_>>());
         let now = Instant::now();
         let addresses = state
             .config
@@ -381,6 +385,61 @@ impl Gateway {
             })
             .collect();
         (revision, addresses)
+    }
+
+    /// Validate successful World protocol replies for one [Self::probe_targets]
+    /// snapshot. During a rollout each active version needs a responding
+    /// destination in every nonempty served scope. Without a rollout a single
+    /// eligible reply suffices. Never combine replies from different probe runs.
+    pub fn probes_ready(
+        &self,
+        route: Option<u16>,
+        revision: u64,
+        responsive: &BTreeSet<SocketAddr>,
+    ) -> bool {
+        let state = self.lock();
+        if revision != state.config.revision
+            || state.admissions_closed
+            || state.sessions.len() >= self.0.limits.max_sessions
+            || state.routes.is_some() != route.is_some()
+            || responsive.is_empty()
+        {
+            return false;
+        }
+        let now = Instant::now();
+        let available = |name: &String| {
+            responsive.contains(&state.config.backends[name].addr)
+                && state
+                    .pool
+                    .as_ref()
+                    .is_none_or(|p| p.policy.healthy.contains(name))
+                && state.available_slots(name, now) > 0
+        };
+        if let Some(policy) = &state.rollout {
+            let covered = |names: Option<&BTreeSet<String>>| {
+                policy.active_groups().all(|group| {
+                    group
+                        .iter()
+                        .any(|name| names.is_none_or(|s| s.contains(name)) && available(name))
+                })
+            };
+            if let Some(route) = route {
+                let mut scopes = state
+                    .probe_routes(route)
+                    .filter(|s| !s.is_empty())
+                    .peekable();
+                return scopes.peek().is_some() && scopes.all(|scope| covered(Some(scope)));
+            }
+            return covered(None);
+        }
+        match route {
+            Some(route) => state.probe_routes(route).flatten().any(available),
+            None => state
+                .config
+                .backends
+                .keys()
+                .any(|name| state.routed(name) && available(name)),
+        }
     }
 
     /// Sample all configured backends in name order, or just one exact name.

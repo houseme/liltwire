@@ -638,6 +638,100 @@ async fn drain_closes_pending_login_but_an_authenticated_session_can_finish() ->
     Ok(())
 }
 
+#[cfg(feature = "adapters")]
+#[tokio::test]
+async fn a_healthy_control_cannot_mask_an_unreachable_canary() -> io::Result<()> {
+    use liltwire_app::{
+        gateway::{
+            Backend, Config,
+            discovery::Discovery,
+            rollout::{Rollout, Variant},
+            routing::RouteKey,
+        },
+        infrastructure::GatewayAdapters,
+        providers::DiscoverySnapshot,
+    };
+    let settings = config();
+    let blue = Server::world(&settings, world()).await?;
+    // Bind the candidate without serving its readiness protocol yet.
+    let green = Server::world(&settings, world()).await?;
+    let names: std::collections::BTreeSet<String> = ["blue".into(), "green".into()].into();
+    let snapshot = DiscoverySnapshot {
+        routes: Config {
+            service: "profiles".into(),
+            revision: 1,
+            target: "blue".into(),
+            backends: [
+                (
+                    "blue".into(),
+                    Backend {
+                        addr: blue.local_addr()?,
+                        capacity: 3,
+                    },
+                ),
+                (
+                    "green".into(),
+                    Backend {
+                        addr: green.local_addr()?,
+                        capacity: 3,
+                    },
+                ),
+            ]
+            .into(),
+            window_ms: 5000,
+            max_pause_ms: 500,
+            parallelism: 1,
+        },
+        discovery: Discovery {
+            healthy: names.clone(),
+            failure_threshold: 3,
+            cooldown_ms: 5000,
+        },
+    };
+    let key = RouteKey {
+        region_id: 1,
+        realm_id: 1,
+        route: 1,
+    };
+    let adapters = GatewayAdapters::new("probes", |_| async {
+        Err(io::ErrorKind::PermissionDenied.into())
+    });
+    let policy: Rollout = toml::from_str(
+        "experiment='profiles'\nstable=['blue']\ncandidate=['green']\ncandidate_bps=0",
+    )
+    .unwrap();
+    let (gateway, control) = Server::gateway_with_routes(
+        &settings,
+        snapshot,
+        [(key, names)].into(),
+        key.route,
+        adapters,
+    )
+    .await?
+    .with_account_rollout(policy)?;
+    let admin = gateway.admin_addr()?;
+    let (blue_stop, blue_task) = run(blue);
+    let (gateway_stop, gateway_task) = run(gateway);
+    expect_ready(admin, 204).await?;
+    let (_, mut policy) = control.rollout().unwrap();
+    policy.include_accounts.insert(42);
+    control.replace_rollout(1, policy)?;
+    assert!(http(admin, "readyz").await?.starts_with("HTTP/1.1 503"));
+    assert!(http(admin, "healthz").await?.starts_with("HTTP/1.1 204"));
+    let (green_stop, green_task) = run(green);
+    expect_ready(admin, 204).await?;
+    green_stop.send(()).unwrap();
+    green_task.await??;
+    expect_ready(admin, 503).await?;
+    control.cutover(2, Variant::Stable)?;
+    expect_ready(admin, 204).await?;
+    gateway_stop.send(()).unwrap();
+    gateway_task.await??;
+    blue_stop.send(()).unwrap();
+    blue_task.await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn closing_admissions_is_permanent_and_stops_ticket_issue_and_resume() -> io::Result<()> {
     let w = World::ticketed(7, TicketPolicy::default())

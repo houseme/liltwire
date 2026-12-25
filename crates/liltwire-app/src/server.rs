@@ -20,7 +20,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -400,19 +400,22 @@ impl Server {
         #[cfg(not(feature = "adapters"))]
         let mut registering = false;
         let registered = tokio::sync::Notify::new();
-        let ready = Arc::new(AtomicBool::new(remote.is_none() && !registering));
+        // Zero means not ready. Gateway readiness belongs to the exact
+        // revision probed, even for changes applied through a control clone.
+        let ready = Arc::new(AtomicU64::new(u64::from(remote.is_none() && !registering)));
         let check = ready.clone();
-        let local = match &self.service {
-            Service::World(w) | Service::Monolith(w) => Some(w.clone()),
-            Service::Gateway(_) => None,
-        };
+        let service = self.service.clone();
         let stats = self.service.clone();
         let readiness = Arc::new(self.readiness);
         let admin = admin::serve(
             self.admin,
             move || {
-                check.load(Relaxed)
-                    && local.as_ref().is_none_or(World::is_ready)
+                let revision = check.load(Relaxed);
+                revision != 0
+                    && match &service {
+                        Service::Gateway(gateway) => gateway.revision() == revision,
+                        Service::World(w) | Service::Monolith(w) => w.is_ready(),
+                    }
                     && readiness.iter().all(|probe| probe())
             },
             move || match &stats {
@@ -443,7 +446,7 @@ impl Server {
                         }
                         gateway.reload_discovery(next.routes, next.discovery)?;
                         // A successful probe for the previous revision is stale.
-                        ready.store(false, Relaxed);
+                        ready.store(0, Relaxed);
                         routes_changed.notify_one();
                         Ok(())
                     });
@@ -492,7 +495,7 @@ impl Server {
                 result=&mut worker=>break result.and(Err(io::Error::other("adapter stopped unexpectedly"))),
                 ()=registered.notified(), if registering=>{
                     registering = false;
-                    ready.store(true, Relaxed);
+                    ready.store(1, Relaxed);
                 }
                 result=&mut admin=>break result,
                 ()=&mut probe=>unreachable!(),
@@ -518,7 +521,7 @@ impl Server {
                 }
             }
         };
-        ready.store(false, Relaxed);
+        ready.store(0, Relaxed);
         match &self.service {
             Service::Gateway(gateway) => gateway.close_admissions(),
             Service::World(world) | Service::Monolith(world) => world.close_admissions(),
@@ -566,20 +569,25 @@ fn check_backends(config: &Config, listen: SocketAddr, admin: SocketAddr) -> io:
     Ok(())
 }
 
-async fn probe_pool(gateway: &Gateway, route: Option<u16>) -> bool {
+async fn probe_pool(gateway: &Gateway, route: Option<u16>) -> u64 {
     let (revision, addresses) = gateway.probe_targets(route);
     let mut probes = JoinSet::new();
     for addr in addresses {
-        probes.spawn(timeout(Duration::from_millis(500), probe_world(addr)));
+        probes.spawn(async move {
+            timeout(Duration::from_millis(500), probe_world(addr)).await??;
+            io::Result::Ok(addr)
+        });
     }
+    let mut responsive = std::collections::BTreeSet::new();
     while let Some(probe) = probes.join_next().await {
-        if matches!(probe, Ok(Ok(Ok(())))) {
-            // A healthy reply from an obsolete address cannot establish
-            // readiness for a newer configuration.
-            return gateway.revision() == revision;
+        if let Ok(Ok(addr)) = probe {
+            responsive.insert(addr);
+            if gateway.probes_ready(route, revision, &responsive) {
+                return revision;
+            }
         }
     }
-    false
+    0
 }
 
 async fn probe_world(addr: SocketAddr) -> io::Result<()> {

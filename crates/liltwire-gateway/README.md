@@ -77,6 +77,12 @@ let rev = control.cutover(rev, Variant::Stable)?;    // Roll back to blue if nee
 - `set_share` preserves overrides. Use `replace_rollout` for a complete policy edit. `cutover` clears both lists. Restore a saved policy at a higher revision to restore historical overrides. Live edits are in memory. Persist and distribute revisions through a trusted control plane and verify every replica. Auto-refresh sources and application-managed rollout revisions are mutually exclusive.
 - Subscribe with `GatewayAdapters::subscribe_sessions`. On `Authenticated`, read `GatewayEvent.rollout` for the fresh login's revision and variant. Exclude reconnects and close events from exposure counts. The event stream can lag. Persist experiment exposures in the application and deduplicate by account.
 
+### Share account policies across replicas
+
+For a fixed application gateway topology, use [RolloutStore](../liltwire-app/src/rollout.rs) for conditional publication, startup recovery and independent polling. Invalid updates retain the previous policy until the stale deadline closes admission. Write through the store exclusively in this mode. Manual commands only affect one process. See [rollout and recovery steps](../../docs/en/production-readiness.md).
+
+During a rollout, the application gateway needs an eligible, responsive World for every active version in each nonempty served scope. Overrides alone can activate a version. Probe results expire on a revision change. Without a rollout one eligible response suffices.
+
 ### Split anonymous connections
 
 The standalone runner has no account verifier. Uncomment the `[rollout]` section of [gateway.toml](../../gateway.toml) and keep `by = "connection"`. Each connection is sampled independently, so reconnects can change groups. Static mode accepts one backend per version. Enable discovery for capacity balancing within a group. Start both counters and the gateway as above. Run these commands in order on gateway stdin.

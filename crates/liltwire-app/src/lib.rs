@@ -81,6 +81,16 @@ mod client;
 pub mod config;
 #[cfg(feature = "adapters")]
 pub mod infrastructure;
+#[cfg(all(
+    feature = "adapters",
+    any(
+        feature = "postgres",
+        feature = "mysql",
+        feature = "redis",
+        feature = "fjall"
+    )
+))]
+pub mod rollout;
 pub use config::ConfigCenter;
 #[cfg(feature = "adapters")]
 pub use liltwire_adapters as adapters;
