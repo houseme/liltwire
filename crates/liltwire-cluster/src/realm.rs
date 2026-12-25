@@ -89,6 +89,11 @@ pub struct Realm {
 impl Realm {
     /// Attach a separate durable minimum revision before sharing the realm.
     /// See [Coordinator::with_revision_floor] for startup and storage requirements.
+    ///
+    /// # Errors
+    ///
+    /// Propagates exclusive lock, realm binding and revision checks from
+    /// [`Coordinator::with_revision_floor`]. Attach before cloning the realm.
     pub fn with_revision_floor(
         mut self,
         path: impl AsRef<std::path::Path>,

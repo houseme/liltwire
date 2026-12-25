@@ -175,6 +175,12 @@ impl Coordinator {
     /// Use Create only for explicit provisioning and Resume on every restart.
     /// The host must keep this path bound to the same authority and prevent
     /// concurrent rollback of both volumes. This provides no distributed election.
+    ///
+    /// # Errors
+    ///
+    /// Requires an unshared persistent coordinator and an exclusive, separate path. Resume
+    /// rejects a missing or corrupt marker, a different realm or a directory below either
+    /// minimum. Never recover from failure by recreating the marker.
     pub fn with_revision_floor(
         mut self,
         path: impl AsRef<Path>,
@@ -233,6 +239,11 @@ impl Coordinator {
     /// Open a dedicated local directory with exclusive writer locking. Run this
     /// blocking startup operation off the async executor. Resume invalidates all
     /// leases and aborts outstanding transfers. Inspect and recover before use.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a locked path, incompatible snapshot, missing resume data or violated revision
+    /// floor. A failed open grants no authority.
     pub fn persistent(path: impl AsRef<Path>, limits: Limits, mode: OpenMode) -> io::Result<Self> {
         Self::new(limits)?.with_journal(path.as_ref(), 0, mode, false)
     }
@@ -241,6 +252,11 @@ impl Coordinator {
     /// one bounded overlay. Ownership transitions write a complete checkpoint.
     /// This format requires both heads and cannot share a path with v1.
     /// Run this blocking startup operation outside the async executor.
+    ///
+    /// # Errors
+    ///
+    /// Requires the incremental format and both heads. Missing, conflicting or damaged overlay
+    /// data prevents reopening. Propagates lock and persistence errors.
     pub fn incremental(path: impl AsRef<Path>, limits: Limits, mode: OpenMode) -> io::Result<Self> {
         Self::new(limits)?.with_journal(path.as_ref(), 0, mode, true)
     }
@@ -376,6 +392,11 @@ impl Coordinator {
     }
 
     /// Inspect the retained assignments for startup reconciliation, never for authorization.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the directory is sealed or its lock is poisoned. A returned assignment may
+    /// still require takeover.
     pub fn owners(&self) -> io::Result<Vec<Owner>> {
         let d = self.lock()?;
         if d.sealed {
@@ -385,6 +406,11 @@ impl Coordinator {
     }
 
     /// Sample without waiting behind disk I/O. Retry WouldBlock on the next scrape.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WouldBlock` when the lock cannot be acquired immediately and `NotConnected`
+    /// after sealing.
     pub fn stats(&self) -> io::Result<DirectoryStats> {
         let d = self.0.try_lock().map_err(|_| ErrorKind::WouldBlock)?;
         if d.sealed {
@@ -506,6 +532,8 @@ impl Directory {
             Change::Checkpoint => self.persist(journal),
             Change::Room(room) => self.persist_room(journal, room),
         };
+        // The head can be ahead of its floor after a crash, never behind it.
+        // Do not acknowledge a mutation until both durable writes succeed.
         let synced = synced.and_then(|()| match &journal.floor {
             Some(floor) => floor.advance(self.revision),
             None => Ok(()),

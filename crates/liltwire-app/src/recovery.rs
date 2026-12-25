@@ -37,6 +37,9 @@ impl Head {
     }
 }
 
+// LWA1 stays readable for checkpoint-only rooms. LWA2 atomically replaces
+// the single pointer with a writer-bound index. Each digest addresses immutable
+// content, and the directory slot is the sole source of publication order.
 const INDEX_MAGIC: [u8; 4] = *b"LWA2";
 const MAX_RECORDS: usize = 64;
 
@@ -135,6 +138,12 @@ pub struct PendingRoomWrite {
 impl PendingRoomWrite {
     /// Publish the index under the original room lease and expected revision.
     /// A retry succeeds only while this exact publication is still current.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the lease expires, migration freezes the room or the writer loses ownership. A
+    /// competing revision returns `AlreadyExists`. After a transport failure inspect the
+    /// published version using a live connection.
     pub async fn publish(&self, client: &mut Client) -> io::Result<u64> {
         match client
             .write_value(self.owner, self.expected, &self.bytes)
@@ -178,6 +187,12 @@ impl RoomArchive {
     /// Up to 64 names are retained per room. A batch shares one revision and
     /// the database payload budget. Unmentioned values survive publication.
     /// Keep a dedicated namespace. Never read staged blobs as published data.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid or duplicate names, excess total bytes, a stale revision and a
+    /// non-increasing tick. Exhausting the room name budget returns `StorageFull`. A failed or
+    /// cancelled upload can leave unreferenced blobs.
     pub async fn stage(
         &self,
         client: &mut Client,
@@ -225,6 +240,7 @@ impl RoomArchive {
             self.store_blob(&head.key(), &blob).await?;
             index.checkpoint = Some(head);
         }
+        // Only the small index travels in the bounded coordinator RPC.
         for (name, value) in changes {
             self.store_blob(&record_key(index.records[name]), value)
                 .await?;
@@ -238,6 +254,11 @@ impl RoomArchive {
 
     /// Read one committed value and its shared revision. Missing names differ
     /// from empty values. Compare revisions before combining multiple reads.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid names, malformed indexes, missing referenced blobs or digest mismatches.
+    /// A concurrent publication during the fetch returns `AlreadyExists`.
     pub async fn read_record(
         &self,
         client: &mut Client,
@@ -298,6 +319,11 @@ impl RoomArchive {
     /// zero for a new room. Retrying the last identical save returns its revision.
     /// A failed publication may leave an unreachable blob. A lost reply may
     /// follow a successful publication. Read the head before retrying.
+    ///
+    /// # Errors
+    ///
+    /// Rejects oversized checkpoints, conflicting revisions and tick regression. Storage or RPC
+    /// failures may occur after publication. Read the current head before resuming.
     pub async fn save(
         &self,
         client: &mut Client,
@@ -341,6 +367,11 @@ impl RoomArchive {
 
     /// Read the last published state, including one inherited from a prior
     /// owner after a crash. Its epoch records the original writer only.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` if no checkpoint has been published. Rejects stale ticks, broken
+    /// references and digest mismatches. A changed revision invalidates the read.
     pub async fn load(
         &self,
         client: &mut Client,
@@ -390,6 +421,11 @@ impl RoomArchive {
     /// After inspecting and recovering an expired assignment, restore its
     /// committed snapshot and check authority again after application decoding.
     /// The host must serialize activation and supervise lease renewal.
+    ///
+    /// # Errors
+    ///
+    /// Propagates load, configuration and decoder failures. If the final lease or revision
+    /// check fails, no room task is started.
     pub async fn start<G: Game>(
         &self,
         client: &mut Client,
