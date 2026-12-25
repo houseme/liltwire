@@ -91,10 +91,11 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+liltwire-protocol.workspace = true
 sqlx.workspace = true
 async-trait.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "process"] }
 
 [lints]
 workspace = true

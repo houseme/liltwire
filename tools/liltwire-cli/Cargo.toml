@@ -13,6 +13,8 @@ doc = false
 path = "src/main.rs"
 
 [dependencies]
+blake3.workspace = true
+serde.workspace = true
 liltwire-protocol.workspace = true
 liltwire-tables = { workspace = true, features = ["formats"] }
 getrandom.workspace = true

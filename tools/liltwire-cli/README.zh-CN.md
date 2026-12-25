@@ -123,3 +123,15 @@ cargo test --locked -p liltwire-cli --test table
 ## 验证业务模块与生成 SDK
 
 在生成工程根目录运行 `cargo +stable test --features profile` 验证票据登录和档案路由。使用已安装的 CLI 运行 `liltwire protocol src ../game-sdk --version 1`，输出目录需与源码分离。只传入本次应用使用的静态协议声明。SDK 不会自动发现通过依赖挂载的路由。
+
+发布前运行 [`liltwire protocol check ../previous-game/src src`](../../crates/liltwire-protocol/README.zh-CN.md#发布前检查兼容性)。基准源码在前，候选源码在后。检查只读，遇到删除、改名、结构变化或解析错误时非零退出。
+
+## 发布兼容性
+
+在工作区根目录运行以下只读验证。最后一个参数是[发布清单](tests/fixtures/encounter-release.toml)，可将标准输出的 TOML 与发布产物一同归档。
+
+```sh
+cargo +stable run --locked -p liltwire-cli -- protocol release crates/liltwire-protocol/tests/fixtures/encounter_v1.rs tools/liltwire-cli/templates/lib.rs tools/liltwire-cli/templates/rules.toml tools/liltwire-cli/tests/fixtures/encounter-release.toml
+```
+
+检查旧接口、必需命令和推送、规则修订号、协议版本顺序与回滚目标。输出基准源码、候选源码和规则文件摘要。规则取值由应用校验，回滚目标需另行保留可用产物。

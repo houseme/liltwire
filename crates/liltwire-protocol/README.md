@@ -10,6 +10,14 @@ cargo +stable run --locked -p liltwire-cli -- protocol tools/liltwire-cli/templa
 
 The generator emits sdk.rs, sdk.ts and protocol.md. Each file identifies the source using a BLAKE3 digest of sorted relative paths and contents. Identical generation can be repeated. For changed sources, use a fresh destination. Keep existing IDs and payload layouts stable. Allocate a new ID for incompatible changes, support both versions during rollout and retire the old one only after old clients expire.
 
+### Check compatibility before release
+
+```sh
+cargo +stable run --locked -p liltwire-cli -- protocol check ../previous-game/src ./src
+```
+
+Supply the released and proposed sources for the same application. This read-only command checks route and event IDs separately. New IDs pass. Removing or renaming existing IDs or changing field order or nested types reports the affected IDs and exits unsuccessfully. Names of records and fields form part of the client contract, even if a rename preserves the byte layout. Parse errors also fail the check. The library method `baseline.breaking_changes(&candidate)` ignores release numbers and source digests. Only statically extracted declarations are covered. Negotiate support before sending new pushes to older clients.
+
 * Include sdk.rs in the client crate as module sdk, with liltwire-app and serde with derive. The generated types reuse the existing Rust Client. For example, call `client.call::<sdk::route_1::Command>(()).await?`. Decode events as `sdk::event_1::Push`.
 * The TypeScript file handles application payloads. Supply your own transport. Call `request(1, 1n, [])`, process interleaved pushes with `push(data)`, then call `reply(data, 1, 1n)`. Use arrays for tuples and tuple structs, null for absent options, plain objects for named structs and bigint for 64-bit integers. Validate identities on the server.
 * See protocol.md for field ordering and wire limits. Gateway backend Attach messages are private. Only the client payload is represented in the SDK.

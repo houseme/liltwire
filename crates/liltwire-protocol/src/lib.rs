@@ -17,6 +17,53 @@ pub struct ProtocolDesc {
     pub events: BTreeMap<u16, Event>,
 }
 
+impl ProtocolDesc {
+    /// Report changes to existing command and push contracts in ID order.
+    ///
+    /// Call on the baseline with the proposed replacement. New IDs are
+    /// allowed. Names, field order and nested types are compared strictly,
+    /// including renames that only affect generated clients. Source digests
+    /// and release numbers are ignored. Only statically described declarations
+    /// are covered, not runtime semantics or negotiated feature sets.
+    pub fn breaking_changes(&self, candidate: &Self) -> Vec<String> {
+        let mut changes = Vec::new();
+        for (id, old) in &self.routes {
+            let Some(new) = candidate.routes.get(id) else {
+                changes.push(format!("route {id} ({}) removed", old.name));
+                continue;
+            };
+            if old.name != new.name {
+                changes.push(format!(
+                    "route {id} name changed from {} to {}",
+                    old.name, new.name
+                ));
+            }
+            if old.request != new.request {
+                changes.push(format!("route {id} ({}) request changed", old.name));
+            }
+            if old.response != new.response {
+                changes.push(format!("route {id} ({}) response changed", old.name));
+            }
+        }
+        for (id, old) in &self.events {
+            let Some(new) = candidate.events.get(id) else {
+                changes.push(format!("event {id} ({}) removed", old.name));
+                continue;
+            };
+            if old.name != new.name {
+                changes.push(format!(
+                    "event {id} name changed from {} to {}",
+                    old.name, new.name
+                ));
+            }
+            if old.body != new.body {
+                changes.push(format!("event {id} ({}) body changed", old.name));
+            }
+        }
+        changes
+    }
+}
+
 /// Request and response shapes for one command.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Route {

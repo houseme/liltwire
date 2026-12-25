@@ -1,0 +1,7 @@
+revision = 2
+rollback_revision = 1
+baseline_protocol = 1
+candidate_protocol = 2
+config_revision = 1
+routes = [1, 2]
+events = []

@@ -1,5 +1,6 @@
 //! Generate editable local Cargo applications without a runtime launcher.
 mod deploy;
+mod release;
 mod scaffold;
 mod table;
 
@@ -14,6 +15,8 @@ liltwire module MODULE --dir PATH [--dry-run]
 liltwire route MODULE.ROUTE --id ID --dir PATH [--dry-run]
 liltwire dev-keys --dir PATH
 liltwire protocol SRC OUT --version VERSION
+liltwire protocol check BASELINE CANDIDATE
+liltwire protocol release BASELINE CANDIDATE RULES MANIFEST
 liltwire table pack INPUT OUTPUT [--compression auto|none|lzma2]
 liltwire table inspect INPUT
 liltwire table export INPUT OUTPUT.xlsx|OUTPUT.csv [--sheet NAME]
@@ -173,6 +176,31 @@ fn main() -> io::Result<()> {
         Some("init") => (),
         Some("protocol") => {
             let remaining = args.collect::<Vec<_>>();
+            if let [command, baseline, candidate, rules, manifest] = remaining.as_slice()
+                && command == "release"
+            {
+                return release::check(baseline, candidate, rules, manifest);
+            }
+            if let [command, baseline, candidate] = remaining.as_slice()
+                && command == "check"
+            {
+                // The release number is metadata for generation only.
+                let old = liltwire_protocol::describe(Path::new(baseline), 1)?;
+                let new = liltwire_protocol::describe(Path::new(candidate), 1)?;
+                let changes = old.breaking_changes(&new);
+                if !changes.is_empty() {
+                    for change in changes {
+                        eprintln!("{change}");
+                    }
+                    return Err(invalid("incompatible static protocol"));
+                }
+                println!(
+                    "compatible with {} routes and {} events",
+                    old.routes.len(),
+                    old.events.len()
+                );
+                return Ok(());
+            }
             let [src, out, flag, version] = remaining.as_slice() else {
                 return Err(invalid(USAGE));
             };

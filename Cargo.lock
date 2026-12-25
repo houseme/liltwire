@@ -2052,6 +2052,7 @@ dependencies = [
  "liltwire-ops",
  "liltwire-profile",
  "liltwire-progression",
+ "liltwire-protocol",
  "liltwire-providers",
  "liltwire-scheduler",
  "liltwire-storage",
@@ -2073,9 +2074,11 @@ dependencies = [
 name = "liltwire-cli"
 version = "0.1.0-beta.1"
 dependencies = [
+ "blake3",
  "getrandom 0.4.4",
  "liltwire-protocol",
  "liltwire-tables",
+ "serde",
  "syn 2.0.119",
  "tempfile",
  "toml",

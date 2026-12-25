@@ -123,3 +123,9 @@ cargo test --locked -p liltwire-cli --test table
 ## Check business modules and generate an SDK
 
 In the generated project, run `cargo +stable test --features profile` to exercise ticket login and the profile route. With the installed CLI, run `liltwire protocol src ../game-sdk --version 1`. Keep output outside the input tree. Supply the static declarations for one application. Routes mounted from dependencies require their own source input.
+
+Before release, run [`liltwire protocol check ../previous-game/src src`](../../crates/liltwire-protocol/README.md#check-compatibility-before-release) with the baseline first. The check is read-only and exits unsuccessfully on removals, renames, changed shapes or parsing errors.
+
+## Release compatibility
+
+Use `liltwire protocol release BASELINE CANDIDATE RULES MANIFEST` with two source trees, a rules TOML and a [release plan](tests/fixtures/encounter-release.toml). The read-only check covers existing contracts, required routes and pushes, rule revision, protocol ordering and rollback target. Archive the TOML output with the build. Validate game-specific values in the host and keep the previous build available.

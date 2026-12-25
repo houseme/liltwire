@@ -135,7 +135,11 @@ for (const size of [65,69]) {{
 fn rust_sdk_calls_real_world() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let src = dir.path().join("src");
-    generate(&template(), &src, 1)?;
+    generate(
+        &workspace().join("crates/liltwire-protocol/tests/fixtures/encounter_v1.rs"),
+        &src,
+        1,
+    )?;
     fs::write(
         dir.path().join("Cargo.toml"),
         format!(
@@ -215,6 +219,13 @@ fn app_business_routes() -> io::Result<()> {
     )?;
     assert_eq!(desc.routes[&60001].name, "profile.get");
     assert_eq!(desc.routes[&60002].name, "mail.claim");
+    assert_eq!(desc.routes[&60004].name, "mail.list");
+    assert_eq!(desc.routes[&60005].name, "mail.read");
+    assert_eq!(desc.routes[&60006].name, "mail.delete");
+    let Shape::List(messages) = &desc.routes[&60004].response else {
+        panic!("expected a mail page")
+    };
+    assert_eq!(messages.as_ref(), &desc.routes[&60005].response);
     let page = &desc.routes[&60003];
     assert_eq!(page.name, "leaderboard.page");
     let Shape::List(row) = &page.response else {
