@@ -75,6 +75,7 @@ cfb = "0.17"
 crc-fast = { version = "1.10", default-features = false, features = ["std"] }
 crossbeam-queue = "0.3"
 csv = "1.4"
+encoding_rs = "0.8"
 elura-core = { version = "0.3.2", default-features = false }
 elura-providers = { version = "0.3.2", default-features = false }
 fearless_simd = "1.4.0"

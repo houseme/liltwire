@@ -58,7 +58,7 @@ impl OrderStatus {
 impl Journal {
     // Keep the exact v1 representation until the first retirement. Older
     // readers reject trailing data, so they cannot silently reuse retired IDs.
-    fn decode(raw: Option<&[u8]>) -> io::Result<Self> {
+    pub(super) fn decode(raw: Option<&[u8]>) -> io::Result<Self> {
         let Some(raw) = raw else {
             return Ok(Self::default());
         };

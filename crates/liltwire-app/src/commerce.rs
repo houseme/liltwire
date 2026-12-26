@@ -10,6 +10,8 @@ mod archive;
 mod dispute;
 mod lookup;
 mod reconciler;
+#[cfg(feature = "statements")]
+pub mod statement;
 pub use archive::{ArchiveRecord, ShopStats};
 pub use dispute::{DisputeDecision, DisputeHold, DisputeOutcome};
 pub use lookup::PaymentCheck;
