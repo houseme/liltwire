@@ -6,15 +6,15 @@
 
 [Gateway TLS 与双向认证实战](gateway-tls.md) · [上线检查、告警与故障恢复](operations.md)
 
-本次基于 `8557931` 及工作区 TLS 改动复核，涵盖 27 个库或服务包及一个 CLI。下文区分已有实现、本机验证和上线前仍需完成的演练。未启用的支付或赛季路径可按实际范围验收。
+本清单涵盖 27 个库或服务包及一个 CLI。下文区分已有实现、本机验证和上线前仍需完成的演练。未启用的支付或赛季路径可按实际范围验收。
 
 ## 1. 先解决哪些问题
 
 | 优先级 | 能力缺口 | 建议实施位置和验收方法 |
 | --- | --- | --- |
-| P0 | 非计划停机后的权威归属与写入隔离 | 单权威目录支持[独立最低修订号](../../crates/liltwire-cluster/README.zh-CN.md#独立最低修订号)。需部署独立受保护的存储，并演练跨机隔离、存储掉电和旧节点延迟写入 |
-| P0 | 多节点接入与账号撤销 | 已支持共享代次、主动通知和静默会话复核。部署时验证各入口使用同一主存储，演练跨机断链、撤销、旧签发方重新上线和通知补送 |
-| P0 | 订单、账本与履约对账 | 已有订单预留、回调校验、SQL 入账绑定及待履约补发。上线前仍须验证真实渠道、退款与拒付流程、人工补偿审计和归档 |
+| P0 | 非计划停机后的权威归属与写入隔离 | 可选 PostgreSQL 租约接管，文件目录支持[独立最低修订号](../../crates/liltwire-cluster/README.zh-CN.md#独立最低修订号)。需部署独立受保护的存储，并演练跨机隔离、存储掉电和旧节点延迟写入 |
+| P0 | 多节点接入与账号撤销 | 已支持共享代次、持久补送和静默会话复核。部署时验证各入口使用同一主存储，演练跨机断链、撤销、旧签发方重新上线和通知补送 |
+| P0 | 订单、账本与履约对账 | 已有订单预留、回调校验、整单主动查单、SQL 入账绑定及待履约补发。上线前仍须验证真实渠道、退款与拒付流程、人工补偿审计和归档 |
 | P0 | 灰度发布的审批与故障处置 | 已提供双人审批、版本历史、错误率回滚和过期保护。逐副本确认发布结果。演练一台副本无法读存储，确认它停止准入，其他副本可按更高版本回滚 |
 | P0 | 环境验收和恢复演练 | 使用真实流量模型跑持续负载、滚动重启、节点断网及备份恢复。事先约定延迟、失败率、恢复时间与可接受的数据丢失窗口。保存配置版本、流量分布、结果与回滚证据 |
 | P1 | 业务任务接管及事件修复 | 持久匹配、消费水位查询、积压时长和重放审计已有接口。为缺号配置告警。暂停任一消费者后追平，原业务号只产生一次效果 |
@@ -60,6 +60,10 @@
 
 [故障测试](../../crates/liltwire-app/tests/crash_recovery.rs)在两个子进程中分别于发布 90 KB 存档后和接管后直接退出，第三次启动验证旧写入者被拒绝、消息保留和 tick 连续。另测孤立数据、损坏数据和重复保存。此路径只恢复已发布状态。其他外部副作用仍需独立在提交点校验代次。单机独占锁不提供多机仲裁。
 
+### 主备协调器接管
+
+多机运行可启用 `postgres`，按[接管流程](../../crates/liltwire-cluster/README.zh-CN.md#postgresql-协调器接管)创建一个数据库目录。备用实例用 `standby_postgres` 等待租约过期。接管方持续运行 `maintain_leadership`，原协调器的新操作会被主库拒绝。旧连接可能仍有在途请求，切换时先撤销旧入口就绪状态，重连、核对存档和未确认消息后再放量。不要让备用实例新建同名空目录。仅支持一个保留已确认事务的写主库。备库提升、防双主、外部副作用与跨机恢复时间仍需部署方验证。
+
 ### 房间业务记录的提交隔离
 
 使用 [RoomArchive](../../crates/liltwire-app/src/recovery.rs) 将一组房间业务值与可选的模拟快照作为同一版本发布。适用于库存副本、比分、回合进度等按房间归属的完整值。每个房间只使用一个目录值槽位。所有写入方必须遵循这一协议，所有读端只通过已发布的索引取值。直接更新其他数据库表、账本入账和渠道调用仍需各自的事务或幂等机制。
@@ -101,6 +105,12 @@ async fn update_room(
 4. SQL 路径中，`SqlBank` 把订单索引、渠道交易号和首个通知 ID 的绑定、余额、流水、请求索引与 `economy.fulfilled` 放入同一事务。提交结果未知时用 `purchase_receipt(order)` 核对。商户状态、回执邮件与 `shop.delivered` 分步完成，依靠相同业务键恢复。两种事件含义不同，消费者按事件 ID 去重。KV 路径的渠道唯一性由商户日志承担。
 
 [订单测试](../../crates/liltwire-app/tests/checkout.rs)使用离线验证器模拟签名失败和金额冲突，覆盖队列满、已入账但未更新商户状态、重连后并发补发。[SQL 绑定测试](../../crates/liltwire-economy/tests/payment_atomic.rs)在独占空库中验证冲突和重放。真实渠道还需独立沙箱与对账演练。
+
+### 回调丢失后的主动查单
+
+1. 只为允许按整单总价核验的可信渠道启用[查单任务](../../crates/liltwire-app/src/commerce/lookup.rs)。每轮从 `shop.reserved_orders(channel, 0, 64)` 开始，后续传末项订单号。按渠道限速、退避，记录连续失败的订单。不要让客户端选渠道或核验规则。
+2. 对每个预留订单执行 `shop.reconcile_order_total(&registry, channel, id, now).await`。注册的渠道须支持按商户单号查单。查询限时 5 秒。只有成功状态、原商户单号、非空交易号、币种、金额和付款人全部匹配才会绑定。查单没有回调事件号，首笔绑定使用 `lookup:v1:` 前缀的本地回执。后到的同交易回调可重放。
+3. `Confirmed` 后按正常流程检查争议并执行 `recover_pending`。无论是否首次确认都要核对履约结果。`Unconfirmed`、超时或校验失败均不自动发货或释放库存。通用查单无法证明 SKU、数量或环境。要求 SKU 核验的渠道不走此路径，有环境约束的订单返回 `Unsupported`，应补齐受信证据或转人工对账。
 
 ### 支付争议与发货拦截
 
@@ -149,6 +159,12 @@ async fn update_room(
 - 排队或长时间等待后可调用 `ctx.revalidate().await?`。这只检查当时的权限，无法撤销已提交的写入。涉及资产或角色转移的变更还需在持久化操作中检查授权和幂等条件。
 
 [会话测试](../../crates/liltwire-app/tests/session_governance.rs)覆盖通知丢失、部分发送失败、存储不可用和命令执行期间撤销。[双网关测试](../../crates/liltwire-app/tests/scoped_gateway.rs)验证旧授权和旧重连票据不能再次登录。
+
+### 撤销通知持久补送
+
+启用 `adapters,profile`，同一控制组共用受保护且不可淘汰的存储。调用 [AccountFloors::revoke_and_notify](../../crates/liltwire-app/src/infrastructure/revocations.rs)，先保存请求，再提高代次并通知当前 World 和网关。按账号合并未完成目标，取最高下限。每组最多 512 个待处理账号，每账号合计最多 64 个网关。入队失败仍尝试提高下限并返回错误。调用方须查验实际代次，告警并重新提交全部目标。
+
+进程启动和定时任务从 `pending_revocations(0, 64)` 开始逐页读取，下一页传末项账号。调用 `retry_revocation(account, worlds, bus)`，每次传入本机全部在用的 World。已确认的网关从该请求中移除，未知结果可能重复发送。检查返回的失败 World 下标和网关名称。队列内可能仍有尚未提升下限的请求。每个副本都要保留共享代次校验，独立观察旧连接实际退出时间。
 
 ### 固定拓扑的多网关账号灰度
 
@@ -201,6 +217,15 @@ cargo +stable test --locked --workspace --all-features
 ```
 
 [持续集成配置](../../.github/workflows/ci.yml)覆盖默认、重点特性、全特性、文档与生成工程。外部存储测试须单独指定一次性数据库。参见[存储测试](../../crates/liltwire-storage/README.zh-CN.md)。运行 `cargo +stable test --locked -p liltwire-app --all-features --test rollout_store -- --ignored` 需要同时设置三个独立测试地址。按具体后端名称过滤可以只使用其中一个。CI 配置和本地测试结果不能代替真实跨机故障及恢复演练。
+
+### PostgreSQL 跨实例演练
+
+仅对一次性 PostgreSQL 空库设置 `LILTWIRE_TEST_POSTGRES`，以下测试会故意使租约过期和损坏测试目录。验证独立连接池竞争接管、丢失连接与取消、旧实例发布被拒、90 KB 存档恢复、并发履约与撤销补送。支付渠道和网关控制总线使用测试替身，实际持久化走 PostgreSQL。上线前另做渠道沙箱、跨机网络分区和数据库切主演练。
+
+```sh
+cargo +stable test --locked -p liltwire-cluster --features postgres --test postgres -- --ignored --test-threads=1
+cargo +stable test --locked -p liltwire-app --features commerce,postgres,fjall --test crash_recovery --test commerce --test session_governance -- --ignored --test-threads=1 postgres
+```
 
 ### 2026-12-25 故障恢复、订单与撤销专项验收
 

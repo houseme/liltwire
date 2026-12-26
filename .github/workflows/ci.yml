@@ -59,6 +59,23 @@ jobs:
         run: cargo +stable clippy --locked --workspace --all-features --all-targets -- -D warnings
       - name: Test all features
         run: cargo +stable test --locked --workspace --all-features
+      - name: Rehearse PostgreSQL takeover, order recovery and revocation
+        run: |
+          set -euo pipefail
+          export POSTGRES_PASSWORD
+          POSTGRES_PASSWORD="$(openssl rand -hex 16)"
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          db="$(docker run -d --rm --tmpfs /var/lib/postgresql/data -e POSTGRES_PASSWORD -e POSTGRES_DB=authority -p 127.0.0.1::5432 postgres:17-alpine)"
+          trap 'docker stop "$db" >/dev/null' EXIT
+          for _ in {1..60}; do
+            if docker exec "$db" pg_isready -h 127.0.0.1 -U postgres -d authority >/dev/null; then break; fi
+            sleep 0.5
+          done
+          docker exec "$db" pg_isready -h 127.0.0.1 -U postgres -d authority
+          addr="$(docker port "$db" 5432/tcp)"
+          export LILTWIRE_TEST_POSTGRES="postgres://postgres:$POSTGRES_PASSWORD@$addr/authority"
+          cargo +stable test --locked -p liltwire-cluster --features postgres --test postgres -- --ignored --test-threads=1
+          cargo +stable test --locked -p liltwire-app --features commerce,postgres,fjall --test crash_recovery --test commerce --test session_governance -- --ignored --test-threads=1 postgres
       - name: Check API documentation
         env:
           RUSTDOCFLAGS: -D warnings -D missing_docs
