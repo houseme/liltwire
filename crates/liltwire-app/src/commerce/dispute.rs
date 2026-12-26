@@ -149,19 +149,20 @@ impl Shop {
         {
             return Err(AlreadyExists.into());
         }
-        self.update(async |journal| {
+        let original = &original;
+        self.update(|mut journal| async move {
             let order = journal.orders.get_mut(&id).ok_or(AlreadyExists)?;
             match order.state {
                 OrderStatus::Disputed(d) if d.ticket == ticket && d.requester == actor.id => {
-                    Ok(false)
+                    Ok((journal, false))
                 }
-                OrderStatus::Paid if *order == original => {
+                OrderStatus::Paid if order == original => {
                     order.state = OrderStatus::Disputed(DisputeHold {
                         ticket,
                         requester: actor.id,
                         at,
                     });
-                    Ok(true)
+                    Ok((journal, true))
                 }
                 _ => Err(AlreadyExists.into()),
             }
@@ -194,12 +195,12 @@ impl Shop {
             return Err(InvalidInput.into());
         }
         let decided = self
-            .update(async |journal| {
+            .update(|mut journal| async move {
                 let Some(order) = journal.orders.get_mut(&id) else {
-                    return Ok(false);
+                    return Ok((journal, false));
                 };
                 let OrderStatus::Disputed(hold) = order.state else {
-                    return Ok(false);
+                    return Ok((journal, false));
                 };
                 if hold.requester == actor.id || hold.ticket != ticket {
                     return Err(PermissionDenied.into());
@@ -218,7 +219,7 @@ impl Shop {
                     DisputeOutcome::Release => OrderStatus::Cleared(decision),
                     DisputeOutcome::Withhold => OrderStatus::Withheld(decision),
                 };
-                Ok(true)
+                Ok((journal, true))
             })
             .await?;
         if decided {

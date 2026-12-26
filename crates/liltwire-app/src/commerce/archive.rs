@@ -90,15 +90,16 @@ impl Shop {
 
     // Recheck immutable archive keys inside each attempt, after reading the
     // active head. The monotonic counter prevents an ABA after reserve/cancel/archive.
-    // Never perform external effects inside this callback.
-    pub(super) async fn update<T>(
-        &self,
-        change: impl AsyncFn(&mut Journal) -> io::Result<T>,
-    ) -> io::Result<T> {
+    // Each future owns one candidate journal so it can be sent between
+    // runtime workers. Never perform external effects inside this callback.
+    pub(super) async fn update<T, F>(&self, change: impl Fn(Journal) -> F) -> io::Result<T>
+    where
+        F: std::future::Future<Output = io::Result<(Journal, T)>>,
+    {
         for _ in 0..32 {
             let raw = self.0.get(KEY).await?;
-            let mut journal = Journal::decode(raw.as_deref())?;
-            let result = change(&mut journal).await?;
+            let journal = Journal::decode(raw.as_deref())?;
+            let (journal, result) = change(journal).await?;
             let next = journal.encode()?;
             if raw.as_deref() == Some(next.as_slice())
                 || self.0.compare_exchange(KEY, raw.as_deref(), &next).await?
@@ -248,15 +249,16 @@ impl Shop {
                 }
             }
         }
-        self.update(async |j| {
+        let order = &order;
+        self.update(|mut j| async move {
             let Some(old) = j.orders.remove(&id) else {
-                return Ok(false);
+                return Ok((j, false));
             };
-            if old != order {
+            if &old != order {
                 return Err(InvalidData.into());
             }
             j.archived = j.archived.checked_add(1).ok_or(StorageFull)?;
-            Ok(true)
+            Ok((j, true))
         })
         .await
     }

@@ -3,7 +3,7 @@ use super::{
     NotificationScope, OrderStatus, PaymentEvent, PaymentRegistry, PaymentStatus, ProviderError,
     ProviderName, ProviderResult, Shop,
 };
-use crate::providers::payment::PaymentLookup;
+use crate::providers::payment::{Payment, PaymentLookup};
 use std::io::{self, ErrorKind};
 
 /// Outcome of a provider lookup. A confirmed charge can still be on hold.
@@ -31,6 +31,19 @@ impl Shop {
         after: u64,
         limit: usize,
     ) -> io::Result<Vec<u64>> {
+        self.channel_orders(channel, after, limit, |status| {
+            status == OrderStatus::Reserved
+        })
+        .await
+    }
+
+    pub(super) async fn channel_orders(
+        &self,
+        channel: &str,
+        after: u64,
+        limit: usize,
+        include: impl Fn(OrderStatus) -> bool,
+    ) -> io::Result<Vec<u64>> {
         if !(1..=64).contains(&limit) || ProviderName::parse(channel).is_err() {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -39,9 +52,7 @@ impl Shop {
             .await?
             .orders
             .into_iter()
-            .filter(|(id, o)| {
-                *id > after && o.state == OrderStatus::Reserved && o.purchase.provider == channel
-            })
+            .filter(|(id, o)| *id > after && o.purchase.provider == channel && include(o.state))
             .map(|(id, _)| id)
             .take(limit)
             .collect())
@@ -64,11 +75,20 @@ impl Shop {
         now: u64,
     ) -> ProviderResult<PaymentCheck> {
         let order = self.order(id).await.map_err(Self::payment_error)?;
-        if order.purchase.provider != channel
-            || order.state == OrderStatus::Cancelled
-            || now == 0
-            || i64::try_from(now).is_err()
-        {
+        if order.state == OrderStatus::Cancelled || now == 0 || i64::try_from(now).is_err() {
+            return Err(ProviderError::Rejected("invalid order lookup".into()));
+        }
+        let payment = Self::lookup(registry, channel, id, &order).await?;
+        self.bind_total(channel, payment, now).await
+    }
+
+    pub(super) async fn lookup(
+        registry: &PaymentRegistry,
+        channel: &str,
+        id: u64,
+        order: &super::Order,
+    ) -> ProviderResult<Payment> {
+        if order.purchase.provider != channel || order.purchase.order != id {
             return Err(ProviderError::Rejected("invalid order lookup".into()));
         }
         if order.purchase.environment.is_some() {
@@ -86,6 +106,15 @@ impl Shop {
                 "merchant order mismatch".into(),
             ));
         }
+        Ok(payment)
+    }
+
+    pub(super) async fn bind_total(
+        &self,
+        channel: &str,
+        payment: Payment,
+        now: u64,
+    ) -> ProviderResult<PaymentCheck> {
         if payment.status != PaymentStatus::Succeeded {
             return Ok(PaymentCheck::Unconfirmed(payment.status));
         }
@@ -96,7 +125,7 @@ impl Shop {
         // while preserving the provider transaction as the replay binding.
         let proof = PaymentEvent {
             event_id: format!("lookup:v1:{}", blake3::hash(transaction.as_bytes())),
-            merchant_order_id: merchant,
+            merchant_order_id: payment.merchant_order_id,
             provider_order_id: transaction,
             original_provider_order_id: None,
             amount,

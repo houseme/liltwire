@@ -89,6 +89,8 @@ mod client;
 pub mod config;
 #[cfg(feature = "adapters")]
 pub mod infrastructure;
+#[cfg(all(feature = "adapters", feature = "profile"))]
+pub mod maintenance;
 #[cfg(all(
     feature = "adapters",
     any(

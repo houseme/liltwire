@@ -9,9 +9,11 @@
 mod archive;
 mod dispute;
 mod lookup;
+mod reconciler;
 pub use archive::{ArchiveRecord, ShopStats};
 pub use dispute::{DisputeDecision, DisputeHold, DisputeOutcome};
 pub use lookup::PaymentCheck;
+pub use reconciler::{PaymentReconciler, PaymentTask};
 #[cfg(feature = "ops")]
 mod reversal;
 #[cfg(feature = "ops")]
@@ -208,10 +210,11 @@ impl Shop {
         {
             return Err(InvalidInput.into());
         }
-        self.update(async |journal: &mut Journal| {
+        let product = &product;
+        self.update(|mut journal| async move {
             if let Some((old, _)) = journal.products.get(&product.sku) {
-                if old == &product {
-                    return Ok(false);
+                if old == product {
+                    return Ok((journal, false));
                 }
                 if old.revision >= product.revision {
                     return Err(AlreadyExists.into());
@@ -229,7 +232,7 @@ impl Shop {
             journal
                 .products
                 .insert(product.sku, (product.clone(), available));
-            Ok(true)
+            Ok((journal, true))
         })
         .await
     }
@@ -270,10 +273,11 @@ impl Shop {
             return Err(InvalidInput.into());
         }
         let event = Uuid::new_v4();
-        self.update(async |j: &mut Journal| {
+        let p = &p;
+        self.update(|mut j| async move {
             if let Some(old) = j.orders.get(&p.order) {
-                return if old.purchase == p {
-                    Ok(false)
+                return if &old.purchase == p {
+                    Ok((j, false))
                 } else {
                     Err(AlreadyExists.into())
                 };
@@ -281,8 +285,8 @@ impl Shop {
             if j.archived > 0
                 && let Some(old) = self.archived(p.order).await?
             {
-                return if old.order.purchase == p {
-                    Ok(false)
+                return if &old.order.purchase == p {
+                    Ok((j, false))
                 } else {
                     Err(AlreadyExists.into())
                 };
@@ -318,7 +322,7 @@ impl Shop {
                     state: OrderStatus::Reserved,
                 },
             );
-            Ok(true)
+            Ok((j, true))
         })
         .await
     }
@@ -330,17 +334,17 @@ impl Shop {
     /// Returns `NotFound` for an unknown order and `AlreadyExists` if payment or delivery has
     /// advanced. Broken stock accounting returns `InvalidData`.
     pub async fn cancel_unpaid(&self, id: u64) -> io::Result<bool> {
-        self.update(async |j: &mut Journal| {
+        self.update(|mut j| async move {
             let Some(order) = j.orders.get_mut(&id) else {
                 let old = self.archived(id).await?.ok_or(NotFound)?;
                 return if old.order.state == OrderStatus::Cancelled {
-                    Ok(false)
+                    Ok((j, false))
                 } else {
                     Err(AlreadyExists.into())
                 };
             };
             match order.state {
-                OrderStatus::Cancelled => return Ok(false),
+                OrderStatus::Cancelled => return Ok((j, false)),
                 OrderStatus::Reserved => {}
                 _ => return Err(AlreadyExists.into()),
             }
@@ -348,7 +352,7 @@ impl Shop {
             let (_, stock) = j.products.get_mut(&p.sku).ok_or(InvalidData)?;
             *stock = stock.checked_add(p.quantity.into()).ok_or(InvalidData)?;
             order.state = OrderStatus::Cancelled;
-            Ok(true)
+            Ok((j, true))
         })
         .await
     }
@@ -461,7 +465,7 @@ impl Shop {
         {
             return Err(InvalidInput.into());
         }
-        self.update(async |j: &mut Journal| {
+        self.update(|mut j| async move {
             if j.orders.iter().any(|(&other, o)| {
                 other != id
                     && o.purchase.provider == provider
@@ -500,7 +504,7 @@ impl Shop {
             }
             if let Some(tx) = &o.transaction {
                 return if tx == &event.provider_order_id {
-                    Ok(false)
+                    Ok((j, false))
                 } else {
                     Err(AlreadyExists.into())
                 };
@@ -513,7 +517,7 @@ impl Shop {
             o.notice = Some(event.event_id.clone());
             o.paid_at = now;
             o.state = OrderStatus::Paid;
-            Ok(true)
+            Ok((j, true))
         })
         .await
     }
@@ -647,14 +651,15 @@ impl Shop {
         // Claim in the same journal CAS as a dispute hold. Never start a
         // credit on the strength of an earlier read of Paid.
         let o = self
-            .update(async |journal| {
+            .update(|mut journal| async move {
                 let Some(order) = journal.orders.get_mut(&id) else {
-                    return Ok(self.archived(id).await?.ok_or(NotFound)?.order);
+                    return Ok((journal, self.archived(id).await?.ok_or(NotFound)?.order));
                 };
                 if order.state == OrderStatus::Paid {
                     order.state = OrderStatus::Delivering;
                 }
-                Ok(order.clone())
+                let result = order.clone();
+                Ok((journal, result))
             })
             .await?;
         let player = o.purchase.player;
@@ -668,24 +673,24 @@ impl Shop {
                 }
                 let op = bank.credit_purchase(&o.credit()?).await?.operation_id;
                 let delivered = self
-                    .update(async |j: &mut Journal| {
+                    .update(|mut j| async move {
                         let Some(order) = j.orders.get_mut(&id) else {
                             if self
                                 .archived(id)
                                 .await?
                                 .is_some_and(|o| o.order.state == OrderStatus::Fulfilled(op))
                             {
-                                return Ok(true);
+                                return Ok((j, true));
                             }
                             return Err(InvalidData.into());
                         };
                         match order.state {
                             state if state == o.state => order.state = OrderStatus::Credited(op),
                             OrderStatus::Credited(n) if n == op => {}
-                            OrderStatus::Fulfilled(n) if n == op => return Ok(true),
+                            OrderStatus::Fulfilled(n) if n == op => return Ok((j, true)),
                             _ => return Err(InvalidData.into()),
                         }
-                        Ok(false)
+                        Ok((j, false))
                     })
                     .await?;
                 if delivered {
@@ -722,14 +727,14 @@ impl Shop {
             Err(e) if e.kind() == AlreadyExists => {}
             result => result?,
         }
-        self.update(async |j: &mut Journal| {
+        self.update(|mut j| async move {
             let Some(order) = j.orders.get_mut(&id) else {
                 if self
                     .archived(id)
                     .await?
                     .is_some_and(|o| o.order.state == OrderStatus::Fulfilled(operation))
                 {
-                    return Ok(operation);
+                    return Ok((j, operation));
                 }
                 return Err(InvalidData.into());
             };
@@ -739,7 +744,7 @@ impl Shop {
                 }
                 _ => return Err(InvalidData.into()),
             }
-            Ok(operation)
+            Ok((j, operation))
         })
         .await
     }
