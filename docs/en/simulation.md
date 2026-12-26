@@ -1,6 +1,6 @@
 # Liltwire simulation and acceptance plan
 
-[中文](../zh/simulation.md) · [Roadmap](../../ROADMAP.md) · [Operations](operations.md) · [Single-host Spot baseline](spot-validation.md)
+[中文](../zh/simulation.md) · [Roadmap](../../ROADMAP.md) · [Operations](operations.md) · [Single-host Spot baseline](spot-validation.md) · [System regression](regression.md)
 
 On 2026-12-26 the local S1–S5 baseline ran before a two-host Alibaba Cloud Spot exercise for S1 and S5. The [runner](../../crates/liltwire-app/examples/simulation.rs) uses the existing World and coordinator. Cargo tests reuse the payment adapters, network simulator and Outbox. Run commands from the repository root with synthetic data.
 

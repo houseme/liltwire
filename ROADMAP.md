@@ -8,6 +8,8 @@
 
 ### 下一阶段 S1–S5 模拟验证与真实验收
 
+新增功能、重构和发布候选按[系统回归指南](docs/zh/regression.md)执行。开发时可调用 [`$liltwire-regression`](.agents/skills/liltwire-regression/SKILL.md)。PR、main 推送、`v*` 标签推送和手动运行共用[自动化工作流](.github/workflows/ci.yml)。跨机和真实渠道的证据另行核对。
+
 按[本地模拟、跨机验证和真实验收方案](docs/zh/simulation.md)执行。先在本机检查业务不变量，再用隔离的双机 Spot 检查网络与进程边界。最终验收独立记录外部渠道和真实设备证据。
 
 | 编号 | 验收场景 | 失败判据 |

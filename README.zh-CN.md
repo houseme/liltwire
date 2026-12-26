@@ -6,6 +6,8 @@ Liltwire 是面向多人在线游戏的 Rust 服务端框架。在 World 中定�
 
 [框架用户指南](docs/zh/user-guide.md) · [贡献者开发指南](docs/zh/contributing.md) · [开发者指南](docs/zh/developer-guide.md) · [小规格 Spot 实机验证](docs/zh/spot-validation.md)
 
+运行 **[系统回归](docs/zh/regression.md)** 时，在仓库根目录执行 `cargo +stable regression && cargo +stable simulate local 10 10`。也可在 Codex 中使用 [`$liltwire-regression`](.agents/skills/liltwire-regression/SKILL.md) 按改动选择专项。
+
 [生产能力与验收清单](docs/zh/production-readiness.md)涵盖模块缺口、共享灰度策略、停服排空、事件重试及各阶段验证。部署前按实际启用的业务核对 P0 条件。
 
 按需启用[游戏业务服务](#按需接入业务服务)，从玩家档案、组队匹配到赛季发奖共用同一套身份与账本。通过 CLI 生成 Rust 和 TypeScript 客户端协议代码。使用[本地诊断和 OTLP](#运行时观测与-otlp)核对请求耗时、在途操作与日志压力。

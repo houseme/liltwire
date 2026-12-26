@@ -6,6 +6,8 @@ Liltwire is a Rust framework for multiplayer game servers. Define typed commands
 
 [Framework user guide](docs/en/user-guide.md) · [Contributor guide](docs/en/contributing.md) · [Developer guide](docs/en/developer-guide.md) · [Small-instance Spot validation](docs/en/spot-validation.md)
 
+For [system regression](docs/en/regression.md), run `cargo +stable regression && cargo +stable simulate local 10 10` in the repository root. In Codex use [`$liltwire-regression`](.agents/skills/liltwire-regression/SKILL.md) to select additional checks for your change.
+
 Review the [production readiness checklist](docs/en/production-readiness.md) for package gaps, shared rollouts, draining, delivery retries and the P0 checks relevant to your deployment.
 
 Select [game services](#optional-game-services) for character profiles, party matching and season rewards. Generate Rust and TypeScript clients with the CLI. Use [local diagnostics and OTLP](#runtime-diagnostics-and-otlp) to inspect latency, in-flight work and logging pressure.

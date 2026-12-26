@@ -1,6 +1,6 @@
 # Liltwire developer guide
 
-[中文](../zh/developer-guide.md) · [User guide](user-guide.md) · [Contributing](contributing.md) · [Architecture](README.md)
+[中文](../zh/developer-guide.md) · [User guide](user-guide.md) · [Contributing](contributing.md) · [Architecture](README.md) · [System regression](regression.md)
 
 Use this guide to integrate game services, change framework code or review a patch. Run commands from the repository root with stable Rust and the committed Cargo.lock. For a first local game start with the [user guide](user-guide.md).
 

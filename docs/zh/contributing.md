@@ -1,6 +1,6 @@
 # 参与 Liltwire 框架开发
 
-[English](../en/contributing.md) · [框架用户指南](user-guide.md) · [实现指南](README.md) · [项目首页](../../README.zh-CN.md)
+[English](../en/contributing.md) · [框架用户指南](user-guide.md) · [实现指南](README.md) · [项目首页](../../README.zh-CN.md) · [系统回归](regression.md)
 
 [开发者指南](developer-guide.md) · [小规格 Spot 实机验证](spot-validation.md)
 

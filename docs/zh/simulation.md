@@ -1,6 +1,6 @@
 # Liltwire 五类模拟验证与真实验收
 
-[English](../en/simulation.md) · [Roadmap](../../ROADMAP.md) · [运维手册](operations.md) · [单台 Spot 验证](spot-validation.md)
+[English](../en/simulation.md) · [Roadmap](../../ROADMAP.md) · [运维手册](operations.md) · [单台 Spot 验证](spot-validation.md) · [系统回归](regression.md)
 
 2026-12-26 完成本地 S1–S5 基线，随后在两台阿里云 Spot 上复验 S1 和 S5。代码复用现有协调器、支付适配器、网络模拟器、Outbox 和 World，仅增加[模拟入口](../../crates/liltwire-app/examples/simulation.rs)及场景测试。所有命令在框架根目录执行，支付、通知和用户身份均采用测试数据。
 

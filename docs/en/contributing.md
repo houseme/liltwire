@@ -1,6 +1,6 @@
 # Contributing to Liltwire
 
-[简体中文](../zh/contributing.md) · [Framework user guide](user-guide.md) · [Implementation guide](README.md) · [Project home](../../README.md)
+[简体中文](../zh/contributing.md) · [Framework user guide](user-guide.md) · [Implementation guide](README.md) · [Project home](../../README.md) · [System regression](regression.md)
 
 [Developer guide](developer-guide.md) · [Small-instance Spot validation](spot-validation.md)
 

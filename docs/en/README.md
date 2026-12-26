@@ -1,6 +1,6 @@
 # Liltwire core implementation and integration guide
 
-[中文](../zh/README.md) · [Repository home](../../README.md)
+[中文](../zh/README.md) · [Repository home](../../README.md) · [System regression](regression.md)
 
 [Developer guide](developer-guide.md) · [Small-instance Spot validation](spot-validation.md) · [Simulations and acceptance](simulation.md)
 
