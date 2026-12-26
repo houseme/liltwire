@@ -92,6 +92,7 @@ jobs:
           cat target/primary.log
           cargo +stable test --locked -p liltwire-cluster --features postgres --test postgres -- --ignored --test-threads=1
           cargo +stable test --locked -p liltwire-app --features commerce,postgres,fjall --test crash_recovery --test commerce --test session_governance -- --ignored --test-threads=1 postgres
+          cargo +stable test --locked -p liltwire-app --features commerce,postgres,fjall --test resident -- --ignored --test-threads=1 postgres
       - name: Check API documentation
         env:
           RUSTDOCFLAGS: -D warnings -D missing_docs
