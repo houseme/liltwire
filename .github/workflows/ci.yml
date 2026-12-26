@@ -54,6 +54,7 @@ jobs:
         run: |
           cargo +stable test --locked -p liltwire-app --features tellus --test tellus
           cargo +stable test --locked -p liltwire-app --features adapters,fjall --test rollout_store
+          cargo +stable test --locked -p liltwire-app --features statements,ops --test statements --test supervision
           cargo +stable test --locked -p liltwire-app --features commerce,social,ops,fjall --test commerce --test social --test checkout --test rollout_store --test crash_recovery
           cargo +stable test --locked -p liltwire-matchmaking --features fjall
       - name: Check all features and targets
@@ -101,6 +102,26 @@ jobs:
           cargo +stable test --locked -p liltwire-cluster --features postgres --test postgres -- --ignored --test-threads=1
           cargo +stable test --locked -p liltwire-app --features commerce,postgres,fjall --test crash_recovery --test commerce --test session_governance -- --ignored --test-threads=1 postgres
           cargo +stable test --locked -p liltwire-app --features commerce,postgres,fjall --test resident -- --ignored --test-threads=1 postgres
+          cargo +stable build --locked -p liltwire-app --features postgres --example failover
+          docker exec "$db" createdb -U postgres failover_test
+          export LILTWIRE_TEST_POSTGRES="postgres://postgres:$POSTGRES_PASSWORD@$addr/failover_test"
+          for mode in pause exit; do
+            target/debug/examples/failover primary "ci_$mode" "$mode" > "target/primary-$mode.log" &
+            primary=$!
+            target/debug/examples/failover standby "ci_$mode" > "target/standby-$mode.log"
+            rc=0
+            wait "$primary" || rc=$?
+            if [[ "$mode" = exit ]]; then
+              test "$rc" -eq 86
+            else
+              test "$rc" -eq 0
+              grep -q 'late_write=rejected' "target/primary-$mode.log"
+            fi
+            grep '^phase=complete .*recovered_tick=37 committed_tick=38 acked=1 ' "target/standby-$mode.log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          docker exec "$db" createdb -U postgres statement_test
+          export LILTWIRE_TEST_POSTGRES="postgres://postgres:$POSTGRES_PASSWORD@$addr/statement_test"
+          cargo +stable test --locked -p liltwire-app --features statements,ops,postgres --test statements -- --ignored --test-threads=1 postgres_trade
       - name: Check API documentation
         env:
           RUSTDOCFLAGS: -D warnings -D missing_docs
