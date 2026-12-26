@@ -1,0 +1,9 @@
+namespace = "bill_test"
+channel = "wechatpay"
+merchant = "1234567890"
+app = "wx_fixture"
+day = "2026-12-01"
+rows = 2
+charges = 1000
+refunds = 400
+expected_orders = [1]

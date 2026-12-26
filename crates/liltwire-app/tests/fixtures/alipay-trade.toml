@@ -1,0 +1,8 @@
+namespace = "bill_test"
+channel = "alipay"
+merchant = "2088000000000001"
+day = "2026-12-01"
+rows = 4
+charges = 3000
+refunds = 300
+expected_orders = [1, 3]
