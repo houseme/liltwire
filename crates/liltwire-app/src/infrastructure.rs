@@ -39,6 +39,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "profile")]
+mod revocations;
+#[cfg(feature = "profile")]
+pub use revocations::RevocationAttempt;
+
 /// Shared generation floors on the same non-evicting CAS backend as profiles.
 /// Use a separate protected namespace and retain records across all restarts.
 #[cfg(feature = "profile")]

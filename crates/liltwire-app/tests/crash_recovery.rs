@@ -489,3 +489,55 @@ async fn record_limits_corruption_and_expired_leases_fail_closed() -> io::Result
     assert_eq!(next.read_value(current).await?.0, 1);
     Ok(())
 }
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires an empty disposable LILTWIRE_TEST_POSTGRES database"]
+async fn postgres_takeover_rejects_staged_writes_from_the_old_authority()
+-> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("LILTWIRE_TEST_POSTGRES")?;
+    let pool = sqlx::PgPool::connect(&url).await?;
+    Coordinator::ensure_postgres_schema(&pool).await?;
+    let ttl = std::time::Duration::from_secs(30);
+    let open = |pool, mode| Coordinator::postgres(pool, "archive", Limits::default(), mode, ttl);
+    let old = open(pool.clone(), OpenMode::Create).await?;
+    let mut a = node(&old, 1).await?;
+    let owner = a.assign(9).await?;
+    let archive = async || {
+        Database::postgres(&url, "archive", Default::default())
+            .await
+            .map(RoomArchive::new)
+    };
+    let first = archive().await?;
+    let bytes = vec![3; 90_000];
+    let published = first
+        .stage(
+            &mut a,
+            owner,
+            0,
+            Some((8, bytes.clone())),
+            &[("score", b"9")],
+        )
+        .await?;
+    assert_eq!(published.publish(&mut a).await?, 1);
+    let staged = first
+        .stage(&mut a, owner, 1, Some((9, vec![4])), &[("score", b"10")])
+        .await?;
+    let floor = old.stats()?.revision;
+    sqlx::query("UPDATE liltwire_authority SET expires=clock_timestamp() WHERE name='archive'")
+        .execute(&pool)
+        .await?;
+    let fresh = open(sqlx::PgPool::connect(&url).await?, OpenMode::Resume(floor)).await?;
+    let mut b = node(&fresh, 2).await?;
+    let current = b.recover(owner).await?;
+    assert!(staged.publish(&mut a).await.is_err());
+    assert!(staged.publish(&mut b).await.is_err());
+    let restored = archive().await?;
+    assert_eq!(restored.load(&mut b, current, 8).await?.1.payload, bytes);
+    assert_eq!(
+        restored.read_record(&mut b, current, "score").await?,
+        (1, Some(b"9".to_vec()))
+    );
+    assert_eq!(restored.save(&mut b, current, 1, 9, vec![5]).await?, 2);
+    Ok(())
+}

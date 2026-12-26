@@ -6,15 +6,15 @@
 
 [Gateway TLS and mutual authentication](gateway-tls.md) · [Release checks, alerts and recovery](operations.md)
 
-This review covers 27 library or service packages and the CLI at `8557931` plus the working tree TLS changes. Loopback examples support integration testing. Before a multi-host launch with paying players, verify the applicable P0 items below.
+This review covers 27 library or service packages and the CLI. Loopback examples support integration testing. Before a multi-host launch with paying players, verify the applicable P0 items below.
 
 ## 1. Release priorities
 
 | Priority | Missing capability | Acceptance check |
 | --- | --- | --- |
-| P0 | Authoritative recovery after an unplanned outage | Deploy the [independent revision floor](../../crates/liltwire-cluster/README.md#independent-revision-floor) on protected storage. Rehearse cross-host fencing, storage loss and late writes |
-| P0 | Multi-node admission and account revocation | Shared floors, notification fan-out and idle checks are available. Verify that all endpoints read the same primary. Exercise partitions, issuer restarts and partial control delivery |
-| P0 | Orders and fulfillment reconciliation | Reservations, authenticated callbacks, SQL bindings and pending delivery recovery are available. Verify real providers, refunds, chargebacks, audited corrections and archival |
+| P0 | Authoritative recovery after an unplanned outage | Choose PostgreSQL takeover or deploy the file [independent revision floor](../../crates/liltwire-cluster/README.md#independent-revision-floor) on protected storage. Rehearse cross-host fencing, storage loss and late writes |
+| P0 | Multi-node admission and account revocation | Shared floors, persistent notification retries and idle checks are available. Verify that all endpoints read the same primary. Exercise partitions, issuer restarts and partial control delivery |
+| P0 | Orders and fulfillment reconciliation | Reservations, authenticated callbacks, order-total queries, SQL bindings and pending delivery recovery are available. Verify real providers, refunds, chargebacks, audited corrections and archival |
 | P0 | Rollout authorization and incident handling | Use two-person approval, linked history and a revision-bound failure threshold. Confirm application on every replica. Isolate one reader and verify admission stops on expiry while other replicas can accept a higher rollback revision |
 | P0 | Capacity and recovery drills | Agree on latency, error, restoration and data loss budgets. Run sustained representative workloads, rolling restarts, network isolation and backup restoration. Retain inputs and results |
 | P1 | Business worker recovery | Use DurableQueue, inspect the next expected event sequence and queue age, then use ReplayBook for controlled repairs. Resume a paused consumer without duplicating effects |
@@ -58,6 +58,10 @@ Create a single authority with `Coordinator::persistent(path, limits, OpenMode::
 
 The [process-loss test](../../crates/liltwire-app/tests/crash_recovery.rs) exits two children without graceful cleanup, recovers a 90 KB checkpoint and an unacknowledged delivery and verifies continued simulation. The directory has one authority. Its file lock provides no cross-host quorum. Only committed checkpoints are recoverable.
 
+### Standby coordinator takeover
+
+Enable `postgres` and follow the [takeover procedure](../../crates/liltwire-cluster/README.md#postgresql-coordinator-takeover). A standby uses `standby_postgres` to wait for expiry. The new leader runs `maintain_leadership` while the database rejects new operations from the former term. Withdraw old readiness and account for in-flight operations. Reconnect Worlds and reconcile checkpoints and unacknowledged deliveries before directing traffic to the replacement. Never provision an empty replacement directory. Use a single writable database that retains acknowledged transactions. Rehearse database promotion, split-brain prevention, external effects and cross-host recovery time separately.
+
 ### Fenced publication of room records
 
 Use [RoomArchive](../../crates/liltwire-app/src/recovery.rs) to publish complete room-scoped values such as inventory replicas, scores and round state together with an optional simulation checkpoint. Reserve one directory value per room. Every writer must use the protocol and readers must follow the published index. Direct SQL updates, ledger operations and provider calls still need their own transactions or idempotency.
@@ -99,11 +103,23 @@ Enable `commerce`, the required payment channel and persistent storage. [Shop](.
 
 See the [callback and recovery tests](../../crates/liltwire-app/tests/checkout.rs) and [native SQL conflict tests](../../crates/liltwire-economy/tests/payment_atomic.rs). Callback tests use an offline provider. Run each SQL suite on its own disposable empty database.
 
+### Recover a missing payment callback
+
+1. Enable [merchant queries](../../crates/liltwire-app/src/commerce/lookup.rs) only for trusted order-total channels. Start each sweep at `shop.reserved_orders(channel, 0, 64)`, then page after the last ID. Rate-limit per channel, back off and alert on repeated failures. Keep provider and verification policy under server control.
+2. Call `shop.reconcile_order_total(&registry, channel, id, now).await` for each reservation. The registered provider must support merchant-order lookup. The query has a five-second timeout. A successful charge must match the exact merchant ID, currency, amount and payer and include a transaction ID. The first lookup binding uses a local receipt prefixed with `lookup:v1:` because a query has no notification ID. A late callback for the same transaction is replayable.
+3. On `Confirmed`, respect disputes and run `recover_pending` even for a duplicate. Unconfirmed results, timeouts and mismatches never trigger delivery or inventory release. The generic lookup cannot prove SKU, quantity or environment. Exclude SKU-bound channels. Orders requiring environment proof return `Unsupported` and need independent verification.
+
 ### Distributed session revocation
 
 Use `WorldBuilder::account_versions` and `GatewayAdapters::versions` with the same authoritative, non-evicting store on all replicas. Use `issue_checked` for grants. Synchronous issuance returns `Unsupported` on a guarded World. The [revocation report](../../crates/liltwire-app/src/infrastructure.rs) records the effective floor and failed target indexes. Persist the floor first, then send up to 16 notices concurrently within one five-second budget. Retry missing targets with the same minimum. Queue acceptance alone does not prove disconnection.
 
 World checks login, resume, commands, heartbeat, renewal, pushes and successful replies. Quiet sessions recheck every 15 seconds by default. Set `account_recheck_interval` to tune this against storage capacity. Failed idle checks close the session. Account for active handler and storage latency in the eviction budget. Call `ctx.revalidate().await?` after queueing and still fence durable commits separately. See [missed notifications and in-flight revocation](../../crates/liltwire-app/tests/session_governance.rs) and [two-gateway coverage](../../crates/liltwire-app/tests/scoped_gateway.rs).
+
+### Persistent revocation retries
+
+With `adapters,profile`, share one protected non-evicting store per control group. [AccountFloors::revoke_and_notify](../../crates/liltwire-app/src/infrastructure/revocations.rs) records the request before raising the floor and notifying local Worlds and gateway queues. Concurrent requests merge outstanding destinations at the highest requested minimum. The store tracks up to 512 pending accounts with 64 gateways each. A queue failure still attempts the floor write and returns an error. Check the effective floor, alert and resubmit all targets.
+
+On startup and periodically, page from `pending_revocations(0, 64)` using the last account as the next cursor. Call `retry_revocation(account, worlds, bus)` with every current local World. Confirmed gateway names drop out of that request. Lost acknowledgements can duplicate notices. Inspect failed World indexes and gateway names. Pending work can include a floor write that has yet to run. Keep shared generation checks on every replica and measure actual session closure separately.
 
 ### Disputes before delivery
 
@@ -187,6 +203,15 @@ cargo +stable test --locked --workspace --all-features
 ```
 
 [CI](../../.github/workflows/ci.yml) covers default, focused and full builds, documentation and a generated game. Run `cargo +stable test --locked -p liltwire-app --all-features --test rollout_store -- --ignored` with three [disposable database URLs](../../crates/liltwire-storage/README.md), or filter by backend. Cross-host incidents and production recovery require separate drills.
+
+### PostgreSQL replica drills
+
+Set `LILTWIRE_TEST_POSTGRES` only for a disposable empty database. Tests deliberately expire leases and corrupt test state. They exercise competing pools, cancellation and connection loss, obsolete publication, 90 KB checkpoint recovery, concurrent fulfillment and revocation retries. Payment and notification transports are test doubles. Persistence runs against PostgreSQL. Verify provider sandboxes, network partitions and database promotion separately before release.
+
+```sh
+cargo +stable test --locked -p liltwire-cluster --features postgres --test postgres -- --ignored --test-threads=1
+cargo +stable test --locked -p liltwire-app --features commerce,postgres,fjall --test crash_recovery --test commerce --test session_governance -- --ignored --test-threads=1 postgres
+```
 
 ### Recovery, settlement and revocation checks on 2026-12-25
 

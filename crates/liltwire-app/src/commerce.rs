@@ -8,8 +8,10 @@
 //! Stop legacy workers before deploying writers that persist new order states.
 mod archive;
 mod dispute;
+mod lookup;
 pub use archive::{ArchiveRecord, ShopStats};
 pub use dispute::{DisputeDecision, DisputeHold, DisputeOutcome};
+pub use lookup::PaymentCheck;
 #[cfg(feature = "ops")]
 mod reversal;
 #[cfg(feature = "ops")]
@@ -407,13 +409,17 @@ impl Shop {
         let first = self
             .accept(provider.name(), &event, now, scope)
             .await
-            .map_err(|error| match error.kind() {
-                PermissionDenied | AlreadyExists | NotFound | InvalidInput => {
-                    ProviderError::Rejected("charge does not match the order".into())
-                }
-                _ => ProviderError::Unavailable,
-            })?;
+            .map_err(Self::payment_error)?;
         Ok((id, first))
+    }
+
+    fn payment_error(error: io::Error) -> ProviderError {
+        match error.kind() {
+            PermissionDenied | AlreadyExists | NotFound | InvalidInput => {
+                ProviderError::Rejected("charge does not match the order".into())
+            }
+            _ => ProviderError::Unavailable,
+        }
     }
 
     /// Bind an already authenticated, successful transaction. Never deserialize

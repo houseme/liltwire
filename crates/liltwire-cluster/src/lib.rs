@@ -202,10 +202,15 @@ async fn recv<T: serde::de::DeserializeOwned>(stream: &mut TcpSession) -> io::Re
 /// All clones serialize changes against the same directory. No network I/O
 /// occurs while its mutex is held.
 #[derive(Clone)]
-pub struct Coordinator(
-    Arc<Mutex<directory::Directory>>,
-    Option<Arc<directory::journal::Journal>>,
-);
+pub struct Coordinator(Arc<Mutex<directory::Directory>>, Backend);
+
+#[derive(Clone)]
+enum Backend {
+    Memory,
+    File(Arc<directory::journal::Journal>),
+    #[cfg(feature = "postgres")]
+    Postgres(Arc<directory::postgres::Authority>),
+}
 
 impl Coordinator {
     /// Create an independent in-memory authority after validating capacities and deadline ranges.
@@ -228,7 +233,7 @@ impl Coordinator {
         }
         Ok(Self(
             Arc::new(Mutex::new(directory::Directory::new(limits))),
-            None,
+            Backend::Memory,
         ))
     }
 
@@ -286,31 +291,39 @@ impl Coordinator {
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(()),
                 other => other?,
             };
-            let result = if !allow(&request) {
-                Err(Failure::Stale)
-            } else if let Some(journal) = self.1.clone() {
-                let coordinator = self.clone();
-                // Never block a runtime worker behind a disk sync. Cancellation
-                // can lose the reply, but cannot detach the sync from the change.
-                let (out, next, at) = tokio::task::spawn_blocking(move || {
-                    let mut directory = coordinator.lock()?;
-                    let out = directory.commit_request(
-                        &journal,
-                        expected,
-                        &mut lease,
-                        &mut deadline,
-                        request,
-                    )?;
-                    io::Result::Ok((out, lease, deadline))
-                })
-                .await
-                .map_err(io::Error::other)??;
-                lease = next;
-                deadline = at;
-                out
-            } else {
-                self.lock()?
-                    .apply(expected, &mut lease, &mut deadline, request)
+            let result = match &self.1 {
+                _ if !allow(&request) => Err(Failure::Stale),
+                Backend::Memory => self
+                    .lock()?
+                    .apply(expected, &mut lease, &mut deadline, request),
+                #[cfg(feature = "postgres")]
+                Backend::Postgres(authority) => {
+                    authority
+                        .dispatch(self, expected, &mut lease, &mut deadline, request)
+                        .await?
+                }
+                Backend::File(journal) => {
+                    let journal = journal.clone();
+                    let coordinator = self.clone();
+                    // Never block a runtime worker behind a disk sync. Cancellation
+                    // can lose the reply, but cannot detach the sync from the change.
+                    let (out, next, at) = tokio::task::spawn_blocking(move || {
+                        let mut directory = coordinator.lock()?;
+                        let out = directory.commit_request(
+                            &journal,
+                            expected,
+                            &mut lease,
+                            &mut deadline,
+                            request,
+                        )?;
+                        io::Result::Ok((out, lease, deadline))
+                    })
+                    .await
+                    .map_err(io::Error::other)??;
+                    lease = next;
+                    deadline = at;
+                    out
+                }
             };
             send(&mut stream, result)?;
             if lease.is_none() {

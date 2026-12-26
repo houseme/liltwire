@@ -122,6 +122,21 @@ cargo +stable run --locked --release -p liltwire-cluster --example directory_loa
 
 默认的 `persistent` 格式每次持久变更都会重写整份有界目录。多机仲裁、磁盘掉电保证和高频写入吞吐应在部署环境单独验收。见[异常退出测试](tests/directory.rs)和[提交前后测试](src/directory/journal.rs)。
 
+### PostgreSQL 协调器接管
+
+启用 `postgres`，所有候选者连接同一可写主库，使用相同的目录名、区服配置和容量。此模式由 [PostgreSQL 单行条件更新](https://www.postgresql.org/docs/17/transaction-iso.html)裁决协调器任期。部署必须防止数据库双主、丢失已确认事务或整库回退。不得从只读副本判断租约，不得让旧文件目录同时服务同一组房间。
+
+1. 迁移账号执行 `Coordinator::ensure_postgres_schema(&pool).await?`。只在首次建池时调用 `Coordinator::postgres(pool, name, limits, OpenMode::Create, ttl)`。常驻账号只需表的 SELECT 和 UPDATE 权限。目录名为 1 至 128 字节的字母、数字、点、下划线或连字符，租期为 1 秒至 1 小时。
+2. 备用进程调用 `Coordinator::standby_postgres(pool, name, limits, min_revision, ttl, poll)`。轮询间隔须为正且不超过租期。按区服使用 `Realm::postgres(id, limits, nodes, pool, name, OpenMode::Resume(min_revision), ttl)`，只对 `WouldBlock` 退避重试。历史房主必须仍在名单中。保留独立可信的最低目录修订号。没有记录、校验失败或结果不明确时停止并核对，禁止改为 Create。
+3. 接管成功后按上节恢复房间。将 `maintain_leadership()` 与接入任务放在同一监督循环，续约失败立即撤销就绪状态，停止接入并关闭已有连接。宿主负责流量发现、World 重新注册、外部写入隔离及恢复后重新就绪。每个成功的目录操作均在主库核对任期、修订号和[数据库时间](https://www.postgresql.org/docs/17/functions-datetime.html)。进程内的 `stats`、`owners` 和任期号仅供诊断。
+4. 每次持久变更写入完整目录，编码上限 64 MiB。控制每池房间、信箱、值大小及并发连接数，压测数据库延迟、写放大和续约余量。存储错误、超限或执行 SQL 期间被取消会使所有副本句柄停用。提交结果不确定时重新接管并复核已提交版本，避免重复业务副作用。
+
+[接管测试](tests/postgres.rs)会主动改写租约和损坏测试记录。仅为一次性空库设置 `LILTWIRE_TEST_POSTGRES`，仓库根目录运行
+
+```sh
+cargo +stable test --locked -p liltwire-cluster --features postgres --test postgres -- --ignored --test-threads=1
+```
+
 ### 可选增量模式
 
 热点房间的值或信箱频繁变化时，可在**全新专用目录**调用 `Coordinator::incremental(path, limits, OpenMode::Create)` 或 `Realm::incremental`。重启用同一入口和 `OpenMode::Resume(min_revision)`。全量和增量两种格式互不兼容，禁止用空目录代替故障目录。既有实例保持原模式，切换前离线核对并迁移业务状态。
@@ -144,7 +159,7 @@ target/release/examples/durable_load incremental
 4. 隔离旧协调器，确认读到最新快照。限制读取大小后调用 `DirectorySnapshot::decode(&bytes, limits.max_rooms)`。从可信分配器取得不重叠的新代次区间，`first_epoch` 必须大于 `snapshot.last_epoch()`，撤销的迁移也消耗代次。预留的代次数至少覆盖全部存量房间，完成接管后再开新房。
 5. 调用 `Coordinator::restore(limits, &snapshot)`，或 `Realm::restore(id, limits, nodes, &snapshot)`。区服和原节点必须匹配。重新注册节点，按 `snapshot.owners()` 逐房核对 `inspect` 结果。此时旧租约全部失效，按[存档恢复测试](tests/transfer.rs)使用 `recover_expired` 和 `Staged::start`，确认归属后开放流量。
 
-意外宕机会丢失未封存的内存目录和信箱。旧快照不能证明当时的最新归属。本 crate 未提供多副本共识、自动主从切换或跨租约去重。
+意外宕机会丢失未封存的内存目录和信箱。旧快照不能证明当时的最新归属。内存模式不提供自动接管或跨租约去重。
 
 [目录](tests/directory.rs)、[区服](tests/realm.rs) 和[迁移](tests/transfer.rs) 测试使用 Rust、回环套接字、虚拟时间和临时存储。可以运行完整套件，也可按测试目标单独运行。
 
