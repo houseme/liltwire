@@ -88,6 +88,25 @@ cargo +stable test --manifest-path ../review-game/Cargo.toml
 
 修改可选依赖时，用根清单统一声明版本和共享特性，由成员通过 `workspace = true` 继承。分别验证默认、目标单特性和全特性。只有依赖确实变化时才更新并审查 `Cargo.lock`。修改诊断协议时，编辑 [runtime.proto](../../crates/liltwire-observability/proto/runtime.proto)，由[构建脚本](../../crates/liltwire-observability/build.rs) 生成类型，保留已有字段编号。
 
+### 升级依赖后检查兼容性
+
+以下第一行只用于计划中的版本升级，需要安装 `cargo-edit`。先更新锁文件，再提高兼容版本要求，最后处理可能破坏 API 的版本。日常回归从锁定依赖的检查开始。完整 SDK 测试需要 Node.js 与 TypeScript 编译器。
+
+```sh
+cargo update --verbose && cargo upgrade --verbose && cargo upgrade --verbose --incompatible
+git diff -- Cargo.toml Cargo.lock '*/Cargo.toml'
+cargo tree --locked --workspace --all-features --duplicates
+cargo check --locked --workspace --all-targets --all-features
+cargo test --locked -p liltwire --no-default-features --features codec --test codec
+cargo test --locked -p liltwire-tables --features formats --test formats
+cargo test --locked -p liltwire-providers --features payment-apple --test payment_channels
+cargo test --locked -p liltwire-storage --features fjall
+cargo test --locked -p liltwire-protocol --test generate -- --include-ignored
+cargo test --locked -p liltwire-cli
+```
+
+核对工作区直接依赖和锁文件实际解析版本。通过 `cargo tree --locked --workspace --all-features -i 包名@版本` 确认旧版的使用方。第三方包可能仍需要旧版。升级语法解析器时同时检查协议提取和 CLI 路由冲突，按上节构建独立游戏。压缩库升级时保留[旧 LWC1 报文](../../crates/liltwire/tests/codec.rs)，分别验证旧写新读和新写旧读。只做当前版本的自编码自解码无法覆盖滚动发布。
+
 ## 5. 提交前检查与评审
 
 ```sh

@@ -56,7 +56,7 @@ impl<'ast> Visit<'ast> for Conflict<'_> {
         if item
             .trait_
             .as_ref()
-            .is_some_and(|(_, path, _)| path.segments.last().is_some_and(|s| s.ident == "Route"))
+            .is_some_and(|(path, _)| path.segments.last().is_some_and(|s| s.ident == "Route"))
         {
             for member in &item.items {
                 let syn::ImplItem::Const(field) = member else {

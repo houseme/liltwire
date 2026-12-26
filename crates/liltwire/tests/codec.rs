@@ -3,6 +3,21 @@ use liltwire::codec::{Codec, Compression, crc32, crc32c, crc64_nvme};
 use std::borrow::Cow;
 
 #[test]
+fn reads_lwc1_from_lzma_rust2_0_26_1() -> std::io::Result<()> {
+    // Encoded with the b5cfb40 codec and Compression::Lzma2. Keep the bytes
+    // independent of the current writer so the reader is tested across upgrades.
+    const WIRE: &[u8] = &[
+        76, 87, 67, 49, 1, 0, 0, 0, 128, 3, 0, 0, 161, 71, 13, 197, 224, 3, 127, 0, 26, 93, 0, 54,
+        25, 73, 41, 122, 154, 134, 231, 38, 118, 246, 168, 241, 95, 36, 0, 103, 42, 29, 160, 197,
+        252, 67, 214, 199, 0, 0, 52, 60, 203, 246,
+    ];
+    let payload = b"legacy-room-42".repeat(64);
+    assert_eq!(Codec::new(payload.len())?.decode(WIRE)?.as_ref(), payload);
+    assert!(Codec::new(payload.len() - 1)?.decode(WIRE).is_err());
+    Ok(())
+}
+
+#[test]
 fn auto_threshold_preserves_uncompressed_borrowing_and_exact_limits() -> std::io::Result<()> {
     let codec = Codec::new(256)?;
     let short = codec.encode(&[7; 255], Compression::Auto)?;
