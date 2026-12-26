@@ -10,9 +10,9 @@
 //! from the Gateway's current trusted configuration. Check the room epoch,
 //! Gateway routing revision and the player's membership independently.
 //!
-//! The underlying coordinator is in-memory and single-authority. A restart
-//! must fence the previous instance and use a disjoint epoch range. Heartbeats
-//! and fencing external writes remain the responsibility of the host.
+//! In-memory restarts require a disjoint epoch range. File-backed restarts
+//! require exclusive storage. The postgres feature supports term-based takeover.
+//! Hosts remain responsible for heartbeats and fencing external writes.
 
 use super::{
     Client, Coordinator, Delivery, DirectorySnapshot, Limits, MAX_PACKET, Owner, RPC_TIMEOUT,
@@ -134,14 +134,47 @@ impl Realm {
     ) -> io::Result<Self> {
         let id = self.id;
         self.directory = self.directory.with_journal(path, id, mode, incremental)?;
-        if self.directory.owners()?.iter().any(|owner| {
+        Self::validate_owners(id, &self.nodes, &self.directory)?;
+        Ok(self)
+    }
+
+    fn validate_owners(id: u32, nodes: &Roster, directory: &Coordinator) -> io::Result<()> {
+        if directory.owners()?.iter().any(|owner| {
             !scoped(id, owner.room)
                 || !scoped(id, owner.node)
-                || !self.nodes.contains_key(&(owner.node as u32))
+                || !nodes.contains_key(&(owner.node as u32))
         }) {
             return Err(ErrorKind::InvalidData.into());
         }
-        Ok(self)
+        Ok(())
+    }
+
+    /// Claim one PostgreSQL-backed realm. A mismatched realm or a missing
+    /// historical owner rolls back the claim. Retry Resume only on WouldBlock.
+    #[cfg(feature = "postgres")]
+    pub async fn postgres(
+        id: u32,
+        limits: Limits,
+        nodes: impl IntoIterator<Item = WorldNode>,
+        pool: sqlx::PgPool,
+        name: &str,
+        mode: super::OpenMode,
+        ttl: std::time::Duration,
+    ) -> io::Result<Self> {
+        let mut realm = Self::new(id, limits, nodes)?;
+        realm.directory = realm
+            .directory
+            .acquire_postgres(pool, name, id, mode, ttl, |d| {
+                Self::validate_owners(id, &realm.nodes, d)
+            })
+            .await?;
+        Ok(realm)
+    }
+
+    /// Run alongside the realm listeners. Stop serving on any renewal failure.
+    #[cfg(feature = "postgres")]
+    pub async fn maintain_leadership(&self) -> io::Result<()> {
+        self.directory.maintain_leadership().await
     }
 
     /// Enumerate the realm's global ownership records for recovery.

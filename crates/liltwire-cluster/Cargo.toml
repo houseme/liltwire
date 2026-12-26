@@ -6,7 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+postgres = ["dep:sqlx", "tokio/sync"]
+
 [dependencies]
+sqlx = { workspace = true, optional = true, features = ["postgres"] }
 liltwire = { workspace = true, features = ["tcp"] }
 liltwire-game.workspace = true
 blake3.workspace = true

@@ -10,6 +10,8 @@ use std::{
 };
 use tokio::time::Instant;
 pub(super) mod journal;
+#[cfg(feature = "postgres")]
+pub(super) mod postgres;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct Lease {

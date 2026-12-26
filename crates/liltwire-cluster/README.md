@@ -120,6 +120,21 @@ Open [Coordinator::persistent](src/directory/journal.rs) or `Realm::persistent` 
 
 The original persistent format syncs the entire bounded directory before replying. Uncommitted transfers abort on reopen and their allocated epochs stay consumed. All leases expire. Register, compare `owners()` with `inspect`, then recover. Use `write_value(owner, expected, bytes)` for one lease-fenced value of up to 16 KiB per room. Release deletes this value. For larger snapshots reserve it for [RoomArchive](../liltwire-app/src/recovery.rs). Fence unrelated external effects separately. Validate disk durability and throughput in the deployment environment. The local lock grants no cross-host quorum.
 
+### PostgreSQL coordinator takeover
+
+Enable `postgres`. Every candidate must use the same writable primary, directory name, realm configuration and limits. [Conditional updates to a single row](https://www.postgresql.org/docs/17/transaction-iso.html) arbitrate the coordinator term. The deployment must prevent dual primaries, loss of acknowledged transactions and database rollback. Never use a read replica to check a lease or let a separate file directory serve the same rooms.
+
+1. Run `Coordinator::ensure_postgres_schema(&pool).await?` with a migration role. Use `Coordinator::postgres(pool, name, limits, OpenMode::Create, ttl)` only for initial provisioning. Resuming needs SELECT and UPDATE. Names are 1–128 ASCII letters, digits, dots, underscores or hyphens. Leases last one second to one hour.
+2. A standby calls `Coordinator::standby_postgres(pool, name, limits, min_revision, ttl, poll)` with a positive polling interval at most the lease duration. For a scoped pool, call `Realm::postgres(id, limits, nodes, pool, name, OpenMode::Resume(min_revision), ttl)` and retry only `WouldBlock` with backoff. Keep historical owners on the roster. Retain a trusted independent minimum revision. Stop and reconcile on missing data, checksum failures or ambiguous acquisition. Never fall back to Create.
+3. Recover rooms as above. Supervise `maintain_leadership()` alongside admission. On renewal failure withdraw readiness, stop accepting traffic and shut down existing connections. The host owns discovery, World registration, external write fencing and readiness after recovery. Every successful directory RPC checks the term, revision and [database clock](https://www.postgresql.org/docs/17/functions-datetime.html) on the primary. Local stats, owners and term numbers are diagnostic only.
+4. Each durable change rewrites the entire directory, up to 64 MiB encoded. Bound rooms, mailbox load, value sizes and concurrent connections per pool. Measure database latency, write amplification and renewal headroom. Storage failures, oversized heads and cancellation during SQL disable every local handle. Resolve ambiguous commits from the acquired head before repeating business effects.
+
+The [takeover tests](tests/postgres.rs) expire leases and corrupt test records. Point `LILTWIRE_TEST_POSTGRES` only at a disposable empty database and run from the repository root.
+
+```sh
+cargo +stable test --locked -p liltwire-cluster --features postgres --test postgres -- --ignored --test-threads=1
+```
+
 ### Optional incremental mode
 
 Use `Coordinator::incremental` or `Realm::incremental` with a fresh dedicated directory. Reopen through the same API with `OpenMode::Resume(min_revision)`. Full and incremental formats are distinct. Keep existing deployments on the original API until an offline migration has been reconciled.
@@ -136,7 +151,7 @@ Run `cargo +stable run --locked --release -p liltwire-cluster --example durable_
 4. Isolate the old authority, verify freshness, bound the read and call `DirectorySnapshot::decode(&bytes, limits.max_rooms)`. Allocate a fresh disjoint range with `first_epoch` above `snapshot.last_epoch()`. Aborted migrations consume epochs too. Allow at least one epoch per restored room and finish recovery before scheduling new rooms.
 5. Call `Coordinator::restore(limits, &snapshot)` or `Realm::restore(id, limits, nodes, &snapshot)`. Keep the same realm and previous owner IDs. Register new nodes and compare `snapshot.owners()` with `inspect`. All old leases have expired. Use `recover_expired` and `Staged::start` as in the [checkpoint test](tests/transfer.rs) before opening traffic.
 
-A crash loses unsealed state and mailboxes. Earlier snapshots cannot establish the latest owner. The crate provides no replica consensus, automatic failover or cross-lease deduplication.
+A crash loses unsealed state and mailboxes. Earlier snapshots cannot establish the latest owner. Memory mode provides no automatic takeover or cross-lease deduplication.
 
 The [directory](tests/directory.rs), [realm](tests/realm.rs) and [transfer](tests/transfer.rs) tests use Rust, loopback sockets, virtual time and temporary stores. Run the full suite or select an individual test target.
 

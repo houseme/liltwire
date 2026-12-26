@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::time::Instant;
 
-const FORMAT: [u8; 4] = *b"LWJ1";
+pub(super) const FORMAT: [u8; 4] = *b"LWJ1";
 const INCREMENTAL: [u8; 4] = *b"LWJ2";
 const MAX_DIRTY: usize = 32;
 
@@ -154,7 +154,7 @@ impl RevisionFloor {
 }
 
 #[derive(Deserialize)]
-struct Head {
+pub(super) struct Head {
     format: [u8; 4],
     realm: u32,
     epoch: u64,
@@ -187,11 +187,10 @@ impl Coordinator {
         mode: OpenMode,
     ) -> io::Result<Self> {
         let path = path.as_ref();
-        let journal = self
-            .1
-            .as_mut()
-            .and_then(Arc::get_mut)
-            .ok_or(ErrorKind::InvalidInput)?;
+        let crate::Backend::File(journal) = &mut self.1 else {
+            return Err(ErrorKind::InvalidInput.into());
+        };
+        let journal = Arc::get_mut(journal).ok_or(ErrorKind::InvalidInput)?;
         let directory = self
             .0
             .lock()
@@ -315,17 +314,8 @@ impl Coordinator {
                 if r.used_previous || r.snapshot.epoch != 1 || r.snapshot.tick == 0 {
                     return Err(ErrorKind::InvalidData.into());
                 }
-                let (mut head, tail) = postcard::take_from_bytes::<Head>(&r.snapshot.payload)
-                    .map_err(|_| ErrorKind::InvalidData)?;
                 let expected = if incremental { INCREMENTAL } else { FORMAT };
-                if !tail.is_empty()
-                    || head.format != expected
-                    || head.realm != realm
-                    || head.rooms.len() > limits.max_rooms
-                    || head.epoch > limits.last_epoch
-                {
-                    return Err(ErrorKind::InvalidData.into());
-                }
+                let mut head = d.decode_head(&r.snapshot.payload, realm, expected)?;
                 d.revision = if incremental {
                     let mut overlay = Overlay::at(&r.snapshot);
                     let tick = overlay.restore(&journal.store, &mut head)?;
@@ -334,60 +324,11 @@ impl Coordinator {
                 } else {
                     r.snapshot.tick
                 };
-                if d.revision < floor || head.serial == u64::MAX {
-                    return Err(ErrorKind::InvalidData.into());
-                }
-                d.epoch = d.epoch.max(head.epoch);
-                if limits.last_epoch - d.epoch < head.rooms.len() as u64 {
-                    return Err(ErrorKind::StorageFull.into());
-                }
-                d.serial = head.serial;
-                let mut epochs = BTreeSet::new();
-                for SavedRoom {
-                    owner,
-                    inbox,
-                    value,
-                } in head.rooms
-                {
-                    if owner.room == 0
-                        || owner.node == 0
-                        || owner.epoch == 0
-                        || owner.epoch > head.epoch
-                        || !epochs.insert(owner.epoch)
-                        || d.rooms.contains_key(&owner.room)
-                        || inbox.len() > limits.messages_per_room
-                        || value.1.len() > MAX_PAYLOAD
-                    {
-                        return Err(ErrorKind::InvalidData.into());
-                    }
-                    let mut last = 0;
-                    for event in &inbox {
-                        if event.payload.is_empty()
-                            || event.payload.len() > MAX_PAYLOAD
-                            || event.payload.len() > limits.max_queued_bytes - d.bytes
-                            || event.receipt <= last
-                            || event.receipt > d.serial
-                        {
-                            return Err(ErrorKind::InvalidData.into());
-                        }
-                        d.bytes += event.payload.len();
-                        last = event.receipt;
-                    }
-                    let mut room = Room::new(
-                        owner,
-                        Lease {
-                            node: owner.node,
-                            id: 0,
-                        },
-                    );
-                    room.inbox = inbox;
-                    room.value = value;
-                    d.rooms.insert(owner.room, room);
-                }
+                d.restore_rooms(head, floor)?;
             }
         }
         drop(d);
-        self.1 = Some(Arc::new(journal));
+        self.1 = crate::Backend::File(Arc::new(journal));
         Ok(self)
     }
 
@@ -412,6 +353,12 @@ impl Coordinator {
     /// Returns `WouldBlock` when the lock cannot be acquired immediately and `NotConnected`
     /// after sealing.
     pub fn stats(&self) -> io::Result<DirectoryStats> {
+        #[cfg(feature = "postgres")]
+        let _guard = self
+            .authority()
+            .map(|a| a.gate.try_lock())
+            .transpose()
+            .map_err(|_| ErrorKind::WouldBlock)?;
         let d = self.0.try_lock().map_err(|_| ErrorKind::WouldBlock)?;
         if d.sealed {
             return Err(ErrorKind::NotConnected.into());
@@ -430,7 +377,126 @@ impl Coordinator {
     }
 }
 
+pub(super) enum Change {
+    Volatile,
+    Checkpoint,
+    Room(u64),
+}
+
+impl Request {
+    pub(super) fn change(&self) -> Change {
+        match self {
+            Request::Register(..)
+            | Request::Assign(_)
+            | Request::Release(_)
+            | Request::Prepare(..)
+            | Request::Commit(_)
+            | Request::Recover(_) => Change::Checkpoint,
+            Request::Send(owner, ..) | Request::Ack(owner, _) | Request::WriteValue(owner, ..) => {
+                Change::Room(owner.room)
+            }
+            Request::Heartbeat
+            | Request::Lookup(_)
+            | Request::Inspect(_)
+            | Request::Check(_)
+            | Request::Ready(_)
+            | Request::Abort(_)
+            | Request::Poll(_)
+            | Request::ValidateTransfer(_)
+            | Request::ReadValue(_) => Change::Volatile,
+        }
+    }
+}
+
 impl Directory {
+    pub(super) fn restore_rooms(&mut self, head: Head, floor: u64) -> io::Result<()> {
+        if self.revision < floor || head.serial == u64::MAX {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        self.epoch = self.epoch.max(head.epoch);
+        if self.limits.last_epoch - self.epoch < head.rooms.len() as u64 {
+            return Err(ErrorKind::StorageFull.into());
+        }
+        self.serial = head.serial;
+        let mut epochs = BTreeSet::new();
+        for SavedRoom {
+            owner,
+            inbox,
+            value,
+        } in head.rooms
+        {
+            if owner.room == 0
+                || owner.node == 0
+                || owner.epoch == 0
+                || owner.epoch > head.epoch
+                || !epochs.insert(owner.epoch)
+                || self.rooms.contains_key(&owner.room)
+                || inbox.len() > self.limits.messages_per_room
+                || value.1.len() > MAX_PAYLOAD
+            {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let mut last = 0;
+            for event in &inbox {
+                if event.payload.is_empty()
+                    || event.payload.len() > MAX_PAYLOAD
+                    || event.payload.len() > self.limits.max_queued_bytes - self.bytes
+                    || event.receipt <= last
+                    || event.receipt > self.serial
+                {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                self.bytes += event.payload.len();
+                last = event.receipt;
+            }
+            let mut room = Room::new(
+                owner,
+                Lease {
+                    node: owner.node,
+                    id: 0,
+                },
+            );
+            room.inbox = inbox;
+            room.value = value;
+            self.rooms.insert(owner.room, room);
+        }
+        Ok(())
+    }
+
+    pub(super) fn decode_head(
+        &self,
+        payload: &[u8],
+        realm: u32,
+        format: [u8; 4],
+    ) -> io::Result<Head> {
+        let (head, tail) =
+            postcard::take_from_bytes::<Head>(payload).map_err(|_| ErrorKind::InvalidData)?;
+        if !tail.is_empty()
+            || head.format != format
+            || head.realm != realm
+            || head.rooms.len() > self.limits.max_rooms
+            || head.epoch > self.limits.last_epoch
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(head)
+    }
+
+    pub(super) fn full_payload(&self, realm: u32) -> io::Result<Vec<u8>> {
+        let rooms: Vec<_> = self
+            .rooms
+            .values()
+            .map(|r| (r.owner, &r.inbox, &r.value))
+            .collect();
+        let format = if self.overlay.is_some() {
+            INCREMENTAL
+        } else {
+            FORMAT
+        };
+        postcard::to_allocvec(&(format, realm, self.epoch, self.serial, rooms))
+            .map_err(io::Error::other)
+    }
+
     fn persist_room(&mut self, journal: &Journal, id: u64) -> io::Result<()> {
         let Some(overlay) = &mut self.overlay else {
             return self.persist(journal);
@@ -463,19 +529,7 @@ impl Directory {
 
     fn persist(&mut self, journal: &Journal) -> io::Result<()> {
         let tick = self.revision.checked_add(1).ok_or(ErrorKind::StorageFull)?;
-        let rooms: Vec<_> = self
-            .rooms
-            .values()
-            .map(|r| (r.owner, &r.inbox, &r.value))
-            .collect();
-        let format = if self.overlay.is_some() {
-            INCREMENTAL
-        } else {
-            FORMAT
-        };
-        let payload =
-            postcard::to_allocvec(&(format, journal.realm, self.epoch, self.serial, rooms))
-                .map_err(io::Error::other)?;
+        let payload = self.full_payload(journal.realm)?;
         let checkpoint = RoomSnapshot {
             room_id: 1,
             epoch: 1,
@@ -498,31 +552,7 @@ impl Directory {
         deadline: &mut Instant,
         request: Request,
     ) -> io::Result<Result<Reply, Failure>> {
-        enum Change {
-            Volatile,
-            Checkpoint,
-            Room(u64),
-        }
-        let changes = match &request {
-            Request::Register(..)
-            | Request::Assign(_)
-            | Request::Release(_)
-            | Request::Prepare(..)
-            | Request::Commit(_)
-            | Request::Recover(_) => Change::Checkpoint,
-            Request::Send(owner, ..) | Request::Ack(owner, _) | Request::WriteValue(owner, ..) => {
-                Change::Room(owner.room)
-            }
-            Request::Heartbeat
-            | Request::Lookup(_)
-            | Request::Inspect(_)
-            | Request::Check(_)
-            | Request::Ready(_)
-            | Request::Abort(_)
-            | Request::Poll(_)
-            | Request::ValidateTransfer(_)
-            | Request::ReadValue(_) => Change::Volatile,
-        };
+        let changes = request.change();
         let result = self.apply(expected, lease, deadline, request);
         if result.is_err() || matches!(result, Ok(Reply::Queued(false))) {
             return Ok(result);
@@ -553,6 +583,15 @@ mod tests {
     use super::*;
     use std::process::Command;
 
+    impl Coordinator {
+        fn journal(&self) -> &Journal {
+            let crate::Backend::File(journal) = &self.1 else {
+                panic!("expected file journal")
+            };
+            journal
+        }
+    }
+
     #[test]
     fn independent_floor_rejects_rollback_and_seals_on_write_failure() -> io::Result<()> {
         for incremental in [false, true] {
@@ -574,7 +613,7 @@ mod tests {
             let write = |c: &Coordinator| {
                 c.lock()?
                     .commit_request(
-                        c.1.as_deref().unwrap(),
+                        c.journal(),
                         None,
                         &mut None,
                         &mut Instant::now(),
@@ -616,7 +655,7 @@ mod tests {
         for (path, room_id) in [(a.path(), 1), (b.path(), 2)] {
             let c = Coordinator::incremental(path, Limits::default(), OpenMode::Create)?;
             let mut d = c.lock()?;
-            let journal = c.1.as_deref().unwrap();
+            let journal = c.journal();
             let mut lease = None;
             let mut deadline = Instant::now();
             let mut apply = |request| {
@@ -647,7 +686,7 @@ mod tests {
         if let Some(path) = std::env::var_os("LW_JOURNAL_CHILD") {
             let point = std::env::var("LW_JOURNAL_POINT").unwrap();
             let directory = Coordinator::persistent(path, Limits::default(), OpenMode::Create)?;
-            let journal = directory.1.as_deref().unwrap();
+            let journal = directory.journal();
             let mut d = directory.lock()?;
             let mut a = None;
             let mut b = None;
@@ -713,7 +752,7 @@ mod tests {
     fn failed_publication_seals_and_corrupt_head_never_falls_back() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let c = Coordinator::persistent(dir.path(), Limits::default(), OpenMode::Create)?;
-        let journal = c.1.as_deref().unwrap();
+        let journal = c.journal();
         let mut lease = None;
         let mut at = Instant::now();
         c.lock()?

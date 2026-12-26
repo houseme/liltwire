@@ -46,7 +46,7 @@ full = [
 ]
 otlp = ["liltwire-observability/otlp"]
 profiling = ["liltwire-observability/profiling"]
-postgres = ["adapters", "liltwire-adapters/postgres", "dep:liltwire-storage", "liltwire-storage/postgres", "liltwire-providers/postgres", "liltwire-profile?/postgres", "liltwire-economy?/postgres", "liltwire-matchmaking?/postgres"]
+postgres = ["adapters", "liltwire-cluster/postgres", "liltwire-adapters/postgres", "dep:liltwire-storage", "liltwire-storage/postgres", "liltwire-providers/postgres", "liltwire-profile?/postgres", "liltwire-economy?/postgres", "liltwire-matchmaking?/postgres"]
 mysql = ["adapters", "liltwire-adapters/mysql", "dep:liltwire-storage", "liltwire-storage/mysql", "liltwire-providers/mysql", "liltwire-profile?/mysql", "liltwire-economy?/mysql", "liltwire-matchmaking?/mysql"]
 redis = ["adapters", "liltwire-adapters/redis", "dep:liltwire-storage", "liltwire-storage/redis", "liltwire-providers/redis", "liltwire-profile?/redis", "liltwire-economy?/redis", "liltwire-matchmaking?/redis"]
 fjall = ["dep:liltwire-storage", "liltwire-storage/fjall", "liltwire-providers/fjall", "liltwire-profile?/fjall", "liltwire-economy?/fjall", "liltwire-matchmaking?/fjall"]
