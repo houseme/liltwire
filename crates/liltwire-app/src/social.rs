@@ -40,7 +40,7 @@ pub enum Channel {
 }
 
 /// An authorized message. Do not log its body.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Chat {
     /// Realm-local message cursor.
     pub id: u64,
@@ -60,7 +60,7 @@ struct Delivery {
 }
 
 /// Restricted evidence retained independently of rolling conversation history.
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Report {
     /// Immutable case number.
     pub id: u64,
@@ -72,6 +72,19 @@ pub struct Report {
     pub evidence: Chat,
     /// Authenticated reviewer and outcome code. No automatic punishment.
     pub decision: Option<(u64, u16)>,
+}
+
+/// Immutable evidence and attribution for an archived staff case.
+#[derive(Serialize, Deserialize)]
+pub struct ArchivedReport {
+    /// Original (region, realm), checked against the destination namespace.
+    pub scope: (u32, u32),
+    /// Original report, including its final decision.
+    pub report: Report,
+    /// Authenticated staff member or retention worker that first staged the copy.
+    pub operator: u64,
+    /// Trusted Unix time of the first copy.
+    pub at: u64,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -649,43 +662,63 @@ impl Social {
         if reason == 0 {
             return Err(InvalidInput.into());
         }
-        self.update(|s| {
-            if let Some(r) = s
-                .reports
-                .values()
-                .find(|r| r.reporter == me && r.evidence.id == message)
-            {
-                return if r.reason == reason {
-                    Ok(false)
-                } else {
-                    Err(AlreadyExists.into())
-                };
-            }
-            let delivery = s
-                .messages
-                .iter()
-                .find(|d| d.chat.id == message)
-                .ok_or(NotFound)?;
-            if delivery.chat.sender == me || !delivery.recipients.contains(&me) {
-                return Err(PermissionDenied.into());
-            }
-            if s.reports.len() >= 512 {
-                return Err(StorageFull.into());
-            }
-            s.next_report = s.next_report.checked_add(1).ok_or(StorageFull)?;
-            s.reports.insert(
-                s.next_report,
-                Report {
-                    id: s.next_report,
-                    reporter: me,
-                    reason,
-                    evidence: delivery.chat.clone(),
-                    decision: None,
-                },
-            );
-            Ok(true)
-        })
-        .await
+        let result = self
+            .update(|s| {
+                if let Some(r) = s
+                    .reports
+                    .values()
+                    .find(|r| r.reporter == me && r.evidence.id == message)
+                {
+                    return if r.reason == reason {
+                        Ok(false)
+                    } else {
+                        Err(AlreadyExists.into())
+                    };
+                }
+                let delivery = s
+                    .messages
+                    .iter()
+                    .find(|d| d.chat.id == message)
+                    .ok_or(NotFound)?;
+                if delivery.chat.sender == me || !delivery.recipients.contains(&me) {
+                    return Err(PermissionDenied.into());
+                }
+                if s.reports.len() >= 512 {
+                    return Err(StorageFull.into());
+                }
+                s.next_report = s.next_report.checked_add(1).ok_or(StorageFull)?;
+                s.reports.insert(
+                    s.next_report,
+                    Report {
+                        id: s.next_report,
+                        reporter: me,
+                        reason,
+                        evidence: delivery.chat.clone(),
+                        decision: None,
+                    },
+                );
+                Ok(true)
+            })
+            .await;
+        if !matches!(&result,Err(e) if e.kind()==NotFound) {
+            return result;
+        }
+        // An archived message cannot be reported anew. Preserve retry semantics
+        // for its original participant without exposing the evidence.
+        let case = self
+            .store
+            .read::<Option<u64>>(&self.report_binding(me, message))
+            .await?
+            .ok_or(NotFound)?;
+        let archived = self.archived_report(case).await?.ok_or(InvalidData)?;
+        if archived.report.reporter != me || archived.report.evidence.id != message {
+            return Err(InvalidData.into());
+        }
+        if archived.report.reason == reason {
+            Ok(false)
+        } else {
+            Err(AlreadyExists.into())
+        }
     }
     /// Restricted staff-only review queue. The host must authenticate staff first.
     ///
@@ -716,17 +749,163 @@ impl Social {
         if operator == 0 || outcome == 0 {
             return Err(InvalidInput.into());
         }
+        let result = self
+            .update(|s| {
+                let r = s.reports.get_mut(&case).ok_or(NotFound)?;
+                if let Some(old) = r.decision {
+                    return if old == (operator, outcome) {
+                        Ok(false)
+                    } else {
+                        Err(AlreadyExists.into())
+                    };
+                }
+                r.decision = Some((operator, outcome));
+                Ok(true)
+            })
+            .await;
+        if !matches!(&result,Err(e) if e.kind()==NotFound) {
+            return result;
+        }
+        let archived = self.archived_report(case).await?.ok_or(NotFound)?;
+        if archived.report.decision == Some((operator, outcome)) {
+            Ok(false)
+        } else {
+            Err(AlreadyExists.into())
+        }
+    }
+
+    /// Remove messages strictly older than the trusted Unix cutoff. Staff only.
+    /// Keep report evidence, sender rate limits and sequence watermarks intact.
+    /// Run periodically since later writes can carry earlier timestamps.
+    ///
+    /// # Errors
+    /// Propagates journal failures. After a lost reply retry the same cutoff.
+    pub async fn prune_messages(&self, before: u64) -> io::Result<usize> {
         self.update(|s| {
-            let r = s.reports.get_mut(&case).ok_or(NotFound)?;
-            if let Some(old) = r.decision {
-                return if old == (operator, outcome) {
-                    Ok(false)
-                } else {
-                    Err(AlreadyExists.into())
-                };
-            }
-            r.decision = Some((operator, outcome));
-            Ok(true)
+            let old = s.messages.len();
+            s.messages.retain(|d| d.chat.at >= before);
+            Ok(old - s.messages.len())
+        })
+        .await
+    }
+
+    fn report_binding(&self, reporter: u64, message: u64) -> String {
+        format!("{}:reported:{reporter}:{message}", self.key)
+    }
+
+    /// List reviewed cases whose messages have left the rolling history.
+    /// Use an exclusive case cursor, restarting at zero on each sweep.
+    ///
+    /// # Errors
+    /// Requires a page size in 1..=64 and a readable realm record.
+    pub async fn archivable_reports(&self, after: u64, limit: usize) -> io::Result<Vec<u64>> {
+        if !(1..=64).contains(&limit) {
+            return Err(InvalidInput.into());
+        }
+        let s = self.read().await?;
+        let live: BTreeSet<_> = s.messages.iter().map(|d| d.chat.id).collect();
+        Ok(s.reports
+            .values()
+            .filter(|r| r.id > after && r.decision.is_some() && !live.contains(&r.evidence.id))
+            .take(limit)
+            .map(|r| r.id)
+            .collect())
+    }
+
+    /// Read archived evidence only after removal from the active queue.
+    /// The host must authenticate and authorize staff before exposing this data.
+    ///
+    /// # Errors
+    /// Rejects an incomplete, missing or inconsistent copy of a retired case.
+    pub async fn archived_report(&self, case: u64) -> io::Result<Option<ArchivedReport>> {
+        let s = self.read().await?;
+        if case == 0 || case > s.next_report || s.reports.contains_key(&case) {
+            return Ok(None);
+        }
+        let copy = self
+            .store
+            .read::<Option<ArchivedReport>>(&format!("{}:report:{case}", self.key))
+            .await?
+            .ok_or(InvalidData)?;
+        let report = &copy.report;
+        if copy.scope != self.scope
+            || report.id != case
+            || report.decision.is_none()
+            || copy.operator == 0
+            || copy.at < report.evidence.at
+            || self
+                .store
+                .read::<Option<u64>>(&self.report_binding(report.reporter, report.evidence.id))
+                .await?
+                != Some(case)
+        {
+            return Err(InvalidData.into());
+        }
+        Ok(Some(copy))
+    }
+
+    /// Retire one reviewed case. Staff must retain the evidence and its
+    /// reporter/message binding together. A retry preserves first attribution.
+    ///
+    /// # Errors
+    /// Returns WouldBlock during review or while the message is reportable.
+    /// Conflicting copies fail closed. Retry partial writes with the same case.
+    pub async fn archive_report(&self, case: u64, operator: u64, at: u64) -> io::Result<bool> {
+        if operator == 0 || at == 0 {
+            return Err(InvalidInput.into());
+        }
+        let mut s = self.read().await?;
+        let Some(report) = s.reports.remove(&case) else {
+            return self
+                .archived_report(case)
+                .await?
+                .map(|_| false)
+                .ok_or(NotFound.into());
+        };
+        if report.id != case {
+            return Err(InvalidData.into());
+        }
+        if at < report.evidence.at {
+            return Err(InvalidInput.into());
+        }
+        // A live message could otherwise open a second case immediately
+        // after retirement. Message IDs never return to the rolling history.
+        if report.decision.is_none() || s.messages.iter().any(|d| d.chat.id == report.evidence.id) {
+            return Err(WouldBlock.into());
+        }
+        let key = format!("{}:report:{case}", self.key);
+        self.store
+            .update(&key, |slot: &mut Option<ArchivedReport>| {
+                let saved = slot.get_or_insert_with(|| ArchivedReport {
+                    scope: self.scope,
+                    report: report.clone(),
+                    operator,
+                    at,
+                });
+                if saved.scope != self.scope
+                    || saved.report != report
+                    || saved.operator == 0
+                    || saved.at < report.evidence.at
+                {
+                    return Err(InvalidData.into());
+                }
+                Ok(())
+            })
+            .await?;
+        let binding = self.report_binding(report.reporter, report.evidence.id);
+        self.store
+            .update(&binding, |slot: &mut Option<u64>| {
+                if *slot.get_or_insert(case) != case {
+                    return Err(InvalidData.into());
+                }
+                Ok(())
+            })
+            .await?;
+        // Publication point. Until now the active case wins after any crash.
+        self.update(|s| match s.reports.remove(&case) {
+            Some(old) if old == report => Ok(true),
+            Some(_) => Err(InvalidData.into()),
+            None => Ok(false),
         })
         .await
     }
