@@ -4,11 +4,11 @@ use liltwire_app::{
     adapters::messaging::{MemoryBus, SessionControlTransport},
     adapters::outbox::SqlOutbox,
     cluster::{Coordinator, Limits, OpenMode, TakeoverController, TakeoverPolicy},
-    commerce::{PaymentReconciler, PaymentTask, Product, Purchase, Shop},
+    commerce::{PaymentReconciler, Product, Purchase, Shop},
     economy::SqlBank,
     infrastructure::AccountFloors,
     mailbox::Mailbox,
-    maintenance::{CancellationToken, SweepPolicy},
+    maintenance::{CancellationToken, ResidentLimits, ResidentManager, ResidentTask, SweepPolicy},
     profile::Store,
     providers::{
         ProviderError, ProviderResult,
@@ -123,7 +123,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("minimum_revision={}", dir.stats()?.revision);
         return Ok(());
     };
-    let mail = Mailbox::new(store);
+    let mail = Mailbox::new(store.clone());
+    let alerts =
+        liltwire_app::eventbus::OutboxBus(std::sync::Arc::new(SqlOutbox::postgres(pool.clone())));
     let outbox = SqlOutbox::postgres(pool.clone());
     let registry = PaymentRegistry::new();
     registry.register(Fixture)?;
@@ -152,65 +154,94 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         interval: Duration::from_secs(1),
         ..Default::default()
     };
-    let service = controller.run(stop.clone(), |leader, owners| {
-        let (payments, floors, bus, token) = (&payments, &floors, &bus, stop.child_token());
-        async move {
-            let (mut peer, mut nodes) = directory::link(leader, 1).await?;
-            if owners.len() != 1 || owners[0].room != 1 {
-                return Err(ErrorKind::InvalidData.into());
-            }
-            let current = peer.recover(owners[0]).await?;
-            if peer.read_value(current).await? != (1, b"room-v1".to_vec()) {
-                return Err(ErrorKind::InvalidData.into());
-            }
-            Ok(async move {
-                let _close = token.clone().drop_guard();
-                let heartbeat = async {
-                    while !token.is_cancelled() {
-                        peer.heartbeat().await?;
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                    io::Result::Ok(())
-                };
-                let workers = async {
-                    tokio::try_join!(
-                        heartbeat,
-                        bus.subscribe_control("demo", token.clone(), &|_| {
-                            println!("revocation_received");
-                            Ok(())
-                        }),
-                        payments.run(policy, token.clone(), |task, page| {
-                            if page.scan_error.is_some() || !page.failures.is_empty() {
-                                eprintln!("payment_error task={task:?}");
-                            }
-                            if task == PaymentTask::Audit && page.completed == 1 {
-                                println!("receipt_verified");
-                            }
-                        }),
-                        floors.run_revocation_retries(&[], bus, policy, token.clone(), |page| {
-                            if page.scan_error.is_some() || !page.failures.is_empty() {
-                                eprintln!("revocation_retry_pending");
-                            }
-                            if page.completed > 0 {
-                                println!("revocation_confirmed");
-                            }
-                        })
-                    )?;
-                    io::Result::Ok(())
-                };
-                tokio::select! {
-                    result=workers=>result,
-                    _=nodes.join_next()=>Err(ErrorKind::NotConnected.into()),
+    let manager = ResidentManager::new(
+        payments,
+        &floors,
+        &[],
+        &bus,
+        policy,
+        ResidentLimits::default(),
+    )?;
+    let monitor = manager.monitor();
+    let service = manager.run_with_controller(
+        controller,
+        stop.clone(),
+        |leader, owners, token| {
+            let bus = &bus;
+            async move {
+                let (mut peer, mut nodes) = directory::link(leader, 1).await?;
+                if owners.len() != 1 || owners[0].room != 1 {
+                    return Err(ErrorKind::InvalidData.into());
                 }
-            })
-        }
-    });
+                let current = peer.recover(owners[0]).await?;
+                if peer.read_value(current).await? != (1, b"room-v1".to_vec()) {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                Ok(async move {
+                    let heartbeat = async {
+                        while !token.is_cancelled() {
+                            peer.heartbeat().await?;
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        io::Result::Ok(())
+                    };
+                    let workers = async {
+                        tokio::try_join!(
+                            heartbeat,
+                            bus.subscribe_control("demo", token.clone(), &|_| {
+                                println!("revocation_received");
+                                Ok(())
+                            }),
+                        )?;
+                        io::Result::Ok(())
+                    };
+                    tokio::select! {
+                        result=workers=>result,
+                        _=nodes.join_next()=>Err(ErrorKind::NotConnected.into()),
+                    }
+                })
+            }
+        },
+        |task, page| {
+            if page.scan_error.is_some() || !page.failures.is_empty() {
+                eprintln!("worker_error task={task:?}");
+            }
+            if task == ResidentTask::Audit && page.completed == 1 {
+                println!("receipt_verified");
+            }
+            if task == ResidentTask::Revocations && page.completed > 0 {
+                println!("revocation_confirmed");
+            }
+        },
+    );
     let signal = shutdown();
-    tokio::pin!(service, signal);
+    let publish = async {
+        let Ok(producer) = std::env::var("LILTWIRE_DEMO_ALERT_PRODUCER") else {
+            return std::future::pending::<io::Result<()>>().await;
+        };
+        monitor
+            .run_alerts(
+                &store,
+                &alerts,
+                &producer,
+                Duration::from_secs(1),
+                stop.clone(),
+            )
+            .await
+    };
+    tokio::pin!(service, signal, publish);
     loop {
         tokio::select! {
             result=&mut service=>return Ok(result?),
-            result=&mut signal=>{stop.cancel();service.await?;return Ok(result?);},
+            result=&mut publish=>{stop.cancel();service.await?;return Ok(result?);},
+            result=&mut signal=>{
+                stop.cancel();
+                service.await?;
+                let mut metrics=String::new();
+                monitor.append_metrics(&mut metrics);
+                print!("{metrics}");
+                return Ok(result?);
+            },
             Ok(())=state.changed()=>println!("state={:?}",*state.borrow_and_update()),
         }
     }

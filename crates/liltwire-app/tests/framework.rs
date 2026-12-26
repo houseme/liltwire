@@ -1071,3 +1071,62 @@ async fn capacity_reopens_a_lost_publication_with_the_original_identity() -> io:
     assert_eq!(queue.stats().await?.pending, 0);
     Ok(())
 }
+
+#[cfg(feature = "commerce")]
+#[tokio::test]
+async fn resident_monitor_exposes_metrics_and_opt_in_readiness() -> io::Result<()> {
+    use liltwire_app::{
+        adapters::{messaging::MemoryBus, outbox::MemoryOutbox},
+        commerce::{PaymentReconciler, Shop},
+        economy::Bank,
+        infrastructure::AccountFloors,
+        mailbox::Mailbox,
+        maintenance::{CancellationToken, ResidentManager},
+        profile::Store,
+        providers::payment::PaymentRegistry,
+    };
+    let store = Store::memory();
+    let bank = Bank::new(store.clone());
+    let mail = Mailbox::new(store.clone());
+    let shop = Shop::new(store.clone());
+    let floors = AccountFloors::new(store);
+    let registry = PaymentRegistry::new();
+    let bus = MemoryBus::new(4)?;
+    let outbox = MemoryOutbox::new();
+    let manager = ResidentManager::new(
+        PaymentReconciler {
+            shop: &shop,
+            bank: &bank,
+            mail: &mail,
+            outbox: &outbox,
+            registry: &registry,
+            order_total_channels: &[],
+        },
+        &floors,
+        &[],
+        &bus,
+        Default::default(),
+        Default::default(),
+    )?;
+    let monitor = manager.monitor();
+    let server = Server::monolith(&config(), world())
+        .await?
+        .with_resident_monitor(monitor.clone())
+        .readiness_probe(move || monitor.ready());
+    let addr = server.admin_addr()?;
+    let (stop, runner) = run(server);
+    expect_ready(addr, 503).await?;
+    let token = CancellationToken::new();
+    let check = async {
+        expect_ready(addr, 204).await?;
+        let payload = http(addr, "metrics").await?;
+        assert!(payload.contains("liltwire_resident_ready 1"));
+        assert!(payload.contains("liltwire_resident_pages_total{task=\"audit\"} 1"));
+        token.cancel();
+        io::Result::Ok(())
+    };
+    tokio::try_join!(manager.run(token.clone(), |_, _| {}), check)?;
+    expect_ready(addr, 503).await?;
+    stop.send(()).unwrap();
+    runner.await?
+}

@@ -119,6 +119,8 @@ impl Discovery {
 pub struct Server {
     #[cfg(feature = "adapters")]
     capacity_metrics: Option<crate::capacity::CapacityMetrics>,
+    #[cfg(feature = "commerce")]
+    resident_monitor: Option<crate::maintenance::ResidentMonitor>,
     listener: TcpListener,
     admin: tokio::net::TcpListener,
     admin_tls: Option<admin::AdminTls>,
@@ -154,6 +156,14 @@ impl Server {
     #[cfg(feature = "adapters")]
     pub fn with_capacity_metrics(mut self, metrics: crate::capacity::CapacityMetrics) -> Self {
         self.capacity_metrics = Some(metrics);
+        self
+    }
+
+    /// Export background task health on the existing metrics listener. To
+    /// gate admission, also install an explicit [Self::readiness_probe].
+    #[cfg(feature = "commerce")]
+    pub fn with_resident_monitor(mut self, monitor: crate::maintenance::ResidentMonitor) -> Self {
+        self.resident_monitor = Some(monitor);
         self
     }
 
@@ -369,6 +379,8 @@ impl Server {
             listener,
             #[cfg(feature = "adapters")]
             capacity_metrics: None,
+            #[cfg(feature = "commerce")]
+            resident_monitor: None,
             admin,
             admin_tls: None,
             service,
@@ -479,10 +491,14 @@ impl Server {
                     }
                 };
                 #[cfg(feature = "adapters")]
+                let mut output = output;
+                #[cfg(feature = "adapters")]
                 if let Some(metrics) = &self.capacity_metrics {
-                    let mut output = output;
                     metrics.append_metrics(&mut output);
-                    return output;
+                }
+                #[cfg(feature = "commerce")]
+                if let Some(metrics) = &self.resident_monitor {
+                    metrics.append_metrics(&mut output);
                 }
                 output
             },

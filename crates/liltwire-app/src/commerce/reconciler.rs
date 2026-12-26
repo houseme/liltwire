@@ -42,6 +42,24 @@ pub struct PaymentReconciler<'a> {
 }
 
 impl<'a> PaymentReconciler<'a> {
+    pub(crate) fn validate(&self) -> io::Result<()> {
+        let mut seen = BTreeSet::new();
+        if self.order_total_channels.len() > 16 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        for &name in self.order_total_channels {
+            let provider = self
+                .registry
+                .provider(name)
+                .map_err(|_| ErrorKind::InvalidInput)?;
+            if provider.name() != name || !provider.capabilities().query || !seen.insert(name) {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+        }
+
+        Ok(())
+    }
+
     /// Query missed callbacks, resume verified orders and audit active terminal
     /// records. No automatic cancellation, inventory release or reversal.
     /// The observer is synchronous and must not block. Investigate conflicts
@@ -57,20 +75,7 @@ impl<'a> PaymentReconciler<'a> {
         stop: CancellationToken,
         report: impl Fn(PaymentTask<'a>, SweepReport) + Sync,
     ) -> io::Result<()> {
-        let mut seen = BTreeSet::new();
-        if self.order_total_channels.len() > 16 {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        for &name in self.order_total_channels {
-            let provider = self
-                .registry
-                .provider(name)
-                .map_err(|_| ErrorKind::InvalidInput)?;
-            if provider.name() != name || !provider.capabilities().query || !seen.insert(name) {
-                return Err(ErrorKind::InvalidInput.into());
-            }
-        }
-
+        self.validate()?;
         let mut queries = Vec::with_capacity(self.order_total_channels.len());
         for &channel in self.order_total_channels {
             let observe = &report;
