@@ -317,3 +317,219 @@ async fn persisted_floors_survive_loss_of_every_issuer() -> io::Result<()> {
     w.local_client(fresh.as_bytes()).await?.logout().await?;
     w.stop().await
 }
+
+#[cfg(feature = "profile")]
+mod retries {
+    use super::*;
+    use liltwire_app::{
+        adapters::messaging::{Handler, SessionControl, SessionControlTransport},
+        infrastructure::AccountFloors,
+        profile::Store,
+    };
+    use std::sync::Mutex;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Default)]
+    struct Bus {
+        reject: AtomicBool,
+        suspend: AtomicBool,
+        started: Notify,
+        release: Notify,
+        calls: Mutex<Vec<(String, u64)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionControlTransport for Bus {
+        async fn send_control(&self, name: &str, control: SessionControl) -> io::Result<()> {
+            let SessionControl::Revoke {
+                account_id: 9,
+                min_generation,
+            } = control
+            else {
+                panic!("unexpected control")
+            };
+            self.calls
+                .lock()
+                .unwrap()
+                .push((name.to_owned(), min_generation));
+            if name == "b" && self.suspend.swap(false, SeqCst) {
+                self.started.notify_one();
+                self.release.notified().await;
+                return Ok(());
+            }
+            if name == "b" && self.reject.load(SeqCst) {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            Ok(())
+        }
+        async fn subscribe_control(
+            &self,
+            _: &str,
+            _: CancellationToken,
+            _: &Handler<'_, SessionControl>,
+        ) -> io::Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn queue_pressure_cannot_block_the_authoritative_floor() -> io::Result<()> {
+        let versions = AccountFloors::new(Store::memory());
+        let offline = liltwire_app::adapters::messaging::MemoryBus::new(1)?;
+        let names: Vec<_> = (0..64).map(|i| format!("gw{i}")).collect();
+        let targets: Vec<_> = names.iter().map(String::as_str).collect();
+        let attempt = versions
+            .revoke_and_notify(9, 2, &[], &offline, &targets)
+            .await?;
+        assert_eq!(attempt.gateway_failures.len(), 64);
+        let error = versions
+            .revoke_and_notify(9, 6, &[], &offline, &["extra"])
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(versions.minimum_generation(9).await?, 6);
+        let bus = Bus::default();
+        let next = versions.retry_revocation(9, &[], &bus).await?.unwrap();
+        assert_eq!(next.floor, 6);
+        assert_eq!(bus.calls.lock().unwrap().len(), 64);
+        assert!(versions.pending_revocations(0, 1).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn old_completion_cannot_drop_newer_work_or_a_recreated_entry() -> io::Result<()> {
+        let versions = AccountFloors::new(Store::memory());
+        let bus = Bus::default();
+        for invalid in [vec![""], vec!["a", "a"], vec!["a:b"], vec!["b"; 65]] {
+            assert!(
+                versions
+                    .revoke_and_notify(9, 1, &[], &bus, &invalid)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(versions.minimum_generation(9).await?, 0);
+        assert!(versions.pending_revocations(0, 0).await.is_err());
+        for (old, new, recreate) in [(2, 3, false), (3, 3, true)] {
+            bus.suspend.store(true, SeqCst);
+            let slow = versions.revoke_and_notify(9, old, &[], &bus, &["b"]);
+            tokio::pin!(slow);
+            tokio::select! {
+                result=&mut slow => panic!("unexpected result {result:?}"),
+                ()=bus.started.notified()=> {}
+            }
+            if recreate {
+                assert!(
+                    versions
+                        .retry_revocation(9, &[], &bus)
+                        .await?
+                        .unwrap()
+                        .gateway_failures
+                        .is_empty()
+                );
+                assert!(versions.pending_revocations(0, 1).await?.is_empty());
+            }
+            bus.reject.store(true, SeqCst);
+            let report = versions
+                .revoke_and_notify(9, new, &[], &bus, &["b", "a"])
+                .await?;
+            assert_eq!(
+                report.gateway_failures,
+                [("b".to_owned(), io::ErrorKind::NotConnected)]
+            );
+            bus.release.notify_one();
+            assert!(slow.await?.gateway_failures.is_empty());
+            assert_eq!(versions.minimum_generation(9).await?, new);
+            assert_eq!(versions.pending_revocations(0, 1).await?, [9]);
+            assert!(versions.pending_revocations(9, 1).await?.is_empty());
+            bus.reject.store(false, SeqCst);
+            bus.calls.lock().unwrap().clear();
+            let report = versions.retry_revocation(9, &[], &bus).await?.unwrap();
+            assert_eq!(report.floor, new);
+            assert!(report.gateway_failures.is_empty());
+            assert_eq!(*bus.calls.lock().unwrap(), [("b".to_owned(), new)]);
+            assert!(versions.retry_revocation(9, &[], &bus).await?.is_none());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    #[ignore = "requires an empty disposable LILTWIRE_TEST_POSTGRES database"]
+    async fn postgres_retries_from_an_independent_replica() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let url = std::env::var("LILTWIRE_TEST_POSTGRES")?;
+        let open = async || {
+            let db = liltwire_app::storage::Database::postgres(&url, "retry", Default::default())
+                .await?;
+            io::Result::Ok(AccountFloors::new(Store::database(db)))
+        };
+        let a = open().await?;
+        let b = open().await?;
+        let issuer = world(Arc::new(b.clone()))?;
+        let ticket = issuer.issue_checked(identity(1, 2), 0).await?;
+        let bus = Bus::default();
+        bus.reject.store(true, SeqCst);
+        let (left, right) = tokio::try_join!(
+            a.revoke_and_notify(9, 3, &[], &bus, &["a", "b"]),
+            b.revoke_and_notify(9, 6, &[], &bus, &["b"])
+        )?;
+        assert_eq!(left.floor.max(right.floor), 6);
+        assert_eq!(b.pending_revocations(0, 1).await?, [9]);
+        assert!(issuer.local_client(ticket.as_bytes()).await.is_err());
+        bus.reject.store(false, SeqCst);
+        bus.calls.lock().unwrap().clear();
+        let report = b
+            .retry_revocation(9, std::slice::from_ref(&issuer), &bus)
+            .await?
+            .unwrap();
+        assert_eq!(report.floor, 6);
+        assert!(report.gateway_failures.is_empty());
+        assert_eq!(*bus.calls.lock().unwrap(), [("b".to_owned(), 6)]);
+        assert!(a.pending_revocations(0, 1).await?.is_empty());
+        issuer.stop().await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "fjall")]
+    #[tokio::test]
+    async fn cancelled_and_partial_revocations_survive_reopen() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let open = async || {
+            let db =
+                liltwire_app::storage::Database::fjall(tmp.path(), "retry", Default::default())
+                    .await?;
+            io::Result::Ok(AccountFloors::new(Store::database(db)))
+        };
+        let bus = Bus::default();
+        {
+            let versions = open().await?;
+            bus.suspend.store(true, SeqCst);
+            tokio::select! {
+                result=versions.revoke_and_notify(9,5,&[],&bus,&["b","a"])=>panic!("unexpected result {result:?}"),
+                ()=bus.started.notified()=>{}
+            }
+            assert_eq!(versions.minimum_generation(9).await?, 5);
+        }
+        {
+            let versions = open().await?;
+            assert_eq!(versions.pending_revocations(0, 4).await?, [9]);
+            bus.reject.store(true, SeqCst);
+            let report = versions.retry_revocation(9, &[], &bus).await?.unwrap();
+            assert_eq!(
+                report.gateway_failures,
+                [("b".to_owned(), io::ErrorKind::NotConnected)]
+            );
+            versions.raise(9, 6).await?;
+        }
+        let versions = open().await?;
+        bus.reject.store(false, SeqCst);
+        bus.calls.lock().unwrap().clear();
+        let report = versions.retry_revocation(9, &[], &bus).await?.unwrap();
+        assert_eq!(report.floor, 6);
+        assert_eq!(*bus.calls.lock().unwrap(), [("b".to_owned(), 6)]);
+        assert!(versions.pending_revocations(0, 1).await?.is_empty());
+        Ok(())
+    }
+}

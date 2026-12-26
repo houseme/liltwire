@@ -50,7 +50,8 @@ pub use liltwire_gateway::identity::Identity;
 /// Unique for a single live connection, including across gateway restarts.
 pub type SessionId = uuid::Uuid;
 
-fn valid_name(name: &str) -> bool {
+/// Check an adapter name, including a gateway control-queue destination.
+pub fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()
