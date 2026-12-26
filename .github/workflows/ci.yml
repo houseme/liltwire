@@ -59,6 +59,11 @@ jobs:
         run: cargo +stable clippy --locked --workspace --all-features --all-targets -- -D warnings
       - name: Test all features
         run: cargo +stable test --locked --workspace --all-features
+      - name: Smoke test paced players and reconnects
+        run: |
+          set -euo pipefail
+          cargo +stable run --locked -p liltwire-app --example simulation -- local 10 10 | tee target/simulation.log
+          grep '^players=10 .*resumed=10 .*failures=0 ' target/simulation.log >> "$GITHUB_STEP_SUMMARY"
       - name: Rehearse PostgreSQL takeover, order recovery and revocation
         run: |
           set -euo pipefail
@@ -74,6 +79,17 @@ jobs:
           docker exec "$db" pg_isready -h 127.0.0.1 -U postgres -d authority
           addr="$(docker port "$db" 5432/tcp)"
           export LILTWIRE_TEST_POSTGRES="postgres://postgres:$POSTGRES_PASSWORD@$addr/authority"
+          cargo +stable build --locked -p liltwire-app --features postgres --example simulation
+          sim=target/debug/examples/simulation
+          "$sim" primary ci_trial >target/primary.log &
+          primary=$!
+          for _ in {1..50}; do
+            if grep -q '^term=1 saved=1' target/primary.log; then break; fi
+            sleep 0.2
+          done
+          "$sim" standby ci_trial
+          wait "$primary"
+          cat target/primary.log
           cargo +stable test --locked -p liltwire-cluster --features postgres --test postgres -- --ignored --test-threads=1
           cargo +stable test --locked -p liltwire-app --features commerce,postgres,fjall --test crash_recovery --test commerce --test session_governance -- --ignored --test-threads=1 postgres
       - name: Check API documentation
