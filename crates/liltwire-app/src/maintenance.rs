@@ -7,6 +7,12 @@ use std::{
 };
 use tokio::time::{Instant, sleep_until, timeout};
 pub use tokio_util::sync::CancellationToken;
+#[cfg(feature = "commerce")]
+mod resident;
+#[cfg(feature = "commerce")]
+pub use resident::{
+    ResidentAlert, ResidentLimits, ResidentManager, ResidentMonitor, ResidentNotice, ResidentTask,
+};
 
 /// One serial page per interval per task. The first page runs immediately.
 #[derive(Debug, Clone, Copy)]
@@ -60,6 +66,20 @@ pub(crate) enum Outcome {
 }
 
 impl SweepPolicy {
+    fn validate(self) -> io::Result<()> {
+        if !(1..=64).contains(&self.page_size)
+            || self.interval < Duration::from_millis(1)
+            || self.timeout.is_zero()
+            || self.max_backoff < self.interval
+            || [self.timeout, self.max_backoff]
+                .iter()
+                .any(|d| Instant::now().checked_add(*d).is_none())
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+
     pub(crate) async fn run<L, I>(
         self,
         stop: &CancellationToken,
@@ -71,16 +91,7 @@ impl SweepPolicy {
         L: Future<Output = io::Result<Vec<u64>>>,
         I: Future<Output = io::Result<Outcome>>,
     {
-        if !(1..=64).contains(&self.page_size)
-            || self.interval < Duration::from_millis(1)
-            || self.timeout.is_zero()
-            || self.max_backoff < self.interval
-            || [self.timeout, self.max_backoff]
-                .iter()
-                .any(|d| Instant::now().checked_add(*d).is_none())
-        {
-            return Err(ErrorKind::InvalidInput.into());
-        }
+        self.validate()?;
         let mut after = 0;
         let mut backoff = self.interval;
         let worker = async move {

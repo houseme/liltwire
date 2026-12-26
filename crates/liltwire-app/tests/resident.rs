@@ -438,41 +438,46 @@ mod payments {
             ..policy()
         };
         let (done, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let work = leader.run(stop.clone(), |dir, owners| {
-            let (archive, payments, floors, bus, done, shutdown) =
-                (&archive, &payments, &floors, &bus, &done, stop.clone());
-            async move {
-                let mut peer = node(dir).await?;
-                assert_eq!(owners, [owner]);
-                let current = peer.recover(owner).await?;
-                let (_, snapshot) = archive.load(&mut peer, current, 8).await?;
-                assert_eq!(snapshot.payload, vec![4; 90_000]);
-                Ok(async move {
-                    let halt = shutdown.clone();
-                    let keepalive = async {
-                        while !halt.is_cancelled() {
+        use liltwire_app::maintenance::{ResidentLimits, ResidentManager, ResidentTask};
+        let manager = ResidentManager::new(
+            payments,
+            &floors,
+            &[],
+            &bus,
+            settings,
+            ResidentLimits::default(),
+        )?;
+        let monitor = manager.monitor();
+        let work = manager.run_with_controller(
+            leader,
+            stop.clone(),
+            |dir, owners, shutdown| {
+                let archive = &archive;
+                async move {
+                    let mut peer = node(dir).await?;
+                    assert_eq!(owners, [owner]);
+                    let current = peer.recover(owner).await?;
+                    let (_, snapshot) = archive.load(&mut peer, current, 8).await?;
+                    assert_eq!(snapshot.payload, vec![4; 90_000]);
+                    Ok(async move {
+                        while !shutdown.is_cancelled() {
                             peer.heartbeat().await?;
                             tokio::time::sleep(Duration::from_secs(2)).await;
                         }
                         io::Result::Ok(())
-                    };
-                    tokio::try_join!(
-                        keepalive,
-                        payments.run(settings, shutdown.clone(), |task, page| {
-                            if task == PaymentTask::Audit && page.completed == 1 {
-                                let _ = done.send("audit");
-                            }
-                        }),
-                        floors.run_revocation_retries(&[], bus, settings, shutdown, |page| {
-                            if page.completed == 1 {
-                                let _ = done.send("revocation");
-                            }
-                        }),
-                    )?;
-                    io::Result::Ok(())
-                })
-            }
-        });
+                    })
+                }
+            },
+            |task, page| {
+                if page.completed == 1
+                    && matches!(task, ResidentTask::Audit | ResidentTask::Revocations)
+                {
+                    let _ = done.send(task);
+                }
+            },
+        );
+        fn assert_send(_: &impl Send) {}
+        assert_send(&work);
         let verify = async {
             sqlx::query(
                 "UPDATE liltwire_authority SET expires=clock_timestamp() WHERE name='resident'",
@@ -488,6 +493,9 @@ mod payments {
                 *state.borrow(),
                 TakeoverState::Serving { term: 2, .. }
             ));
+            let mut text = String::new();
+            monitor.append_metrics(&mut text);
+            assert!(text.contains("liltwire_resident_serving_term 2"));
             assert!(stale.write_value(owner, 1, b"late").await.is_err());
             assert!(floors.pending_revocations(0, 64).await?.is_empty());
             assert_eq!(floors.minimum_generation(7).await?, 3);
@@ -507,6 +515,7 @@ mod payments {
         })
         .await??;
         assert_eq!(*state.borrow(), TakeoverState::Stopped);
+        assert!(!monitor.ready());
         Ok(())
     }
 

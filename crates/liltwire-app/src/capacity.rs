@@ -208,7 +208,7 @@ impl CapacityMetrics {
 pub use notifications::CapacityNotice;
 
 #[cfg(feature = "eventbus")]
-mod notifications {
+pub(crate) mod notifications {
     use super::{CapacityAlert, CapacityMetrics};
     use crate::{
         eventbus::{Event, EventEnvelope, Publisher, Uuid},
@@ -219,7 +219,7 @@ mod notifications {
 
     /// Complete active set for one deployment scope. An empty set signals
     /// recovery. Missing or stale samples indicate unknown business health.
-    #[derive(Serialize, Deserialize)]
+    #[derive(Default, PartialEq, Serialize, Deserialize)]
     pub struct CapacityNotice {
         /// Same ordered conditions as [CapacityMetrics::alerts]. No player data.
         pub active: Vec<CapacityAlert>,
@@ -258,72 +258,86 @@ mod notifications {
             at: i64,
         ) -> io::Result<usize> {
             let limits = self.limits.ok_or(ErrorKind::InvalidInput)?;
-            if at <= 0 || !(1..=96).contains(&producer.len()) {
-                return Err(ErrorKind::InvalidInput.into());
-            }
-            let key = format!("capacity:v1:{producer}");
-            let mut sent = 0;
-            for _ in 0..2 {
-                let notice = CapacityNotice {
-                    active: self.alerts(limits),
-                };
-                let id = Uuid::new_v4();
-                let reserved = store
-                    .update(&key, |slot: &mut Option<Publication>| {
-                        let sequence = if let Some(last) = slot {
-                            let previous = last.event.read::<CapacityNotice>()?;
-                            if last.event.producer != producer {
-                                return Err(ErrorKind::InvalidData.into());
-                            }
-                            if last.pending {
-                                return Ok(Some((last.event.clone(), true)));
-                            }
-                            if previous.active == notice.active {
-                                return Ok(None);
-                            }
-                            if last.event.occurred_at > at {
-                                return Err(ErrorKind::InvalidInput.into());
-                            }
-                            last.event
-                                .sequence
-                                .checked_add(1)
-                                .ok_or(ErrorKind::StorageFull)?
-                        } else {
-                            1
-                        };
-                        let event = EventEnvelope::new(id, producer, sequence, at, &notice)?;
-                        if slot.is_none() && notice.active.is_empty() {
-                            return Ok(None);
-                        }
-                        *slot = Some(Publication {
-                            event: event.clone(),
-                            pending: true,
-                        });
-                        Ok(Some((event, false)))
-                    })
-                    .await?;
-                let Some((event, replay)) = reserved else {
-                    break;
-                };
-                // Persist before enqueue. Never perform I/O inside a retryable CAS.
-                bus.publish(&event).await?;
-                store
-                    .update(&key, |slot: &mut Option<Publication>| {
-                        let current = slot.as_mut().ok_or(ErrorKind::InvalidData)?;
-                        if current.event == event {
-                            current.pending = false;
-                        } else if current.event.sequence <= event.sequence {
+            publish_transition(store, bus, producer, at, "capacity", || CapacityNotice {
+                active: self.alerts(limits),
+            })
+            .await
+        }
+    }
+
+    // A single pending envelope per producer survives failures between
+    // publication and acknowledgement. Preserve the original capacity key.
+    pub(crate) async fn publish_transition<T: Event + Default + PartialEq>(
+        store: &Store,
+        bus: &dyn Publisher,
+        producer: &str,
+        at: i64,
+        scope: &str,
+        sample: impl Fn() -> T,
+    ) -> io::Result<usize> {
+        if at <= 0 || !(1..=96).contains(&producer.len()) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let key = format!("{scope}:v1:{producer}");
+        let mut sent = 0;
+        for _ in 0..2 {
+            let notice = sample();
+            let id = Uuid::new_v4();
+            let reserved = store
+                .update(&key, |slot: &mut Option<Publication>| {
+                    let sequence = if let Some(last) = slot {
+                        let previous = last.event.read::<T>()?;
+                        if last.event.producer != producer {
                             return Err(ErrorKind::InvalidData.into());
                         }
-                        Ok(())
-                    })
-                    .await?;
-                sent += 1;
-                if !replay {
-                    break;
-                }
+                        if last.pending {
+                            return Ok(Some((last.event.clone(), true)));
+                        }
+                        if previous == notice {
+                            return Ok(None);
+                        }
+                        if last.event.occurred_at > at {
+                            return Err(ErrorKind::InvalidInput.into());
+                        }
+                        last.event
+                            .sequence
+                            .checked_add(1)
+                            .ok_or(ErrorKind::StorageFull)?
+                    } else {
+                        1
+                    };
+                    let event = EventEnvelope::new(id, producer, sequence, at, &notice)?;
+                    if slot.is_none() && notice == T::default() {
+                        return Ok(None);
+                    }
+                    *slot = Some(Publication {
+                        event: event.clone(),
+                        pending: true,
+                    });
+                    Ok(Some((event, false)))
+                })
+                .await?;
+            let Some((event, replay)) = reserved else {
+                break;
+            };
+            // Persist before enqueue. Never perform I/O inside a retryable CAS.
+            bus.publish(&event).await?;
+            store
+                .update(&key, |slot: &mut Option<Publication>| {
+                    let current = slot.as_mut().ok_or(ErrorKind::InvalidData)?;
+                    if current.event == event {
+                        current.pending = false;
+                    } else if current.event.sequence <= event.sequence {
+                        return Err(ErrorKind::InvalidData.into());
+                    }
+                    Ok(())
+                })
+                .await?;
+            sent += 1;
+            if !replay {
+                break;
             }
-            Ok(sent)
         }
+        Ok(sent)
     }
 }
