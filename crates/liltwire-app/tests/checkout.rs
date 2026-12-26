@@ -45,7 +45,9 @@ impl PaymentProvider for Channel {
             environment: Some(if body == b"sandbox" { "test" } else { "live" }.into()),
             product_id: (body != b"total").then(|| "7".into()),
             quantity: 1,
-            status: if body == b"refunded" {
+            status: if body == b"pending" {
+                PaymentStatus::Pending
+            } else if body == b"refunded" {
                 PaymentStatus::Refunded
             } else {
                 PaymentStatus::Succeeded
@@ -320,3 +322,43 @@ macro_rules! sql {
 }
 sql!("postgres", postgres, sqlx::PgPool, "LILTWIRE_TEST_POSTGRES");
 sql!("mysql", mysql, sqlx::MySqlPool, "LILTWIRE_TEST_MYSQL");
+
+#[tokio::test]
+async fn callback_storm_and_late_pending_preserve_one_delivery() -> io::Result<()> {
+    let store = Store::memory();
+    let shop = Shop::new(store.clone());
+    reserve(&shop).await?;
+    let registry = PaymentRegistry::new();
+    registry.register(Channel).unwrap();
+    let accept = |body| {
+        shop.accept_notification(
+            &registry,
+            "local",
+            NotificationScope::Product,
+            notification(body),
+            20,
+        )
+    };
+    let accepted = futures_util::future::join_all((0..100).map(|_| accept("first"))).await;
+    let mut fresh = 0;
+    for result in accepted {
+        let (id, first) = result.unwrap();
+        assert_eq!(id, 1);
+        fresh += usize::from(first);
+    }
+    assert_eq!(fresh, 1);
+    let bank = Bank::new(store.clone());
+    let mail = Mailbox::new(store);
+    let queue = MemoryOutbox::new();
+    let op = shop.fulfill(1, &bank, &mail, &queue).await?;
+    for body in ["pending", "wrong", "sandbox", "unsigned"] {
+        assert!(accept(body).await.is_err());
+    }
+    assert_eq!(accept("first").await.unwrap(), (1, false));
+    assert_eq!(shop.fulfill(1, &bank, &mail, &queue).await?, op);
+    assert_eq!(shop.status(1).await?, OrderStatus::Fulfilled(op));
+    assert_eq!(bank.balance(PLAYER, 7).await?, 10);
+    assert_eq!(mail.list(PLAYER, 0, 4, 30).await?.len(), 1);
+    assert_eq!(queue.stats().await?.pending, 1);
+    Ok(())
+}

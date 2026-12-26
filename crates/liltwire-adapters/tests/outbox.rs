@@ -266,3 +266,96 @@ async fn dispatcher_deadlines_preserve_success_and_reject_invalid_budgets() -> i
     assert_eq!(queue.stats().await?.pending, 0);
     Ok(())
 }
+
+// Exercise the real dispatcher against a loopback HTTP receiver. The receiver
+// applies one effect but loses the first successful response.
+#[cfg(feature = "kubernetes")]
+#[tokio::test]
+async fn webhook_recovers_throttling_outage_and_lost_ack() -> io::Result<()> {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        time::{sleep, timeout},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let queue = Arc::new(MemoryOutbox::new());
+    let event = event();
+    let id = event.id;
+    queue.append(event).await?;
+    let worker = OutboxDispatcher::new(
+        queue.clone(),
+        "webhook",
+        DispatcherConfig {
+            retry_delay: Duration::from_millis(10),
+            poll_interval: Duration::from_millis(5),
+            max_attempts: 8,
+            ..Default::default()
+        },
+    )?
+    .with_handler_timeout(Duration::from_secs(2))?;
+    let stop = CancellationToken::new();
+    let receiver = async {
+        let mut applied = std::collections::HashSet::new();
+        for status in [429, 500, 502, 503, 0, 204] {
+            let (socket, _) = listener.accept().await?;
+            let mut reader = BufReader::new(socket);
+            let mut first = String::new();
+            reader.read_line(&mut first).await?;
+            assert_eq!(first, format!("POST /{id} HTTP/1.1\r\n"));
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await? == 0 {
+                    return Err(ErrorKind::UnexpectedEof.into());
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            if status == 0 || status == 204 {
+                applied.insert(first);
+            }
+            if status == 0 {
+                continue;
+            }
+            reader
+                .get_mut()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status} Result\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+        }
+        assert_eq!(applied.len(), 1);
+        while queue.stats().await?.pending != 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(queue.stats().await?.dead, 0);
+        stop.cancel();
+        io::Result::Ok(())
+    };
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(io::Error::other)?;
+    let dispatch = worker.run(stop.clone(), |lease| {
+        let request = http.post(format!("{endpoint}/{}", lease.event.id));
+        async move {
+            match request.send().await {
+                Ok(reply) if reply.status().is_success() => Delivery::Ack,
+                Ok(reply) if reply.status().is_client_error() && reply.status().as_u16() != 429 => {
+                    Delivery::DeadLetter
+                }
+                _ => Delivery::Retry,
+            }
+        }
+    });
+    timeout(Duration::from_secs(10), async {
+        tokio::try_join!(receiver, dispatch)
+    })
+    .await??;
+    Ok(())
+}
