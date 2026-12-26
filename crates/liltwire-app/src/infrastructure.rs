@@ -162,8 +162,9 @@ pub async fn revoke_account_report(
         })
         .collect();
     let deadline = Instant::now() + DEADLINE;
-    let mut sends = stream::iter(gateways.iter().copied().enumerate())
-        .map(|(index, name)| async move {
+    let mut sends = stream::iter(0..gateways.len())
+        .map(|index| async move {
+            let name = gateways[index];
             let notice = SessionControl::Revoke {
                 account_id: account,
                 min_generation: floor,

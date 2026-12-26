@@ -44,6 +44,43 @@ pub struct RevocationAttempt {
 }
 
 impl AccountFloors {
+    /// Supervise durable notification retries until shutdown. Supply all
+    /// current local issuers. Confirmed destinations drop out of the journal.
+    /// Queue acceptance does not attest actual session closure. The observer
+    /// must be nonblocking and keep failed account IDs private.
+    ///
+    /// # Errors
+    /// Rejects invalid timing or paging. Store and per-target failures are
+    /// reported and retried without lowering the shared generation.
+    pub async fn run_revocation_retries(
+        &self,
+        worlds: &[World],
+        bus: &dyn SessionControlTransport,
+        policy: crate::maintenance::SweepPolicy,
+        stop: crate::maintenance::CancellationToken,
+        report: impl FnMut(crate::maintenance::SweepReport) + Send,
+    ) -> io::Result<()> {
+        policy
+            .run(
+                &stop,
+                |after, limit| self.pending_revocations(after, limit),
+                |account| async move {
+                    if let Some(attempt) = self.retry_revocation(account, worlds, bus).await?
+                        && let Some(kind) = attempt
+                            .world_failures
+                            .first()
+                            .map(|x| x.1)
+                            .or_else(|| attempt.gateway_failures.first().map(|x| x.1))
+                    {
+                        return Err(kind.into());
+                    }
+                    Ok(crate::maintenance::Outcome::Complete)
+                },
+                report,
+            )
+            .await
+    }
+
     /// Record a revocation, raise the shared floor and notify current issuers
     /// and gateway queues. A new request merges unresolved targets and never
     /// reduces the minimum. Use one protected non-evicting store for the group.
