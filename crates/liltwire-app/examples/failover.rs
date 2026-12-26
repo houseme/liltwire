@@ -7,7 +7,7 @@ use liltwire_app::{
         CancellationToken, Coordinator, Limits, OpenMode, Owner, TakeoverController, TakeoverPolicy,
     },
     recovery::RoomArchive,
-    storage::Database,
+    storage::{Database, PoolConfig},
 };
 use sqlx::PgPool;
 use std::{
@@ -179,7 +179,26 @@ async fn main() -> io::Result<()> {
         let pool = PgPool::connect(&url)
             .await
             .map_err(|_| ErrorKind::NotConnected)?;
-        let db = Database::postgres(&url, &scope, Default::default()).await?;
+        // Only A may provision an empty database. Even CREATE TABLE IF NOT
+        // EXISTS can race another uncommitted CREATE in PostgreSQL's catalog.
+        if mode.is_none() {
+            while !sqlx::query_scalar::<_, bool>("SELECT to_regclass('liltwire_kv') IS NOT NULL")
+                .fetch_one(&pool)
+                .await
+                .map_err(|_| ErrorKind::NotConnected)?
+            {
+                sleep(POLL).await;
+            }
+        }
+        let db = Database::postgres(
+            &url,
+            &scope,
+            PoolConfig {
+                create_table: mode.is_some(),
+                ..Default::default()
+            },
+        )
+        .await?;
         match mode {
             Some(mode) => primary(pool, db, &scope, mode).await,
             None => standby(pool, db, &scope).await,
