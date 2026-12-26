@@ -9,6 +9,7 @@ publish = false
 
 [features]
 commerce = ["providers","mailbox","eventbus"]
+statements = ["commerce", "dep:csv", "dep:encoding_rs", "dep:jiff"]
 social = ["moderation","matchmaking"]
 tellus = ["liltwire-actor/tellus"]
 profile = ["dep:liltwire-profile"]
@@ -53,6 +54,9 @@ fjall = ["dep:liltwire-storage", "liltwire-storage/fjall", "liltwire-providers/f
 sqlite = ["liltwire-providers/sqlite"]
 
 [dependencies]
+csv = { workspace = true, optional = true }
+encoding_rs = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
 blake3.workspace = true
 liltwire-actor.workspace = true
 async-trait = { workspace = true, optional = true }

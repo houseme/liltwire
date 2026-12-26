@@ -929,8 +929,10 @@ mod reversals {
 #[cfg(feature = "ops")]
 mod disputes {
     use super::*;
+    #[cfg(feature = "fjall")]
+    use liltwire_app::commerce::Settlement;
     use liltwire_app::{
-        commerce::{DisputeOutcome, Settlement},
+        commerce::DisputeOutcome,
         ops::{OperatorIdentity, Permission},
     };
     fn admin(id: u64) -> OperatorIdentity {

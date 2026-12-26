@@ -142,6 +142,25 @@ pub struct ReversalCase {
 }
 
 impl ReversalCase {
+    fn debit_request(&self, order: &super::Order) -> io::Result<Request> {
+        let (_, units) = self.kind.amounts(order)?;
+        let id = self.case_id();
+        Ok(Request {
+            player: order.purchase.player,
+            asset: AssetKind::Currency(order.currency),
+            action: Action::Debit,
+            amount: units,
+            request_id: format!("shop:reversal:{id}"),
+            reason: match self.kind {
+                ReversalKind::Refund => "refund",
+                ReversalKind::PartialRefund { .. } => "partial_refund",
+                ReversalKind::AmountRefund { .. } => "amount_refund",
+                ReversalKind::Chargeback => "chargeback",
+            }
+            .into(),
+        })
+    }
+
     // A delivery can finish between reading the order and updating the case shard.
     fn compatible_credit(&self, other: &Self) -> bool {
         self.credit == other.credit
@@ -169,6 +188,43 @@ fn key(id: u64) -> String {
 }
 
 impl Shop {
+    #[cfg(feature = "statements")]
+    pub(super) async fn refund_receipt(
+        &self,
+        order: &super::Order,
+        reference: &str,
+        amount: i64,
+        credit: Settlement,
+        bank: &dyn Economy,
+    ) -> io::Result<bool> {
+        let digest = blake3::hash(
+            &postcard::to_allocvec(&(&order.purchase.provider, reference))
+                .map_err(io::Error::other)?,
+        );
+        let cases = self.0.read::<Cases>(&key(order.purchase.order)).await?;
+        let Some((&id, case)) = cases.iter().find(|(_, case)| {
+            case.order == order.purchase.order && case.reference == *digest.as_bytes()
+        }) else {
+            return Ok(false);
+        };
+        if case.case_id() != id
+            || case.kind == ReversalKind::Chargeback
+            || case.kind.amounts(order)?.0.minor_units != amount
+        {
+            return Ok(false);
+        }
+        match case.state {
+            ReversalState::NoDelivery => Ok(credit == Settlement::Withheld),
+            ReversalState::Recovered(op)
+                if credit == Settlement::Confirmed(case.credit) && case.review.is_some() =>
+            {
+                let debit = case.debit_request(order)?;
+                Ok(bank.lookup_request(&debit).await? == Some((op, TransferState::Committed)))
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Open a case against a fulfilled order, including an archived one. The
     /// provider reference is permanently bound before recording the case.
     /// This legacy entry point only accepts the original order-keyed variants.
@@ -559,21 +615,7 @@ impl Shop {
         if Self::check_credit(&order, bank).await? != Settlement::Confirmed(case.credit) {
             return Err(InvalidData.into());
         }
-        let (_, units) = case.kind.amounts(&order)?;
-        let debit = Request {
-            player: order.purchase.player,
-            asset: AssetKind::Currency(order.currency),
-            action: Action::Debit,
-            amount: units,
-            request_id: format!("shop:reversal:{id}"),
-            reason: match case.kind {
-                ReversalKind::Refund => "refund",
-                ReversalKind::PartialRefund { .. } => "partial_refund",
-                ReversalKind::AmountRefund { .. } => "amount_refund",
-                ReversalKind::Chargeback => "chargeback",
-            }
-            .into(),
-        };
+        let debit = case.debit_request(&order)?;
         let result = match bank
             .debit(
                 debit.player,
