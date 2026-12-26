@@ -48,6 +48,15 @@ cargo +stable run --locked -p liltwire-cli -- protocol release \
 
 查看 `liltwire_capacity_sample_available` 和 `liltwire_capacity_sample_age_ms` 后，再看 `liltwire_directory_minimum_lease_ms`、`liltwire_outbox_oldest_ms`、`liltwire_outbox_dead` 和 `liltwire_view_full_ratio`。指标中的租约为采样值，告警判断会扣除样本年龄。告警由宿主调用 `alerts` 获取，不会自动发送通知或停服。可通过 `readiness_probe` 接入快速本地判断。避免在探针内查询远端依赖或使用账号、订单、消息正文作为指标标签。
 
+### 投递容量告警
+
+启用 `eventbus`。后台任务定期调用配过 `with_alerts` 的句柄上的 `publish_alerts(&store, &bus, "realm.1", now).await`。时间为可信 Unix 秒。每个监控范围使用一个串行生产者，名称为 1–96 个 ASCII 字母、数字、点、短横线或下划线。即使没有新样本也要轮询，才能识别过期和租约倒计时。不要在 HTTP 抓取回调中调用。
+
+1. 发布状态存入独立、不可淘汰的 Store。使用 [OutboxBus](../../crates/liltwire-eventbus/src/outbox_bus.rs) 和独立持久队列，避免告警本身影响被监控的业务积压。初始健康和未变化的样本不发事件。
+2. 消费 `capacity.alerts` 版本 1，用 `event.read::<CapacityNotice>()` 读取 `active`。它是完整的当前告警集合，空集合表示恢复。Missing 或 Stale 表示数据不可用，不能把之前的业务告警视为已恢复。不得把账号、订单号或正文放入生产者名称。
+3. 发布前先保存事件。队列满、应答丢失或任务取消时，按原存储、生产者和队列重试。每次最多先补发一个待确认事件，再发一次当前变化。事件可能重复，接收方按 UUID 去重、按序号处理。积压期间未被轮询到的中间变化不会补录。
+4. 通过 [Subscription](../../crates/liltwire-eventbus/src/dispatch.rs) 将事件交给宿主通知适配器。成功入队只表示发布被接受。上线前单独验证值班渠道实际接收、重复抑制、恢复通知和失败重试。
+
 ## 4. 事故处理顺序
 
 进行中的赛季扩容中断时，先调用 `League::partitions`，核对当前分区数与待完成目标。若仍有目标，按源分区数打开，重试同一 `expand`。迁移期间可继续查榜，计分和结算需要暂停。切换后各副本重新打开新布局，按原到达时间和修订顺序补交未确认成绩，再结算。遇到目标键冲突时先核对存储，禁止删除冻结源分区。详见[进行中赛季扩分区](../../crates/liltwire-leaderboard/README.zh-CN.md#进行中赛季扩分区)。
@@ -78,12 +87,21 @@ cargo +stable run --locked -p liltwire-cli -- protocol release \
 
 关闭的操作返回 `Unsupported`。移除好友、退出组、屏蔽和举报仍可用。聊天开启时历史消息按原接收范围和当前屏蔽规则展示。复核接口只向授权人员开放。
 
+### 聊天留存与举报归档
+
+仅向授权后台开放以下接口。按区服使用可信时间与保留策略。到期清理和证据归档是两个操作。
+
+1. `prune_messages(before)` 删除时间严格早于截止秒的历史消息，保留边界消息、举报证据、发送序号和限流状态。该操作只处理本次可见记录，需周期执行。先确认申诉窗口，删除后不能再对该消息新建举报。
+2. 使用 `archivable_reports(after, limit)` 从 0 开始分页，单页 1–64 项。只返回已复核且原消息已退出历史的案例。每轮重新从 0 扫描，避免遗漏延后复核的低编号案例。
+3. 调用 `archive_report(case, operator, at)`。先保留证据、复核结果和首次归档人，再写举报人与消息号的去重绑定，最后移除活跃记录并释放 512 个名额之一。中断时沿用原案例重试。冲突时保留现场核对，禁止覆盖证据。
+4. `reports` 只查活跃记录，`archived_report(case)` 读取已完成归档。活动记录、证据和绑定必须一致备份。归档仍保留原文，不等同于匿名化或删除。证据保管期限和到期处置由宿主决定。
+
 ## 6. 复验与交接
 
 ```sh
 cargo +stable test --locked -p liltwire-app --features adapters,profile,fjall --test tls
 cargo +stable test --locked -p liltwire-app --features adapters,fjall --test rollout_store
-cargo +stable test --locked -p liltwire-app --features adapters --test framework capacity_
+cargo +stable test --locked -p liltwire-app --features eventbus,fjall --test framework capacity_
 cargo +stable test --locked -p liltwire-app --features progression,leaderboard,scheduler,fjall --test settlement partitioned_awards
 cargo +stable test --locked -p liltwire-app --features social,fjall --test social
 cargo +stable test --locked -p liltwire-app --features commerce,ops,fjall --test checkout --test commerce --test crash_recovery

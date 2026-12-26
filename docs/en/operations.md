@@ -48,6 +48,15 @@ For the [clock test](../../crates/liltwire-app/tests/framework.rs), use stale_af
 
 Check `liltwire_capacity_sample_available` and `liltwire_capacity_sample_age_ms` before `liltwire_directory_minimum_lease_ms`, `liltwire_outbox_oldest_ms`, `liltwire_outbox_dead` and `liltwire_view_full_ratio`. The exported lease reflects capture time. The alert deducts elapsed time. Call `alerts` to evaluate local conditions. The host owns notifications and readiness decisions. Keep `readiness_probe` fast and local. Exclude accounts, orders and message contents from metric labels.
 
+### Deliver capacity alerts
+
+Enable `eventbus`. Periodically call `publish_alerts(&store, &bus, "realm.1", now).await` on a handle configured with `with_alerts`. Supply trusted Unix seconds. Use one serial producer per scope and 1–96 ASCII letters, digits, dots, hyphens or underscores in its name. Poll even without new samples to detect staleness and lease countdowns. Keep publishing outside HTTP scrape callbacks.
+
+1. Persist publication state in a dedicated non-evicting Store. Use [OutboxBus](../../crates/liltwire-eventbus/src/outbox_bus.rs) with a separate durable queue so alerts do not inflate the monitored backlog. Healthy initial samples and unchanged states are silent.
+2. Decode topic `capacity.alerts` version 1 using `event.read::<CapacityNotice>()`. The complete set is in `active`. An empty set signals recovery. Missing or Stale means unknown health. Keep prior business incidents open until a fresh sample arrives. Keep identifiers and message content out of producer names.
+3. The publisher saves the event before enqueueing. On saturation, a lost reply or cancellation, retry with the same store, producer and destination. Each call can replay one pending event and publish one current change. Deduplicate by UUID and apply in sequence order. Intermediate changes between polls are not recorded.
+4. Use a [Subscription](../../crates/liltwire-eventbus/src/dispatch.rs) to route events to a host notification adapter. Successful publication confirms queue acceptance. Verify actual delivery, deduplication, recovery and retry behavior with the target on-call service before rollout.
+
 ## 4. Recovery order
 
 For interrupted expansion use `League::partitions` to check the source count and pending target. Reopen the source and retry the same `expand` if pending. Rankings remain available while writes and settlement pause. After publication refresh replicas and replay unacknowledged scores in revision order with original arrival times before settlement. Investigate conflicting keys and preserve frozen source partitions. See [expanding an open season](../../crates/liltwire-leaderboard/README.md#expanding-an-open-season).
@@ -78,12 +87,21 @@ Enable the Cargo feature `social`. Construct [Social](../../crates/liltwire-app/
 
 Disabled operations return `Unsupported`. Removing friends, leaving groups, blocking and reporting remain available. When chat is enabled, history uses the original audience and current blocks. Restrict review to authorized staff.
 
+### Chat retention and report archival
+
+Restrict these operations to authorized staff. Select a trusted cutoff and retention policy for each realm. Expiry and evidence archival are separate operations.
+
+1. `prune_messages(before)` removes messages strictly older than the cutoff in Unix seconds. Keep boundary messages, evidence, sequence watermarks and rate limits. Sweep periodically. Respect the reporting window because removed messages cannot receive new reports.
+2. Page through `archivable_reports(after, limit)` from zero, with 1–64 entries per page. Only reviewed cases whose messages have left history qualify. Begin each sweep at zero to catch later decisions on lower IDs.
+3. Call `archive_report(case, operator, at)`. Evidence, decision and first attribution precede the reporter/message binding. Removal from the live record releases one of 512 slots. Retry interrupted work with the original ID. Investigate conflicts without overwriting evidence.
+4. Use `reports` for live entries and `archived_report(case)` for completed copies. Back up active records, evidence and bindings together. Archival retains message content. The host sets evidence retention and disposal policies.
+
 ## 6. Verification and handoff
 
 ```sh
 cargo +stable test --locked -p liltwire-app --features adapters,profile,fjall --test tls
 cargo +stable test --locked -p liltwire-app --features adapters,fjall --test rollout_store
-cargo +stable test --locked -p liltwire-app --features adapters --test framework capacity_
+cargo +stable test --locked -p liltwire-app --features eventbus,fjall --test framework capacity_
 cargo +stable test --locked -p liltwire-app --features progression,leaderboard,scheduler,fjall --test settlement partitioned_awards
 cargo +stable test --locked -p liltwire-app --features social,fjall --test social
 cargo +stable test --locked -p liltwire-app --features commerce,ops,fjall --test checkout --test commerce --test crash_recovery

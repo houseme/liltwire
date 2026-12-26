@@ -2,9 +2,9 @@
 
 [项目首页](README.zh-CN.md) · [实现与接入](docs/zh/README.md) · [贡献与验证](docs/zh/contributing.md)
 
-本次核查基于 `0.1.0-beta.1`、`9c48c7b` 及本轮争议处理与发货拦截改动。按 Cargo 元数据，27 个库或服务包和 1 个 CLI 共包含 101 个集成测试目标、56 个示例目标。测试目标和实际执行的用例数分开统计。
+本次核查基于 `0.1.0-beta.1`、`aabbbd7` 及本轮社交归档和容量告警提交 `96da073`、`cea33ca`。按 Cargo 元数据，27 个库或服务包和 1 个 CLI 共包含 101 个集成测试目标、56 个示例目标。测试目标和实际执行的用例数分开统计。
 
-**尚未全部验收。** 按[原验收条件](#3-实施结果与验收边界)逐项核对，M1–M4 已有完整的本地验证，R1–R6、灰度和 P2 都有可运行实现。本轮补充发货前争议暂停、双人裁决、永久拦截与未发货退款核对。跨主机故障、真实支付和实机容量仍需在目标环境验收。
+**尚未全部验收。** 按[原验收条件](#3-实施结果与验收边界)逐项核对，M1–M4 已有完整的本地验证，R1–R6、灰度和 P2 都有可运行实现。本轮补充聊天留存清理、已复核举报归档及容量告警事件投递。跨主机故障、真实支付和实机容量仍需在目标环境验收。
 
 ### 本次逐项核查
 
@@ -17,8 +17,8 @@
 | 灰度 | 双人审批、历史记录、版本条件更新、错误率回滚和逐实例确认已有测试 | 在真实审批系统和多主机环境验证隔离、恢复时间和数据丢失窗口 |
 | R4 | [只读归档迁移](crates/liltwire-leaderboard/src/league.rs)支持原分区数的整数倍扩分区，最后发布清单。验证并发重试、冲突拒绝、损坏检测与[独立 Fjall 重开](crates/liltwire-app/tests/settlement.rs) | [进行中赛季](crates/liltwire-leaderboard/README.zh-CN.md#进行中赛季扩分区)可扩容，迁移时计分与结算暂停。需实测目标规模下的暂停窗口和结算耗时 |
 | R5 | 当前生成器和[历史生成器样本](crates/liltwire-protocol/tests/fixtures/f222a39)均已验证。[基线 CI](https://github.com/houseme/liltwire/actions/runs/51709962167) 成功，下载的 release-proof.toml 与本地记录逐字节一致 | 补历史发行客户端、移动浏览器和实机弱网测试 |
-| R6 | [容量告警](crates/liltwire-app/src/capacity.rs)可通过 with_alerts 在 /metrics 导出五类状态，过期样本会抑制旧告警 | 接入目标环境通知，按[固定负载](#5-容量实测与后续工作)复测吞吐和尾延迟 |
-| P2 | 在原有 `social`、`commerce` 基础上补充 [`SocialFeatures`](crates/liltwire-app/src/social.rs)，可单独关闭好友、队伍、公会和聊天。停用后仍可退出、屏蔽、举报和复核 | 宿主需同步同一区服的策略并明确内容留存、投诉与审计流程 |
+| R6 | [容量告警](crates/liltwire-app/src/capacity.rs)支持五类指标和[告警变化投递](docs/zh/operations.md#投递容量告警)，失败后用原 UUID 和序号补发 | 实测目标值班渠道接收和恢复通知，按[固定负载](#5-容量实测与后续工作)复测吞吐和尾延迟 |
+| P2 | 在原有 `social`、`commerce` 基础上补充 [`SocialFeatures`](crates/liltwire-app/src/social.rs)，可单独关闭好友、队伍、公会和聊天。停用后仍可退出、屏蔽、举报和复核。已支持[按时间清理聊天及归档举报](docs/zh/operations.md#聊天留存与举报归档) | 同步同一区服策略、制定证据到期处置方案、验证大区服吞吐 |
 
 ### TLS 接入路径
 
@@ -137,6 +137,18 @@ git diff --check
 外部数据库按[存储](crates/liltwire-storage/README.zh-CN.md)、[适配器](crates/liltwire-adapters/README.zh-CN.md)及[服务提供方](crates/liltwire-providers/README.zh-CN.md)的说明使用独立一次性实例。区分本机回环、外部后端、跨主机故障和真实客户端结果。任何一组通过都不能替代其他组。
 
 ### 本次复核与新增验证
+
+[基线远程 CI](https://github.com/houseme/liltwire/actions/runs/51850716629) 已通过，覆盖 `aabbbd7`。在该基线加本轮两个功能提交的独立副本中，全特性测试 637 项通过、0 失败、52 项默认忽略。格式、严格 Clippy 和严格 Rustdoc 通过。未重跑外部数据库专项或实际通知服务。
+
+- P2 [社交测试](crates/liltwire-app/tests/social.rs)填满 512 个举报名额后，验证仅已复核且消息已退出历史的记录可归档。通过 Fjall 重开、冲突中断、并发重试、跨区服隔离和去重绑定损坏检查。清理聊天不会删除留存的举报证据。
+- R6 [容量测试](crates/liltwire-app/tests/framework.rs)覆盖初始健康静默、告警变化、采样过期、队列满、应答丢失与重开后重放。发布成功代表事件总线已接收。宿主仍需配置通知接收方和去重策略。
+
+```sh
+cargo +stable test --locked -p liltwire-app --features social,fjall --test social
+cargo +stable test --locked -p liltwire-app --features eventbus,fjall --test framework capacity_
+```
+
+### 发货争议与拦截验收（1c2f621）
 
 本地全特性回归 632 项通过、0 项失败、52 项默认忽略。另行运行 PostgreSQL 17、MySQL 8.4 的 2 项支付测试，其他 50 项忽略用例本轮未跑。已通过格式、严格 Clippy、严格 Rustdoc 与 Git 差异检查。本轮使用离线渠道验证器和本机隔离数据库，未接入真实支付渠道或运行远程 CI。
 
