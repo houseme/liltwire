@@ -33,6 +33,12 @@ pub use directory::journal::{DirectoryStats, OpenMode};
 pub mod realm;
 mod snapshot;
 pub use snapshot::DirectorySnapshot;
+#[cfg(feature = "postgres")]
+mod takeover;
+#[cfg(feature = "postgres")]
+pub use takeover::{TakeoverController, TakeoverPolicy, TakeoverState};
+#[cfg(feature = "postgres")]
+pub use tokio_util::sync::CancellationToken;
 pub mod transfer;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -249,6 +255,8 @@ impl Coordinator {
     }
 
     fn lock(&self) -> io::Result<MutexGuard<'_, directory::Directory>> {
+        #[cfg(feature = "postgres")]
+        self.check_retired()?;
         self.0
             .lock()
             .map_err(|_| io::Error::other("directory poisoned"))
@@ -279,6 +287,24 @@ impl Coordinator {
     }
 
     async fn run_filtered(
+        &self,
+        stream: TcpSession,
+        expected: Option<u64>,
+        allow: impl Fn(&Request) -> bool,
+    ) -> io::Result<()> {
+        let run = self.serve_link(stream, expected, allow);
+        #[cfg(feature = "postgres")]
+        if let Backend::Postgres(a) = &self.1 {
+            return tokio::select! {
+                biased;
+                () = a.retired.cancelled() => Err(ErrorKind::NotConnected.into()),
+                result = run => result,
+            };
+        }
+        run.await
+    }
+
+    async fn serve_link(
         &self,
         mut stream: TcpSession,
         expected: Option<u64>,

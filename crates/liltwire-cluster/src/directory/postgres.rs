@@ -24,6 +24,19 @@ pub(crate) struct Authority {
     // Serialize requests across the database await without blocking a Tokio
     // worker or holding the synchronous directory lock during network I/O.
     pub(super) gate: Mutex<()>,
+    pub(crate) retired: crate::CancellationToken,
+}
+
+pub(crate) fn validate(name: &str, ttl: Duration) -> io::Result<()> {
+    if !(1..=128).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || !(Duration::from_secs(1)..=Duration::from_secs(3600)).contains(&ttl)
+    {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(())
 }
 
 fn sql_error(_: sqlx::Error) -> io::Error {
@@ -107,16 +120,9 @@ impl Coordinator {
         realm: u32,
         mode: OpenMode,
         ttl: Duration,
-        validate: impl FnOnce(&Self) -> io::Result<()>,
+        validate_roster: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
-        if !(1..=128).contains(&name.len())
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            || !(Duration::from_secs(1)..=Duration::from_secs(3600)).contains(&ttl)
-        {
-            return Err(ErrorKind::InvalidInput.into());
-        }
+        validate(name, ttl)?;
         let ttl_ms = ttl.as_millis() as i64;
         let term = timeout(RPC_TIMEOUT, async {
             let mut tx = pool.begin().await.map_err(sql_error)?;
@@ -186,7 +192,7 @@ impl Coordinator {
                         d.revision = revision as u64;
                         d.restore_rooms(state, floor)?;
                     }
-                    validate(&self)?;
+                    validate_roster(&self)?;
                     term
                 }
             };
@@ -201,15 +207,38 @@ impl Coordinator {
             term,
             ttl_ms,
             gate: Mutex::new(()),
+            retired: crate::CancellationToken::new(),
         }));
         Ok(self)
     }
 
-    pub(super) fn authority(&self) -> Option<&Authority> {
+    pub(crate) fn authority(&self) -> Option<&Authority> {
         match &self.1 {
             crate::Backend::Postgres(a) => Some(a),
             _ => None,
         }
+    }
+
+    pub(crate) fn check_retired(&self) -> io::Result<()> {
+        if self.authority().is_some_and(|a| a.retired.is_cancelled()) {
+            return Err(ErrorKind::NotConnected.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn finish_recovery(&self, previous: &[crate::Owner]) -> io::Result<u64> {
+        let authority = self.authority().ok_or(ErrorKind::Unsupported)?;
+        let _gate = authority.gate.lock().await;
+        let mut d = self.lock()?;
+        d.expire(Instant::now());
+        for owner in previous {
+            let room = d.active(owner.room).map_err(|_| ErrorKind::InvalidData)?;
+            if room.owner.epoch <= owner.epoch {
+                return Err(ErrorKind::InvalidData.into());
+            }
+        }
+        d.recovering = false;
+        Ok(d.revision)
     }
 
     /// The acquired term, for diagnostics only. It does not establish liveness.
@@ -221,6 +250,7 @@ impl Coordinator {
     pub async fn renew_leadership(&self) -> io::Result<()> {
         let authority = self.authority().ok_or(ErrorKind::Unsupported)?;
         let _guard = authority.gate.lock().await;
+        let retire = authority.retired.clone().drop_guard();
         let revision = {
             let mut d = self.lock()?;
             let revision = d.live_revision()?;
@@ -236,6 +266,7 @@ impl Coordinator {
             return Err(ErrorKind::NotConnected.into());
         }
         self.lock()?.sealed = false;
+        retire.disarm();
         Ok(())
     }
 
@@ -269,11 +300,26 @@ impl Authority {
         request: Request,
     ) -> io::Result<Result<Reply, Failure>> {
         let _guard = self.gate.lock().await;
+        let retire = self.retired.clone().drop_guard();
         let (revision, reply, head) = {
             let mut d = coordinator.lock()?;
             let durable = !matches!(request.change(), Change::Volatile);
             let revision = d.live_revision()?;
-            let result = d.apply(expected, lease, deadline, request);
+            // Until recovery is complete, do not allow even a registered
+            // node to advertise ownership, mutate room data or delete mail.
+            let result = if d.recovering
+                && !matches!(
+                    request,
+                    Request::Register(..)
+                        | Request::Heartbeat
+                        | Request::Inspect(_)
+                        | Request::Recover(_)
+                        | Request::ReadValue(_)
+                ) {
+                Err(Failure::Busy)
+            } else {
+                d.apply(expected, lease, deadline, request)
+            };
             // Seal before any fallible encoding or SQL await. Cancellation or
             // ambiguous publication fences all clones until a fresh open.
             d.sealed = true;
@@ -288,6 +334,7 @@ impl Authority {
         let mut d = coordinator.lock()?;
         d.revision = next as u64;
         d.sealed = false;
+        retire.disarm();
         Ok(reply)
     }
 

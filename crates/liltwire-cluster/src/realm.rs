@@ -83,7 +83,7 @@ type Roster = BTreeMap<u32, WorldNode>;
 pub struct Realm {
     id: u32,
     nodes: Arc<Roster>,
-    directory: Coordinator,
+    pub(crate) directory: Coordinator,
 }
 
 impl Realm {

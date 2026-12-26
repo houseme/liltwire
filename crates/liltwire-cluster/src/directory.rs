@@ -59,7 +59,9 @@ struct Reservation {
 pub(super) struct Directory {
     limits: Limits,
     sealed: bool,
-    revision: u64,
+    #[cfg(feature = "postgres")]
+    pub(super) recovering: bool,
+    pub(super) revision: u64,
     overlay: Option<journal::Overlay>,
     rejected: u64,
     epoch: u64,
@@ -79,6 +81,8 @@ impl Directory {
         Self {
             limits,
             sealed: false,
+            #[cfg(feature = "postgres")]
+            recovering: false,
             revision: 0,
             overlay: None,
             rejected: 0,

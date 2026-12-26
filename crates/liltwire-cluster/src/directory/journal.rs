@@ -354,6 +354,8 @@ impl Coordinator {
     /// after sealing.
     pub fn stats(&self) -> io::Result<DirectoryStats> {
         #[cfg(feature = "postgres")]
+        self.check_retired()?;
+        #[cfg(feature = "postgres")]
         let _guard = self
             .authority()
             .map(|a| a.gate.try_lock())
