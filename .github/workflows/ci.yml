@@ -3,6 +3,7 @@ name: Rust CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -57,13 +58,20 @@ jobs:
           cargo +stable test --locked -p liltwire-matchmaking --features fjall
       - name: Check all features and targets
         run: cargo +stable clippy --locked --workspace --all-features --all-targets -- -D warnings
-      - name: Test all features
-        run: cargo +stable test --locked --workspace --all-features
+      - name: Run system regression
+        run: |
+          set -euo pipefail
+          cargo +stable regression | tee "$RUNNER_TEMP/regression.log"
+          awk '/^test result: ok\./ { passed += $4; ignored += $8 }
+               END {
+                 if (!passed) exit 1
+                 printf "All-feature suite only — %d passed, %d ignored\n\n", passed, ignored
+               }' "$RUNNER_TEMP/regression.log" >> "$GITHUB_STEP_SUMMARY"
       - name: Smoke test paced players and reconnects
         run: |
           set -euo pipefail
-          cargo +stable run --locked -p liltwire-app --example simulation -- local 10 10 | tee target/simulation.log
-          grep '^players=10 .*resumed=10 .*failures=0 ' target/simulation.log >> "$GITHUB_STEP_SUMMARY"
+          cargo +stable simulate local 10 10 | tee target/simulation.log
+          grep -E '^players=10 .*resumed=10 replies=[1-9][0-9]* failures=0 ' target/simulation.log >> "$GITHUB_STEP_SUMMARY"
       - name: Rehearse PostgreSQL takeover, order recovery and revocation
         run: |
           set -euo pipefail

@@ -1,0 +1,3 @@
+[alias]
+regression = ["test", "--locked", "--workspace", "--all-features", "--no-fail-fast"]
+simulate = ["run", "--locked", "-p", "liltwire-app", "--example", "simulation", "--"]
