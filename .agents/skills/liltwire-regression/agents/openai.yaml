@@ -1,0 +1,6 @@
+interface:
+  display_name: "Liltwire 系统回归"
+  short_description: "按功能、重构和发布范围执行系统回归，复核模拟结果及未验收项"
+  default_prompt: "使用 $liltwire-regression 检查当前 Liltwire 改动，执行相关专项、全特性回归与重连模拟，汇总通过项和待验收项。"
+policy:
+  allow_implicit_invocation: true
