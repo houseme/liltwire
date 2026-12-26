@@ -342,3 +342,61 @@ async fn reconnect_refuses_scope_generation_or_watermark_regressions() -> io::Re
     }
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn mobile_background_resume_or_relogin_at_the_grace_boundary() -> io::Result<()> {
+    for gap in [5, 29, 31, 120] {
+        let w = world(1)?;
+        let mut player = w
+            .local_client(w.issue_login(identity(1), 0)?.as_bytes())
+            .await?;
+        assert_eq!(player.call::<Notify>(1).await?, 1);
+        let old = player.generation();
+        let ticket = player.disconnect();
+        while w.stats().online != 0 {
+            tokio::task::yield_now().await;
+        }
+        advance(Duration::from_secs(gap)).await;
+        let resumed = Client::resume(w.local_stream()?, ticket).await;
+        let mut next = if gap < 30 {
+            let c = resumed?;
+            assert!(c.generation() > old);
+            c
+        } else {
+            assert!(resumed.is_err());
+            w.local_client(w.issue_login(identity(1), 1)?.as_bytes())
+                .await?
+        };
+        assert_eq!(next.call::<Notify>(1).await?, 2);
+        next.logout().await?;
+        w.stop().await?;
+    }
+    Ok(())
+}
+
+// Exercise expiration and generation changes across three simulated days.
+// Virtual time validates protocol clocks, not wall-clock resource usage.
+#[tokio::test(start_paused = true)]
+async fn simulated_three_days_renew_and_resume_without_losing_the_watermark() -> io::Result<()> {
+    let w = World::ticketed(7, TicketPolicy::default())
+        .idle_timeout(Duration::from_secs(1200))
+        .mount(Notify)?
+        .build(1, GRACE)?;
+    let mut player = w
+        .local_client(w.issue_login(identity(1), 0)?.as_bytes())
+        .await?;
+    for quarter in 1..=72 * 4 {
+        advance(Duration::from_secs(900)).await;
+        player.renew_ticket().await?;
+        if quarter % 4 == 0 {
+            let old = player.generation();
+            player = Client::resume(w.local_stream()?, player.disconnect()).await?;
+            assert!(player.generation() > old);
+        }
+        assert_eq!(player.call::<Notify>(1).await?, quarter);
+        assert_eq!(player.next_event().await?.decode::<Notice>().unwrap().0, 1);
+        assert_eq!(w.stats().online, 1);
+    }
+    player.logout().await?;
+    w.stop().await
+}

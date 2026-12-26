@@ -90,7 +90,17 @@ async fn exercise_browser(frozen: Option<&str>) -> io::Result<()> {
     assert!(compiled.success());
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let ws = TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}", http.local_addr()?);
+    let android = std::env::var("LILTWIRE_ANDROID_EMULATOR").ok();
+    let ios = std::env::var("LILTWIRE_IOS_SIMULATOR").ok();
+    if android.is_some() && ios.is_some() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let host = if android.is_some() {
+        "10.0.2.2"
+    } else {
+        "127.0.0.1"
+    };
+    let url = format!("http://{host}:{}", http.local_addr()?.port());
     let world = World::builder(42, |bytes| {
         if bytes != b"demo" {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -106,7 +116,7 @@ async fn exercise_browser(frozen: Option<&str>) -> io::Result<()> {
     let page = format!(
         r#"<!doctype html><meta charset="utf-8"><script type="module">
 {js}
-const endpoint="ws://{}/";
+const endpoint="ws://{host}:{}/";
 const exercise=(previous)=>new Promise((resolve,reject)=>{{
     const socket=new WebSocket(endpoint);
     socket.binaryType="arraybuffer";
@@ -136,7 +146,7 @@ const exercise=(previous)=>new Promise((resolve,reject)=>{{
 try {{await exercise(await exercise(null)); await fetch("/pass");}}
 catch (_) {{await fetch("/fail");}}
 </script>"#,
-        ws.local_addr()?
+        ws.local_addr()?.port()
     );
     let web = async {
         loop {
@@ -191,35 +201,73 @@ catch (_) {{await fetch("/fail");}}
         }
         io::Result::Ok(())
     };
-    let chrome = std::env::var_os("LILTWIRE_CHROME").unwrap_or_else(|| {
-        if cfg!(target_os = "macos") {
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into()
-        } else {
-            "google-chrome".into()
+    // Explicit device IDs keep the opt-in test away from unrelated devices.
+    let mut browser = if let Some(device) = ios {
+        let status = tokio::process::Command::new("xcrun")
+            .args(["simctl", "openurl", &device, &url])
+            .status()
+            .await?;
+        if !status.success() {
+            return Err(io::Error::other("simctl openurl failed"));
         }
-    });
-    let mut browser = tokio::process::Command::new(chrome)
-        .kill_on_drop(true)
-        .args([
-            "--headless",
-            "--no-first-run",
-            "--disable-background-networking",
-            "--no-default-browser-check",
-            "--disable-gpu",
-        ])
-        .arg(format!(
-            "--user-data-dir={}",
-            tmp.path().join("browser").display()
-        ))
-        .arg(&url)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let result = timeout(Duration::from_secs(18), async {
+        None
+    } else if let Some(device) = android {
+        if !device.starts_with("emulator-") {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let status = tokio::process::Command::new("adb")
+            .args([
+                "-s",
+                &device,
+                "shell",
+                "am",
+                "start",
+                "-a",
+                "android.intent.action.VIEW",
+                "-d",
+                &url,
+            ])
+            .status()
+            .await?;
+        if !status.success() {
+            return Err(io::Error::other("emulator browser failed"));
+        }
+        None
+    } else {
+        let chrome = std::env::var_os("LILTWIRE_CHROME").unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into()
+            } else {
+                "google-chrome".into()
+            }
+        });
+        Some(
+            tokio::process::Command::new(chrome)
+                .kill_on_drop(true)
+                .args([
+                    "--headless",
+                    "--no-first-run",
+                    "--disable-background-networking",
+                    "--no-default-browser-check",
+                    "--disable-gpu",
+                ])
+                .arg(format!(
+                    "--user-data-dir={}",
+                    tmp.path().join("browser").display()
+                ))
+                .arg(&url)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        )
+    };
+    let result = timeout(Duration::from_secs(30), async {
         tokio::try_join!(web, relay)
     })
     .await;
-    let _ = browser.kill().await;
+    if let Some(browser) = browser.as_mut() {
+        let _ = browser.kill().await;
+    }
     result??;
     world.stop().await
 }

@@ -178,3 +178,74 @@ fn invalid_limits_and_probabilities_are_rejected() {
         assert!(SimulatedLink::<()>::new(config).is_err());
     }
 }
+
+#[test]
+fn mobile_matrix_reorders_encoded_frames_and_converges_after_outage() -> io::Result<()> {
+    use liltwire_game::netcode::{History, Replica};
+    use std::collections::BTreeMap;
+    for (delay, loss, jitter) in [
+        (5, 0., 1),
+        (30, 0.005, 10),
+        (50, 0.01, 15),
+        (100, 0.03, 30),
+        (300, 0.1, 100),
+        (800, 0.3, 300),
+    ] {
+        let mut link = SimulatedLink::<Vec<u8>>::new(NetSimConfig {
+            seed: 17,
+            latency: MS * delay,
+            loss_rate: loss,
+            jitter: MS * jitter,
+            duplicate_rate: 0.05,
+            reorder_rate: 0.1,
+            reorder_delay: MS * 90,
+            ..Default::default()
+        })?;
+        let mut history = History::new(1, 64, 2, 32)?;
+        let mut view = Replica::<u64>::new(1, 2)?;
+        let mut drops = 0;
+        for tick in 1..=600u64 {
+            let now = MS * (tick as u32 * 20);
+            for packet in link.receive(now)? {
+                let prior = view.tick();
+                view.apply(
+                    postcard::from_bytes::<liltwire_game::netcode::Frame<u64>>(&packet).unwrap(),
+                )?;
+                assert!(view.tick() >= prior);
+                if let Some(t) = view.tick() {
+                    assert_eq!(view.state()[&1], t);
+                }
+            }
+            history.record(tick, BTreeMap::from([(1, tick)]))?;
+            // No transmissions for five seconds while the client is suspended.
+            if (201..451).contains(&tick) {
+                continue;
+            }
+            let frame = history.frame(view.tick()).unwrap();
+            if tick == 451 {
+                assert!(frame.base.is_none());
+            }
+            let data = postcard::to_allocvec(&frame).unwrap();
+            match link.send(now, data.len(), data)? {
+                SendOutcome::DroppedByLoss => drops += 1,
+                SendOutcome::DroppedByCapacity => panic!("test queue overflow"),
+                _ => {}
+            }
+        }
+        assert!(view.tick().is_some_and(|t| t >= 451));
+        if loss >= 0.03 {
+            assert!(drops > 0);
+        }
+        // The new route delivers a full resync. Late frames from the old
+        // network must never roll the resumed player back.
+        view.apply(history.frame(None).unwrap())?;
+        for packet in link.receive(Duration::from_secs(20))? {
+            view.apply(postcard::from_bytes(&packet).unwrap())?;
+        }
+        assert_eq!(view.state(), history.at(600, 600).unwrap());
+        println!(
+            "latency_ms={delay} jitter_ms={jitter} loss={loss} dropped={drops} final_tick=600"
+        );
+    }
+    Ok(())
+}
