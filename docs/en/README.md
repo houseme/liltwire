@@ -2,7 +2,7 @@
 
 [中文](../zh/README.md) · [Repository home](../../README.md)
 
-[Developer guide](developer-guide.md) · [Small-instance Spot validation](spot-validation.md)
+[Developer guide](developer-guide.md) · [Small-instance Spot validation](spot-validation.md) · [Simulations and acceptance](simulation.md)
 
 [Gateway TLS and mutual authentication](gateway-tls.md) · [Release checks, alerts and recovery](operations.md)
 
