@@ -1,4 +1,10 @@
 //! A cooperative encounter. Clients request actions. The simulation decides damage.
+//!
+//! Both server modes mount the same commands in one World. Follow [`Inspect`]
+//! for a read from a published snapshot, or [`Hit`] for a change that needs
+//! the room owner's decision. Only the latter waits for a simulation step.
+//! The two development credentials identify players in this process. Restarting
+//! the simulation creates a fresh target and loads the rules from disk.
 use liltwire_app::config::ConfigReader;
 use liltwire_app::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -16,7 +22,10 @@ pub struct Score {
     pub health: u16,
 }
 
-/// Read the last published score without submitting another command.
+/// Read the last published score without queueing an attack.
+///
+/// This does not wait for pending attacks. Use the score returned by [`Hit`]
+/// to display the outcome of that attack.
 pub struct Inspect;
 impl Route for Inspect {
     const ID: u16 = 1;
@@ -26,6 +35,10 @@ impl Route for Inspect {
 }
 
 /// Request one attack. The server decides identity, damage and timing.
+///
+/// All attacks processed in one tick receive the same final [`Score`]. Each
+/// player contributes damage at most once in that tick. A retry in a later
+/// tick counts as a new attack, even if the original reply was lost.
 pub struct Hit;
 impl Route for Hit {
     const ID: u16 = 2;
@@ -34,11 +47,14 @@ impl Route for Hit {
     type Response = Score;
 }
 
+/// The route waits on the receiver. Once queued, this input belongs to the room.
 struct Attack {
     player: u64,
     result: oneshot::Sender<Score>,
 }
 
+/// State owned by the simulation task. Handlers share a room handle, never
+/// a mutable reference to this state.
 struct Encounter {
     score: Score,
     attacks: Vec<Attack>,
@@ -179,6 +195,15 @@ pub fn configure_listeners(mut server: Server) -> io::Result<Server> {
 }
 
 /// Run the room with direct clients or as a World behind the split gateway.
+///
+/// Start in the project directory. `game.toml` and the player keys are read
+/// at startup. The rules poller keeps the last valid revision on reload errors.
+/// A shutdown signal stops the server and the room drains accepted attacks.
+///
+/// # Errors
+///
+/// Invalid startup files, listener errors and unexpected room exit fail the
+/// process. The in-memory score is discarded when the owner exits.
 pub async fn run(monolith: bool) -> io::Result<()> {
     let config = AppConfig::load("game.toml")?;
     let mut rules = ConfigCenter::load("rules.toml", validate).await?;

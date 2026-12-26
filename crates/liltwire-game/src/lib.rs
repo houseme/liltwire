@@ -68,6 +68,11 @@ mod simulation;
 pub use simulation::{FixedStepClock, Recorded, ReplayLog, TickRecord};
 
 /// Application code owns game rules and the meaning of commands and snapshots.
+///
+/// [`Room`] runs these callbacks on one task. For each step it selects a
+/// bounded batch, calls [`Self::apply`] once per input in queue order, then
+/// calls [`Self::tick`] once even for an empty batch. It publishes the result
+/// of [`Self::snapshot`] after the tick returns. Keep blocking I/O off this task.
 pub trait Game: Send + 'static {
     /// Input accepted by the room queue and applied before a simulation step.
     type Command: Send + 'static;
@@ -300,6 +305,17 @@ impl<G: Game> Room<G> {
     }
 
     /// Synchronous admission. Full and Closed return the original command to the caller.
+    ///
+    /// Success transfers the input to the room. It may wait several steps
+    /// behind earlier inputs. To identify the result of this specific command,
+    /// include a reply channel in [`Game::Command`] and complete it when the
+    /// game resolves the input. Dropping the receiver cannot cancel queued work.
+    ///
+    /// # Errors
+    ///
+    /// `Full` means the queue has no space now. `Closed` means this room no
+    /// longer accepts inputs. Retrying against the same closed handle cannot
+    /// make progress.
     pub fn try_send(&self, command: G::Command) -> Result<(), TrySendError<G::Command>> {
         // Hold the read guard through admission so shutdown cannot overtake a
         // producer between the phase check and enqueue.
@@ -310,7 +326,10 @@ impl<G: Game> Room<G> {
         self.commands.try_send(command)
     }
 
-    /// Subscribe from the current tick. Call latest() for an immediate initial view.
+    /// Subscribe from the current tick. Call [`Subscriber::latest`] for an
+    /// immediate view or [`Subscriber::changed`] to wait for a later publication.
+    /// A slow subscriber may skip ticks. A new snapshot can also represent an
+    /// empty tick, so its arrival alone cannot confirm a particular command.
     pub fn subscribe(&self) -> Subscriber<G::Snapshot> {
         let mut cursor = self.snapshots.clone();
         cursor.mark_unchanged();

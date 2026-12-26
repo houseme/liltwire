@@ -6,7 +6,7 @@
 
 [Gateway TLS 与双向认证实战](gateway-tls.md) · [上线检查、告警与故障恢复](operations.md)
 
-[使用框架开发游戏](user-guide.md) · [参与框架开发](contributing.md)
+[快速开发实战指南](quick-development.md) · [使用框架开发游戏](user-guide.md) · [参与框架开发](contributing.md)
 
 两名玩家排队进入同一局，如何让他们看见不同的目标，同时只收到自己的背包数据？本文沿着这条路径说明匹配、连接、房间和跨服归属如何配合。运行命令时请使用仓库根目录和 [Rust stable](../../rust-toolchain.toml)。
 

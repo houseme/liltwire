@@ -2,7 +2,7 @@
 
 [简体中文](../zh/user-guide.md) · [Implementation guide](README.md) · [Contributing](contributing.md)
 
-[Developer guide](developer-guide.md) · [Small-instance Spot validation](spot-validation.md)
+[Add an enrage indicator](quick-development.md) · [Developer guide](developer-guide.md) · [Small-instance Spot validation](spot-validation.md)
 
 [Gateway TLS and mutual authentication](gateway-tls.md) · [Release checks, alerts and recovery](operations.md)
 

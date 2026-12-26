@@ -1,5 +1,36 @@
 //! Revisioned game rules. A single writer validates and publishes complete
 //! snapshots. A reader can pin one revision for an entire tick or request.
+//!
+//! # Keep a batch on one set of rules
+//!
+//! Read [`ConfigReader::current`] once before processing the batch. An update
+//! is visible to the next read without changing the pinned values.
+//!
+//! ```
+//! use liltwire_app::config::{ConfigCenter, Revision};
+//! use std::io;
+//!
+//! # fn main() -> io::Result<()> {
+//! let damage = |revision, values: u16| Revision { revision, values };
+//! let mut rules = ConfigCenter::new(damage(1, 2), |value| {
+//!     if !(1..=100).contains(value) {
+//!         return Err(io::ErrorKind::InvalidInput.into());
+//!     }
+//!     Ok(())
+//! })?;
+//! let reader = rules.subscribe();
+//! let pinned = reader.current();
+//! assert!(rules.publish(damage(2, 5))?);
+//! assert_eq!(pinned.values, 2);
+//! assert_eq!(reader.current().values, 5);
+//!
+//! assert!(!rules.publish(damage(2, 5))?); // Exact retry.
+//! assert!(rules.publish(damage(2, 6)).is_err()); // Conflicting revision.
+//! assert!(rules.publish(damage(3, 0)).is_err()); // Invalid damage.
+//! assert_eq!(*reader.current(), damage(2, 5));
+//! # Ok(())
+//! # }
+//! ```
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{io, path::Path, sync::Arc, time::Duration};
 use tokio::{
@@ -118,6 +149,16 @@ impl<T: DeserializeOwned + PartialEq> ConfigCenter<T> {
 
     /// Drop this future to cancel the poller. A failed read never publishes
     /// defaults or disables future reloads. Publish files by atomic replacement.
+    ///
+    /// The first poll is immediate. The callback receives the new revision
+    /// on publication or an error on each failed reload. An unchanged file
+    /// produces no callback. Missed polls are skipped, so readers may never
+    /// see intermediate files.
+    ///
+    /// # Errors
+    ///
+    /// A zero period or one outside the clock's range fails before polling.
+    /// File and validation errors go to the callback and polling continues.
     pub async fn watch(
         &mut self,
         path: impl AsRef<Path>,

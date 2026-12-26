@@ -2,7 +2,7 @@
 
 [English](../en/user-guide.md) · [实现指南](README.md) · [贡献指南](contributing.md)
 
-[开发者指南](developer-guide.md) · [小规格 Spot 实机验证](spot-validation.md)
+[添加狂暴提示实战](quick-development.md) · [开发者指南](developer-guide.md) · [小规格 Spot 实机验证](spot-validation.md)
 
 [Gateway TLS 与双向认证实战](gateway-tls.md) · [上线检查、告警与故障恢复](operations.md)
 
