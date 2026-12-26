@@ -132,3 +132,7 @@ required-features = ["social", "commerce", "leaderboard"]
 [[example]]
 name = "resident"
 required-features = ["postgres", "commerce"]
+
+[[example]]
+name = "failover"
+required-features = ["postgres"]

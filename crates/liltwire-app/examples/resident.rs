@@ -3,13 +3,12 @@
 use liltwire_app::{
     adapters::messaging::{MemoryBus, SessionControlTransport},
     adapters::outbox::SqlOutbox,
-    cluster::{Client, Coordinator, Limits, OpenMode, TakeoverController, TakeoverPolicy},
+    cluster::{Coordinator, Limits, OpenMode, TakeoverController, TakeoverPolicy},
     commerce::{PaymentReconciler, PaymentTask, Product, Purchase, Shop},
     economy::SqlBank,
     infrastructure::AccountFloors,
     mailbox::Mailbox,
     maintenance::{CancellationToken, SweepPolicy},
-    network::{Tcp, TcpConfig},
     profile::Store,
     providers::{
         ProviderError, ProviderResult,
@@ -25,7 +24,8 @@ use std::{
     io::{self, ErrorKind},
     time::Duration,
 };
-use tokio::task::JoinSet;
+#[path = "support/directory.rs"]
+mod directory;
 
 const NAME: &str = "resident_example";
 const ORDER: u64 = 91001;
@@ -56,17 +56,6 @@ impl PaymentProvider for Fixture {
             paid_at: None,
         })
     }
-}
-
-// The term owns the connection task. A deployed listener must authenticate
-// each World and pass the verified identity to serve_as.
-async fn link(leader: Coordinator) -> io::Result<(Client, JoinSet<io::Result<()>>)> {
-    let listener = Tcp::bind(([127, 0, 0, 1], 0).into(), TcpConfig::plain()).await?;
-    let stream = Tcp::connect(listener.local_addr()?, TcpConfig::plain()).await?;
-    let socket = listener.accept().await?;
-    let mut nodes = JoinSet::new();
-    nodes.spawn(async move { leader.serve_as(socket, 1).await });
-    Ok((Client::register(stream, 1, 4).await?, nodes))
 }
 
 async fn shutdown() -> io::Result<()> {
@@ -102,7 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bank.ensure_schema().await?;
         let dir =
             Coordinator::postgres(pool, NAME, Limits::default(), OpenMode::Create, TTL).await?;
-        let (mut client, _nodes) = link(dir.clone()).await?;
+        let (mut client, _nodes) = directory::link(dir.clone(), 1).await?;
         let owner = client.assign(1).await?;
         client.write_value(owner, 0, b"room-v1").await?;
         shop.publish(
@@ -166,7 +155,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service = controller.run(stop.clone(), |leader, owners| {
         let (payments, floors, bus, token) = (&payments, &floors, &bus, stop.child_token());
         async move {
-            let (mut peer, mut nodes) = link(leader).await?;
+            let (mut peer, mut nodes) = directory::link(leader, 1).await?;
             if owners.len() != 1 || owners[0].room != 1 {
                 return Err(ErrorKind::InvalidData.into());
             }
