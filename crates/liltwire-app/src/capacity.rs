@@ -22,6 +22,7 @@ pub struct CapacityLimits {
 
 /// Conditions a host can use for alerting or a local readiness probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "eventbus", derive(serde::Serialize, serde::Deserialize))]
 pub enum CapacityAlert {
     /// No successful sample yet.
     Missing,
@@ -200,5 +201,129 @@ impl CapacityMetrics {
         );
         let _ = writeln!(out, "liltwire_view_resyncs_total {}", v.resyncs);
         let _ = writeln!(out, "liltwire_view_overflows_total {}", v.overflows);
+    }
+}
+
+#[cfg(feature = "eventbus")]
+pub use notifications::CapacityNotice;
+
+#[cfg(feature = "eventbus")]
+mod notifications {
+    use super::{CapacityAlert, CapacityMetrics};
+    use crate::{
+        eventbus::{Event, EventEnvelope, Publisher, Uuid},
+        profile::Store,
+    };
+    use serde::{Deserialize, Serialize};
+    use std::io::{self, ErrorKind};
+
+    /// Complete active set for one deployment scope. An empty set signals
+    /// recovery. Missing or stale samples indicate unknown business health.
+    #[derive(Serialize, Deserialize)]
+    pub struct CapacityNotice {
+        /// Same ordered conditions as [CapacityMetrics::alerts]. No player data.
+        pub active: Vec<CapacityAlert>,
+    }
+
+    impl Event for CapacityNotice {
+        const TOPIC: &'static str = "capacity.alerts";
+        const VERSION: u32 = 1;
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Publication {
+        event: EventEnvelope,
+        pending: bool,
+    }
+
+    impl CapacityMetrics {
+        /// Publish a changed alert set from a supervised periodic worker.
+        ///
+        /// Use one serial producer per stable scope and a dedicated durable queue.
+        /// Supply trusted Unix seconds. Poll even without new samples so time-based
+        /// changes are observed. Each call sends at most one pending notification
+        /// and one fresh transition. Returns the number of accepted publications.
+        /// A healthy initial sample is silent. Consumers deduplicate by event ID.
+        ///
+        /// # Errors
+        ///
+        /// Requires [Self::with_alerts] and a valid event producer. A failed or
+        /// cancelled call can leave an accepted event pending. Retry using the
+        /// same store, producer and destination to preserve its ID and sequence.
+        pub async fn publish_alerts(
+            &self,
+            store: &Store,
+            bus: &dyn Publisher,
+            producer: &str,
+            at: i64,
+        ) -> io::Result<usize> {
+            let limits = self.limits.ok_or(ErrorKind::InvalidInput)?;
+            if at <= 0 || !(1..=96).contains(&producer.len()) {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            let key = format!("capacity:v1:{producer}");
+            let mut sent = 0;
+            for _ in 0..2 {
+                let notice = CapacityNotice {
+                    active: self.alerts(limits),
+                };
+                let id = Uuid::new_v4();
+                let reserved = store
+                    .update(&key, |slot: &mut Option<Publication>| {
+                        let sequence = if let Some(last) = slot {
+                            let previous = last.event.read::<CapacityNotice>()?;
+                            if last.event.producer != producer {
+                                return Err(ErrorKind::InvalidData.into());
+                            }
+                            if last.pending {
+                                return Ok(Some((last.event.clone(), true)));
+                            }
+                            if previous.active == notice.active {
+                                return Ok(None);
+                            }
+                            if last.event.occurred_at > at {
+                                return Err(ErrorKind::InvalidInput.into());
+                            }
+                            last.event
+                                .sequence
+                                .checked_add(1)
+                                .ok_or(ErrorKind::StorageFull)?
+                        } else {
+                            1
+                        };
+                        let event = EventEnvelope::new(id, producer, sequence, at, &notice)?;
+                        if slot.is_none() && notice.active.is_empty() {
+                            return Ok(None);
+                        }
+                        *slot = Some(Publication {
+                            event: event.clone(),
+                            pending: true,
+                        });
+                        Ok(Some((event, false)))
+                    })
+                    .await?;
+                let Some((event, replay)) = reserved else {
+                    break;
+                };
+                // Persist before enqueue. Never perform I/O inside a retryable CAS.
+                bus.publish(&event).await?;
+                store
+                    .update(&key, |slot: &mut Option<Publication>| {
+                        let current = slot.as_mut().ok_or(ErrorKind::InvalidData)?;
+                        if current.event == event {
+                            current.pending = false;
+                        } else if current.event.sequence <= event.sequence {
+                            return Err(ErrorKind::InvalidData.into());
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                sent += 1;
+                if !replay {
+                    break;
+                }
+            }
+            Ok(sent)
+        }
     }
 }

@@ -889,3 +889,185 @@ async fn capacity_alerts_age_leases_suppress_stale_data_and_recover() {
     assert!(reader.alerts(limits).is_empty());
     assert!(!scrape(&reader).contains("} 1"));
 }
+
+#[cfg(feature = "eventbus")]
+#[tokio::test(start_paused = true)]
+async fn capacity_events_publish_changes_and_recover_after_backpressure() -> io::Result<()> {
+    use liltwire_app::{
+        adapters::outbox::{MemoryOutbox, OutboxStats, OutboxStore},
+        capacity::{CapacityAlert::*, CapacityLimits, CapacityMetrics, CapacityNotice},
+        cluster::DirectoryStats,
+        eventbus::{EventEnvelope, OutboxBus},
+        profile::Store,
+    };
+    let metrics = CapacityMetrics::default();
+    let store = Store::memory();
+    let queue = std::sync::Arc::new(MemoryOutbox::with_capacity(1)?);
+    let bus = OutboxBus(queue.clone());
+    assert!(
+        metrics
+            .publish_alerts(&store, &bus, "gateway", 1)
+            .await
+            .is_err()
+    );
+    let metrics = metrics.with_alerts(CapacityLimits {
+        stale_after: Duration::from_secs(5),
+        minimum_lease: Duration::from_secs(1),
+        outbox_lag: Duration::from_secs(2),
+        tolerated_dead: 0,
+    });
+    let publish = |at| metrics.publish_alerts(&store, &bus, "gateway", at);
+    let next = async || {
+        let lease = queue.claim("ops", Duration::from_secs(5)).await?.unwrap();
+        let envelope = EventEnvelope::decode(&lease.event.payload)?;
+        let notice = envelope.read::<CapacityNotice>()?;
+        assert!(queue.ack(&lease).await?);
+        io::Result::Ok((envelope.sequence, envelope.occurred_at, notice.active))
+    };
+    assert!(
+        metrics
+            .publish_alerts(&store, &bus, "bad name", 1)
+            .await
+            .is_err()
+    );
+    assert_eq!(publish(1).await?, 1);
+    assert_eq!(publish(2).await?, 0);
+    let sample = |dead| {
+        metrics.record(
+            DirectoryStats {
+                revision: 1,
+                rooms: 1,
+                queued: 0,
+                queued_bytes: 0,
+                rejected: 0,
+                minimum_lease: None,
+            },
+            OutboxStats {
+                dead,
+                ..Default::default()
+            },
+            Default::default(),
+            0,
+        )
+    };
+    sample(1);
+    assert_eq!(
+        publish(3).await.unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(next().await?, (1, 1, vec![Missing]));
+    sample(0);
+    // The pending event fills the only slot before the recovery can queue.
+    assert_eq!(
+        publish(4).await.unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(next().await?, (2, 3, vec![DeadLetters]));
+    assert_eq!(publish(5).await?, 1);
+    assert_eq!(next().await?, (3, 4, vec![]));
+    assert_eq!(publish(6).await?, 0);
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(publish(7).await?, 1);
+    assert_eq!(next().await?, (4, 7, vec![Stale]));
+    Ok(())
+}
+
+#[cfg(all(feature = "eventbus", feature = "fjall"))]
+#[tokio::test]
+async fn capacity_reopens_a_lost_publication_with_the_original_identity() -> io::Result<()> {
+    use liltwire_app::{
+        adapters::outbox::{MemoryOutbox, OutboxStats, OutboxStore},
+        capacity::{CapacityAlert, CapacityLimits, CapacityMetrics, CapacityNotice},
+        cluster::DirectoryStats,
+        eventbus::{EventEnvelope, OutboxBus, Publisher},
+        profile::Store,
+        storage::Database,
+    };
+    struct LostReply(OutboxBus);
+    #[async_trait::async_trait]
+    impl Publisher for LostReply {
+        async fn publish(&self, event: &EventEnvelope) -> io::Result<()> {
+            self.0.publish(event).await?;
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }
+    let tmp = tempfile::tempdir()?;
+    let open = async || {
+        Database::fjall(tmp.path(), "alerts", Default::default())
+            .await
+            .map(Store::database)
+    };
+    let queue = std::sync::Arc::new(MemoryOutbox::new());
+    let bus = OutboxBus(queue.clone());
+    let metrics = CapacityMetrics::default().with_alerts(CapacityLimits {
+        stale_after: Duration::from_secs(60),
+        minimum_lease: Duration::ZERO,
+        outbox_lag: Duration::from_secs(5),
+        tolerated_dead: 0,
+    });
+    let record = |dead| {
+        metrics.record(
+            DirectoryStats {
+                revision: 1,
+                rooms: 1,
+                queued: 0,
+                queued_bytes: 0,
+                rejected: 0,
+                minimum_lease: None,
+            },
+            OutboxStats {
+                dead,
+                ..Default::default()
+            },
+            Default::default(),
+            0,
+        )
+    };
+    record(0);
+    {
+        let store = open().await?;
+        assert_eq!(
+            metrics.publish_alerts(&store, &bus, "realm.1", 10).await?,
+            0
+        );
+        record(1);
+        assert_eq!(
+            metrics
+                .publish_alerts(&store, &LostReply(bus.clone()), "realm.1", 11)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+    let claim = async || {
+        let lease = queue.claim("ops", Duration::from_secs(10)).await?.unwrap();
+        assert!(queue.ack(&lease).await?);
+        EventEnvelope::decode(&lease.event.payload)
+    };
+    let original = claim().await?;
+    assert_eq!(
+        original.read::<CapacityNotice>()?.active,
+        [CapacityAlert::DeadLetters]
+    );
+    record(0);
+    let reopened = open().await?;
+    assert_eq!(
+        metrics
+            .publish_alerts(&reopened, &bus, "realm.1", 12)
+            .await?,
+        2
+    );
+    assert!(claim().await? == original);
+    let recovery = claim().await?;
+    assert_eq!(recovery.sequence, 2);
+    assert!(recovery.read::<CapacityNotice>()?.active.is_empty());
+    assert_eq!(
+        metrics
+            .publish_alerts(&reopened, &bus, "realm.1", 13)
+            .await?,
+        0
+    );
+    assert_eq!(queue.stats().await?.pending, 0);
+    Ok(())
+}
