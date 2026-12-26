@@ -35,8 +35,12 @@ const ALI_TOTAL: Totals = Totals {
 
 async fn seed(channel: &str) -> io::Result<(Shop, Bank)> {
     let store = Store::memory();
-    let shop = Shop::new(store.clone());
     let bank = Bank::new(store.clone());
+    let shop = seed_in(channel, store, &bank).await?;
+    Ok((shop, bank))
+}
+async fn seed_in(channel: &str, store: Store, bank: &dyn Economy) -> io::Result<Shop> {
+    let shop = Shop::new(store.clone());
     shop.publish(
         Product {
             sku: 1,
@@ -78,10 +82,10 @@ async fn seed(channel: &str) -> io::Result<(Shop, Bank)> {
             occurred_at: None,
         };
         shop.accept_verified(channel, &event, 1).await?;
-        shop.fulfill(id, &bank, &mail, &MemoryOutbox::new()).await?;
+        shop.fulfill(id, bank, &mail, &MemoryOutbox::new()).await?;
     }
     shop.archive(1, 777, 3).await?;
-    Ok((shop, bank))
+    Ok(shop)
 }
 #[tokio::test]
 async fn discounted_payment_uses_order_total_and_refund_is_read_only() -> io::Result<()> {
@@ -228,5 +232,26 @@ async fn conflicting_evidence_never_mutates_orders_or_ledger() -> io::Result<()>
     assert_eq!(cancelled.issues[0].reason, Difference::CancelledCharge);
     assert_eq!(shop.status(2).await?, OrderStatus::Cancelled);
     assert_eq!(bank.balance(PLAYER, 1).await?, 200);
+    Ok(())
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires an empty, dedicated PostgreSQL test database"]
+async fn postgres_trade_statement_checks_archived_orders_without_posting()
+-> Result<(), Box<dyn std::error::Error>> {
+    use liltwire_app::{economy::SqlBank, storage::Database};
+    let url = std::env::var("LILTWIRE_TEST_POSTGRES")?;
+    let pool = sqlx::PgPool::connect(&url).await?;
+    let bank = SqlBank::postgres(pool);
+    bank.ensure_schema().await?;
+    let store = Store::database(Database::postgres(&url, "bill_test", Default::default()).await?);
+    let shop = seed_in("alipay", store, &bank).await?;
+    let bill = Statement::parse(ALIPAY, DATE, ALI.as_bytes(), ALI_TOTAL)?;
+    let result = shop.compare_statement(&bill, &[1, 3], &bank).await?;
+    assert_eq!(result.matched, 1);
+    assert_eq!(result.issues.len(), 4);
+    assert_eq!(bank.balance(PLAYER, 1).await?, 200);
+    assert_eq!(shop.status(2).await?, OrderStatus::Reserved);
     Ok(())
 }

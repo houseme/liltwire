@@ -140,3 +140,7 @@ required-features = ["postgres", "commerce"]
 [[example]]
 name = "failover"
 required-features = ["postgres"]
+
+[[example]]
+name = "statement"
+required-features = ["statements", "ops", "postgres"]

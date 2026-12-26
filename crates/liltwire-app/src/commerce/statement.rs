@@ -104,6 +104,8 @@ pub struct StatementReport {
     pub day: Date,
     /// BLAKE3 fingerprint of the exact input file for correlating replays.
     pub digest: [u8; 32],
+    /// Identity of this file and the exact sorted expected order index.
+    pub comparison: [u8; 32],
     /// Verified control totals.
     pub totals: Totals,
     /// Detail rows matching the order and its ledger receipt.
@@ -425,7 +427,13 @@ impl Shop {
                 return Err(ErrorKind::InvalidInput.into());
             }
         }
+        let mut comparison = blake3::Hasher::new();
+        comparison.update(&bill.digest);
+        for id in &missing {
+            comparison.update(&id.to_le_bytes());
+        }
         let mut report = StatementReport {
+            comparison: *comparison.finalize().as_bytes(),
             channel: bill.channel,
             day: bill.day,
             digest: bill.digest,
