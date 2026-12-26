@@ -1120,3 +1120,266 @@ mod disputes {
         Ok(())
     }
 }
+
+mod lookup {
+    use super::*;
+    use liltwire_app::{
+        commerce::PaymentCheck,
+        providers::{
+            ProviderError, ProviderResult,
+            payment::{
+                Payment, PaymentCapabilities, PaymentLookup, PaymentProvider, PaymentRegistry,
+            },
+        },
+    };
+
+    struct Channel(Option<Payment>);
+
+    #[async_trait::async_trait]
+    impl PaymentProvider for Channel {
+        fn name(&self) -> &str {
+            "alipay"
+        }
+        fn capabilities(&self) -> PaymentCapabilities {
+            PaymentCapabilities {
+                query: true,
+                ..Default::default()
+            }
+        }
+        async fn query(&self, lookup: PaymentLookup) -> ProviderResult<Payment> {
+            assert!(matches!(lookup, PaymentLookup::MerchantOrderId(_)));
+            match &self.0 {
+                Some(payment) => Ok(payment.clone()),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    fn success() -> Payment {
+        Payment {
+            merchant_order_id: "1".into(),
+            provider_order_id: Some("tx1".into()),
+            status: PaymentStatus::Succeeded,
+            amount: Some(event().amount),
+            payer_id: Some("verified".into()),
+            paid_at: None,
+        }
+    }
+
+    fn registry(payment: Option<Payment>) -> PaymentRegistry {
+        let providers = PaymentRegistry::new();
+        providers.register(Channel(payment)).unwrap();
+        providers
+    }
+
+    async fn prepare(store: Store) -> io::Result<Shop> {
+        let shop = Shop::new(store);
+        shop.publish(
+            Product {
+                sku: 7,
+                revision: 1,
+                price: Money::new("USD", 100).unwrap(),
+                currency: 2,
+                units: 7,
+            },
+            8,
+        )
+        .await?;
+        shop.reserve(request(1)).await?;
+        shop.reserve(request(2)).await?;
+        let mut scoped = request(3);
+        scoped.environment = Some("live".into());
+        shop.reserve(scoped).await?;
+        let mut other = request(4);
+        other.provider = "other".into();
+        shop.reserve(other).await?;
+        Ok(shop)
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    #[ignore = "requires an empty disposable LILTWIRE_TEST_POSTGRES database"]
+    async fn postgres_lookup_reopens_and_credits_once_across_replicas()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use liltwire_app::{adapters::outbox::SqlOutbox, economy::SqlBank, storage::Database};
+        let url = std::env::var("LILTWIRE_TEST_POSTGRES")?;
+        let open = async || {
+            Database::postgres(&url, "lookup", Default::default())
+                .await
+                .map(Store::database)
+        };
+        let r = registry(Some(success()));
+        {
+            let shop = prepare(open().await?).await?;
+            assert_eq!(
+                shop.reconcile_order_total(&r, "alipay", 1, 33).await?,
+                PaymentCheck::Confirmed { first: true }
+            );
+        }
+        let first = open().await?;
+        let second = open().await?;
+        let a = Shop::new(first.clone());
+        let b = Shop::new(second.clone());
+        let pool = sqlx::PgPool::connect(&url).await?;
+        let bank = SqlBank::postgres(pool.clone());
+        bank.ensure_schema().await?;
+        let outbox = SqlOutbox::postgres(pool);
+        let mail = Mailbox::new(first);
+        let other_mail = Mailbox::new(second);
+        let proof = event();
+        let (x, y, late) = tokio::try_join!(
+            a.fulfill(1, &bank, &mail, &outbox),
+            b.fulfill(1, &bank, &other_mail, &outbox),
+            b.accept_verified("alipay", &proof, 34)
+        )?;
+        assert_eq!(x, y);
+        assert!(!late);
+        assert_eq!(bank.purchase_receipt(1).await?.unwrap().operation_id, x);
+        assert_eq!(bank.balance(P, 2).await?, 14);
+        assert_eq!(mail.list(P, 0, 4, 40).await?.len(), 1);
+        // One ledger event plus one delivery event.
+        assert_eq!(outbox.stats().await?.pending, 2);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_charge_on_weak_evidence_or_non_success() -> io::Result<()> {
+        let shop = prepare(Store::memory()).await?;
+        assert_eq!(shop.reserved_orders("alipay", 0, 1).await?, [1]);
+        assert_eq!(shop.reserved_orders("alipay", 1, 8).await?, [2, 3]);
+        assert!(shop.reserved_orders("alipay", 0, 65).await.is_err());
+        for bad in [
+            Payment {
+                merchant_order_id: "2".into(),
+                ..success()
+            },
+            Payment {
+                merchant_order_id: "01".into(),
+                ..success()
+            },
+            Payment {
+                provider_order_id: None,
+                ..success()
+            },
+            Payment {
+                amount: None,
+                ..success()
+            },
+            Payment {
+                amount: Some(Money::new("USD", 199).unwrap()),
+                ..success()
+            },
+            Payment {
+                amount: Some(Money::new("EUR", 200).unwrap()),
+                ..success()
+            },
+            Payment {
+                payer_id: None,
+                ..success()
+            },
+            Payment {
+                payer_id: Some("other".into()),
+                ..success()
+            },
+        ] {
+            assert!(
+                shop.reconcile_order_total(&registry(Some(bad)), "alipay", 1, 33)
+                    .await
+                    .is_err()
+            );
+        }
+        for status in [
+            PaymentStatus::Pending,
+            PaymentStatus::Closed,
+            PaymentStatus::Failed,
+            PaymentStatus::Refunded,
+        ] {
+            let r = registry(Some(Payment {
+                status,
+                ..success()
+            }));
+            assert_eq!(
+                shop.reconcile_order_total(&r, "alipay", 1, 33)
+                    .await
+                    .unwrap(),
+                PaymentCheck::Unconfirmed(status)
+            );
+        }
+        assert!(matches!(
+            shop.reconcile_order_total(&registry(None), "alipay", 1, 33)
+                .await,
+            Err(ProviderError::Unavailable)
+        ));
+        assert!(matches!(
+            shop.reconcile_order_total(&registry(None), "alipay", 3, 33)
+                .await,
+            Err(ProviderError::Unsupported)
+        ));
+        assert!(matches!(
+            shop.reconcile_order_total(&registry(None), "alipay", 4, 33)
+                .await,
+            Err(ProviderError::Rejected(_))
+        ));
+        assert_eq!(shop.stock(7).await?, 0);
+        assert_eq!(shop.reserved_orders("alipay", 0, 8).await?, [1, 2, 3]);
+        assert!(shop.pending(0, 8).await?.is_empty());
+        shop.cancel_unpaid(1).await?;
+        assert!(
+            shop.reconcile_order_total(&registry(Some(success())), "alipay", 1, 33)
+                .await
+                .is_err()
+        );
+        assert_eq!(shop.status(1).await?, OrderStatus::Cancelled);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lost_callback_rejoins_normal_fulfillment_and_cannot_double_credit() -> io::Result<()> {
+        let store = Store::memory();
+        let shop = prepare(store.clone()).await?;
+        let r = registry(Some(success()));
+        let query = || shop.reconcile_order_total(&r, "alipay", 1, 33);
+        let proof = event();
+        let (a, b, c) = tokio::join!(query(), query(), shop.accept_verified("alipay", &proof, 34));
+        assert_eq!(
+            [
+                a.unwrap() == PaymentCheck::Confirmed { first: true },
+                b.unwrap() == PaymentCheck::Confirmed { first: true },
+                c?
+            ]
+            .into_iter()
+            .filter(|v| *v)
+            .count(),
+            1
+        );
+        assert_eq!(shop.pending(0, 8).await?, [1]);
+        let conflict = registry(Some(Payment {
+            merchant_order_id: "2".into(),
+            ..success()
+        }));
+        assert!(
+            shop.reconcile_order_total(&conflict, "alipay", 2, 34)
+                .await
+                .is_err()
+        );
+        assert_eq!(shop.status(2).await?, OrderStatus::Reserved);
+        let bank = Bank::new(store.clone());
+        let mail = Mailbox::new(store.clone());
+        let outbox = MemoryOutbox::new();
+        let recovered = Shop::new(store)
+            .recover_pending(0, 8, &bank, &mail, &outbox)
+            .await?;
+        assert_eq!(recovered.len(), 1);
+        let op = recovered.into_iter().next().unwrap().1?;
+        assert_eq!(shop.status(1).await?, OrderStatus::Fulfilled(op));
+        assert!(!shop.accept_verified("alipay", &proof, 35).await?);
+        assert_eq!(
+            query().await.unwrap(),
+            PaymentCheck::Confirmed { first: false }
+        );
+        assert_eq!(bank.balance(P, 2).await?, 14);
+        assert_eq!(outbox.stats().await?.pending, 1);
+        assert_eq!(mail.list(P, 0, 4, 40).await?.len(), 1);
+        Ok(())
+    }
+}
