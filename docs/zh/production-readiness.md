@@ -28,7 +28,7 @@
 | 优先级 | 现有实现与缺口 | 建议交付物与可复验的通过条件 |
 | --- | --- | --- |
 | P0 集群接管 | [PostgreSQL 目录](../../crates/liltwire-cluster/src/directory/postgres.rs)可仲裁任期，[房间存档](../../crates/liltwire-app/src/recovery.rs)可隔离迟到发布。服务发现、就绪和逐房恢复仍由宿主编排 | 联动续约、撤销就绪、World 重新注册、逐房核验及放量。在独立主机隔离旧进程后让它恢复连通。旧任期写入全部被拒，已确认修订号与 tick 不回退，未确认消息可重放。记录从失联到首个正常请求的时间及丢失窗口 |
-| P0 支付履约 | [主动查单](../../crates/liltwire-app/src/commerce/lookup.rs)、[待发恢复](../../crates/liltwire-app/src/commerce.rs)和[冲正](../../crates/liltwire-app/src/commerce/reversal.rs)已有接口。还缺商户级常驻对账任务及渠道账单差异处理 | 按渠道限速扫描预留单，独立扫描待履约单，按商户单号、渠道交易号及入账回执核对。渠道账单有款无单、金额不符或证据不足时保留差异并转复核。重复回调、查单和进程退出交错后只增加一次余额，保留一封回执及可去重的事件 |
+| P0 支付履约 | [主动查单](../../crates/liltwire-app/src/commerce/lookup.rs)、[待发恢复](../../crates/liltwire-app/src/commerce.rs)和[冲正](../../crates/liltwire-app/src/commerce/reversal.rs)已有接口。[常驻对账](#三个常驻服务)可按单核验。仍需接入渠道账单和差异处理 | 按渠道限速扫描预留单，独立扫描待履约单，按商户单号、渠道交易号及入账回执核对。渠道账单有款无单、金额不符或证据不足时保留差异并转复核。重复回调、查单和进程退出交错后只增加一次余额，保留一封回执及可去重的事件 |
 | P0 会话治理 | [代次与通知](../../crates/liltwire-app/src/infrastructure/revocations.rs)持久化了补送意图。[登录票据](../../crates/liltwire-gateway/src/identity/tickets.rs)仍属于签发实例 | 启动和定时补送，跟踪最老请求、失败目标和实际退出延迟。跨两个网关和两个 World 测试旧签发方离线再加入。旧代次不能重连、续票或取得成功回包，新代次继续可用。签发方永久丢失时明确重新登录和恢复进度的路径 |
 | P0 灰度与切流 | [共享发布](../../crates/liltwire-app/src/rollout.rs)将版本与基准拓扑绑定，安装回执只证明曾安装。网关账号分组与玩法实验的分桶依据不同 | 接入真实审批身份，维护当前实例名单并关联健康、暴露和业务错误率。增加后端时先验证新拓扑和版本交接，旧会话按归属排空。断开一台副本后验证超时停准入、其余副本按更高版本回滚，检查指定账号和对照组 |
 | P0 数据恢复 | [目录修订下限](../../crates/liltwire-cluster/src/directory/journal.rs)、房间指针、账本、商户日志和消息水位分开保存 | 输出同一恢复点的备份清单及核对工具。用空环境恢复后逐项核对归属、存档引用、入账回执和消息水位。故意遗漏一个已引用对象或使用旧备份时必须阻止放量。禁止按最新文件名推断已提交状态 |
@@ -67,6 +67,37 @@
 
 ## 3. 本轮可用的发布与运行流程
 
+### 三个常驻服务
+
+以下三个入口都需要宿主启动并持续轮询。按业务范围分别部署，或像[双进程示例](../../crates/liltwire-app/examples/resident.rs)一样将后台任务绑定到当选任期。每个目录只允许一个写主库，每个商户日志和撤销分组安排一个活跃扫描者。多副本并发仍须依靠业务幂等，可能增加查单和通知次数。
+
+| 入口与特性 | 启动和停止 | 验收重点 |
+| --- | --- | --- |
+| [TakeoverController](../../crates/liltwire-cluster/src/takeover.rs) · `postgres` | 用 `new(pool, name, limits, minimum, policy)` 创建，先 `subscribe()`，再执行 `run` 或 `run_realm`。只以 Resume 竞选。恢复回调收到本任期句柄和历史房间列表，返回拥有监听器和任务的服务 future | 只有 `Serving` 可以对玩家放量。恢复期间只允许注册、心跳、检查历史归属、接管和读取房间值。宿主逐房 `recover` 并校验存档和最低 tick。缺失、损坏、未完成接管时停止。续租失败、恢复超时或服务中断时撤销原任期，关闭旧连接，按策略重新竞选 |
+| [PaymentReconciler](../../crates/liltwire-app/src/commerce/reconciler.rs) · `commerce` | 传入与回调相同的商户、渠道注册表、账本、邮箱和发件箱。每个白名单渠道独立查单，待发和终态核对各自扫描。空白名单只运行后两项 | 仅允许可信整单查询渠道，最多 16 个。扫描该渠道所有未归档订单。预留单按原校验绑定，其他订单检查渠道状态、交易号、金额和付款人。退款、取消后成功和账本差异上报复核，不自动扣回、补发或放库存。归档订单和渠道有款无本地单需另接渠道账单 |
+| [AccountFloors::run_revocation_retries](../../crates/liltwire-app/src/infrastructure/revocations.rs) · `adapters,profile` | 与 `revoke_and_notify` 共享持久命名空间，传入当前本机签发方和控制总线。应用更新 World 名单时重启扫描任务 | 重开后从头分页，按最新共享下限重送未确认目标。旧请求不能清除新请求。通知入队后仍需通过共享代次和静默复核确认实际断开 |
+
+[扫描策略](../../crates/liltwire-app/src/maintenance.rs)默认立即运行，每页最多 16 条，每次读取和每项操作分别限时 30 秒，页间等待 5 秒。失败页指数退避至 60 秒，渠道指定的更长等待时间优先。按渠道配额调整页大小和间隔，单页可能连续查询。进程重启会重置本地游标和退避，跨实例总限流应放到渠道适配层。观察回调只记录聚合计数、延迟和错误类别。失败订单和账号编号只进入受限排查系统。
+
+通过 `CancellationToken` 停止并等待运行任务结束。取消可能发生在提交后应答前，下一次扫描使用原业务键复核。失去任期会丢弃该任期的服务 future。由它持有连接任务组，禁止分离无监督的外部写入任务。若需优雅排空，先关准入并等待业务结束，再取消控制器。恢复前的代次和本地就绪状态都不能替代外部提交时的写入隔离。
+
+**本机演练**只使用一次性 PostgreSQL 空库。设置 `LILTWIRE_TEST_POSTGRES` 后运行以下命令。支付渠道是离线样本，控制总线为内存实现。仅执行一次 `seed`，将示例中的 4 换成实际输出的 `minimum_revision`。
+
+```sh
+cargo +stable build --locked -p liltwire-app --example resident --features commerce,postgres
+target/debug/examples/resident seed
+target/debug/examples/resident run 4
+```
+
+在另一个终端执行同一条 `run` 命令。首个候选者确认 `Serving`、`revocation_received`、`revocation_confirmed` 和 `receipt_verified`。备用实例等待。对首个进程按 Ctrl+C 或发送 SIGTERM 后，备用实例取得更高任期并再次输出 `receipt_verified`。最后停止备用进程。生产部署须换成经过身份验证的节点链路、真实渠道和共享总线。
+
+第一条测试使用受控时钟，第二条需要专用空库，测试会使目录租约过期。
+
+```sh
+cargo +stable test --locked -p liltwire-app --features commerce --test resident
+cargo +stable test --locked -p liltwire-app --features commerce,postgres,fjall --test resident -- --ignored --test-threads=1 postgres
+```
+
 ### 入口、节点和管理链路
 
 1. 分别配置[独立 Gateway](../../crates/liltwire-gateway/README.zh-CN.md#gateway-tls-与-mtls)或[应用服务器](../../crates/liltwire-app/README.zh-CN.md#tls-与-mtls)。为玩家、Gateway 节点和操作员划分信任根。在 World 端要求 Gateway 客户端证书，管理探针使用独立的双向 TLS。保留账号撤销和会话票据检查。
@@ -86,7 +117,7 @@
 
 ### 主备协调器接管
 
-多机运行可启用 `postgres`，按[接管流程](../../crates/liltwire-cluster/README.zh-CN.md#postgresql-协调器接管)创建一个数据库目录。备用实例用 `standby_postgres` 等待租约过期。接管方持续运行 `maintain_leadership`，原协调器的新操作会被主库拒绝。旧连接可能仍有在途请求，切换时先撤销旧入口就绪状态，重连、核对存档和未确认消息后再放量。不要让备用实例新建同名空目录。仅支持一个保留已确认事务的写主库。备库提升、防双主、外部副作用与跨机恢复时间仍需部署方验证。
+多机运行可启用 `postgres`，按[接管流程](../../crates/liltwire-cluster/README.zh-CN.md#postgresql-协调器接管)创建一个数据库目录。自行管理生命周期时，备用实例用 `standby_postgres` 等待租约过期。接管方持续运行 `maintain_leadership`，原协调器的新操作会被主库拒绝。旧连接可能仍有在途请求，切换时先撤销旧入口就绪状态，重连、核对存档和未确认消息后再放量。不要让备用实例新建同名空目录。仅支持一个保留已确认事务的写主库。备库提升、防双主、外部副作用与跨机恢复时间仍需部署方验证。
 
 ### 房间业务记录的提交隔离
 
@@ -188,7 +219,7 @@ async fn update_room(
 
 启用 `adapters,profile`，同一控制组共用受保护且不可淘汰的存储。调用 [AccountFloors::revoke_and_notify](../../crates/liltwire-app/src/infrastructure/revocations.rs)，先保存请求，再提高代次并通知当前 World 和网关。按账号合并未完成目标，取最高下限。每组最多 512 个待处理账号，每账号合计最多 64 个网关。入队失败仍尝试提高下限并返回错误。调用方须查验实际代次，告警并重新提交全部目标。
 
-进程启动和定时任务从 `pending_revocations(0, 64)` 开始逐页读取，下一页传末项账号。调用 `retry_revocation(account, worlds, bus)`，每次传入本机全部在用的 World。已确认的网关从该请求中移除，未知结果可能重复发送。检查返回的失败 World 下标和网关名称。队列内可能仍有尚未提升下限的请求。每个副本都要保留共享代次校验，独立观察旧连接实际退出时间。
+使用[常驻补送](#三个常驻服务)，或由宿主在进程启动和定时任务中从 `pending_revocations(0, 64)` 开始逐页读取，下一页传末项账号。调用 `retry_revocation(account, worlds, bus)`，每次传入本机全部在用的 World。已确认的网关从该请求中移除，未知结果可能重复发送。检查返回的失败 World 下标和网关名称。队列内可能仍有尚未提升下限的请求。每个副本都要保留共享代次校验，独立观察旧连接实际退出时间。
 
 ### 固定拓扑的多网关账号灰度
 

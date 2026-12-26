@@ -28,7 +28,7 @@ For games with real payments and multiple gateways, integrate the first three wo
 | Priority | Existing implementation and gap | Deliverable and acceptance test |
 | --- | --- | --- |
 | P0 Coordinator takeover | The [PostgreSQL directory](../../crates/liltwire-cluster/src/directory/postgres.rs) arbitrates terms and [room archives](../../crates/liltwire-app/src/recovery.rs) reject obsolete publication. The host coordinates discovery, readiness and room recovery | Connect renewal failure to readiness withdrawal, World registration, per-room validation and traffic restoration. Isolate the former leader on another host, then reconnect it. Reject all old-term writes, preserve acknowledged revisions and ticks, and replay unacknowledged mail. Measure time to the first successful request and the loss window |
-| P0 Payment reconciliation | [Order queries](../../crates/liltwire-app/src/commerce/lookup.rs), [delivery recovery](../../crates/liltwire-app/src/commerce.rs) and [reversals](../../crates/liltwire-app/src/commerce/reversal.rs) need a scheduled merchant worker and statement comparison | Rate-limit reservation queries per channel and sweep pending deliveries separately. Match merchant ID, provider transaction and ledger receipt. Send unmatched settlements, amount differences and incomplete proofs to review. Interleave repeated callbacks, queries and restarts. Verify a single balance increment, one receipt mail and deduplicable events |
+| P0 Payment reconciliation | [Order queries](../../crates/liltwire-app/src/commerce/lookup.rs), [delivery recovery](../../crates/liltwire-app/src/commerce.rs) and [reversals](../../crates/liltwire-app/src/commerce/reversal.rs) now have a [resident worker](#resident-services) for individual orders. External statements still require integration | Rate-limit reservation queries per channel and sweep pending deliveries separately. Match merchant ID, provider transaction and ledger receipt. Send unmatched settlements, amount differences and incomplete proofs to review. Interleave repeated callbacks, queries and restarts. Verify a single balance increment, one receipt mail and deduplicable events |
 | P0 Distributed sessions | [Revocation requests](../../crates/liltwire-app/src/infrastructure/revocations.rs) survive restarts. [Tickets](../../crates/liltwire-gateway/src/identity/tickets.rs) remain local to the issuer | Retry at startup and periodically. Measure oldest request, failed targets and actual closure latency. Rejoin an offline issuer across two gateways and two Worlds. Older generations cannot resume, renew or receive successful replies. Current generations remain usable. Test fresh login and progress recovery after permanent issuer loss |
 | P0 Rollout and cutover | [Shared policy](../../crates/liltwire-app/src/rollout.rs) binds a revision to a base topology. Receipts attest installation. Account routing and gameplay experiments use distinct assignment inputs | Integrate approval identities, the live instance roster, health, exposure and business failure rates. Verify topology changes before draining existing owners. Isolate a replica, check admission closure after expiry and roll back healthy replicas at a higher revision. Check both selected accounts and controls |
 | P0 Disaster recovery | [Revision floors](../../crates/liltwire-cluster/src/directory/journal.rs), room pointers, ledger, merchant records and event cursors live separately | Produce a recovery manifest and consistency checker. Restore into an empty environment and verify ownership, referenced objects, purchase receipts and cursors. Missing referenced data or a stale backup must block admission. File recency cannot establish committed state |
@@ -65,6 +65,37 @@ Agree on recovery time, acceptable data loss, latency and error budgets before e
 
 ## 3. Operational changes
 
+### Resident services
+
+Start and supervise these futures explicitly. Deploy them separately by scope or bind them to a leadership term as in the [two-process example](../../crates/liltwire-app/examples/resident.rs). Use one database writer per directory and one active scanner per merchant journal and revocation group. Overlapping scanners rely on idempotency and can increase queries and notices.
+
+| Entry point and feature | Operation | Acceptance |
+| --- | --- | --- |
+| [TakeoverController](../../crates/liltwire-cluster/src/takeover.rs) · `postgres` | Call `new(pool, name, limits, minimum, policy)`, then `subscribe()` and `run` or `run_realm`. Elections only resume existing state. The recovery callback receives the term handle and previous owners and returns a future owning listeners and tasks | Admit players only in `Serving`. Recovery permits registration, heartbeats, inspection, takeover and reading room values. Recover every room and check its checkpoint and minimum tick. Missing or damaged state and incomplete ownership stop activation. Renewal loss, recovery timeout or interrupted service retire handles and connections before a new attempt |
+| [PaymentReconciler](../../crates/liltwire-app/src/commerce/reconciler.rs) · `commerce` | Use the same shop, registry, ledger, mailbox and outbox as callbacks. Each allowlisted channel has its own scan. Delivery and terminal audit run independently even with an empty allowlist | Allow at most 16 trusted order-total channels. Query all their unarchived orders. Bind reservations through normal validation and compare existing charges by status, transaction, amount and payer. Report refunds, charges after cancellation and ledger discrepancies for review. Never automatically reverse, grant or restock on a discrepancy. Archived orders and orphan charges need external statements |
+| [AccountFloors::run_revocation_retries](../../crates/liltwire-app/src/infrastructure/revocations.rs) · `adapters,profile` | Share durable storage with `revoke_and_notify`. Supply current local issuers and the control bus. Restart the scanner when the issuer roster changes | Reopen at the beginning, retry unconfirmed targets at the current floor and preserve newer requests. Verify actual disconnects through shared generation and idle checks |
+
+[Scans](../../crates/liltwire-app/src/maintenance.rs) start immediately. Defaults are 16 IDs per page, a separate 30-second timeout for each read and item, and five seconds between pages. Failed pages back off exponentially to 60 seconds. Longer provider retry hints take precedence. Budget for consecutive queries within each page. Cursors and backoff reset on restart, so enforce shared quotas in the provider adapter. Keep observers nonblocking. Export aggregate counters and send failed identifiers only to restricted operations systems.
+
+Cancel the token and await the task. A cancelled operation may already have committed. Retry with its original business key. Losing a term drops its service future. Keep connection tasks owned by that future and fence external writes at commit time. For graceful maintenance close admission and drain first, then cancel the controller.
+
+**Local drill** requires a disposable empty PostgreSQL database in `LILTWIRE_TEST_POSTGRES`. The example uses an offline charge and a memory control bus. Run `seed` once and replace 4 with the reported `minimum_revision`.
+
+```sh
+cargo +stable build --locked -p liltwire-app --example resident --features commerce,postgres
+target/debug/examples/resident seed
+target/debug/examples/resident run 4
+```
+
+Run the same `run` command in another terminal. The first candidate reports `Serving`, `revocation_received`, `revocation_confirmed` and `receipt_verified`. The second waits. Stop the first with Ctrl+C or SIGTERM. The second acquires a higher term and reports `receipt_verified` again. Stop the second process. Deploy authenticated node links, real providers and a shared transport for live traffic.
+
+The first suite uses controlled time. The second deliberately expires a lease and requires a dedicated empty database.
+
+```sh
+cargo +stable test --locked -p liltwire-app --features commerce --test resident
+cargo +stable test --locked -p liltwire-app --features commerce,postgres,fjall --test resident -- --ignored --test-threads=1 postgres
+```
+
 ### Ingress, nodes and diagnostics
 
 1. Configure the [standalone Gateway](../../crates/liltwire-gateway/README.md#gateway-tls-and-mtls) or [application server](../../crates/liltwire-app/README.md#tls-and-mtls). Separate player, node and operator roots. Require Gateway client certificates at each World and dedicated mTLS for probes. Retain account revocation and ticket checks.
@@ -84,7 +115,7 @@ The [process-loss test](../../crates/liltwire-app/tests/crash_recovery.rs) exits
 
 ### Standby coordinator takeover
 
-Enable `postgres` and follow the [takeover procedure](../../crates/liltwire-cluster/README.md#postgresql-coordinator-takeover). A standby uses `standby_postgres` to wait for expiry. The new leader runs `maintain_leadership` while the database rejects new operations from the former term. Withdraw old readiness and account for in-flight operations. Reconnect Worlds and reconcile checkpoints and unacknowledged deliveries before directing traffic to the replacement. Never provision an empty replacement directory. Use a single writable database that retains acknowledged transactions. Rehearse database promotion, split-brain prevention, external effects and cross-host recovery time separately.
+Enable `postgres` and follow the [takeover procedure](../../crates/liltwire-cluster/README.md#postgresql-coordinator-takeover). When managing the lifecycle directly, a standby uses `standby_postgres` to wait for expiry. The new leader runs `maintain_leadership` while the database rejects new operations from the former term. Withdraw old readiness and account for in-flight operations. Reconnect Worlds and reconcile checkpoints and unacknowledged deliveries before directing traffic to the replacement. Never provision an empty replacement directory. Use a single writable database that retains acknowledged transactions. Rehearse database promotion, split-brain prevention, external effects and cross-host recovery time separately.
 
 ### Fenced publication of room records
 

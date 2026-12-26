@@ -128,3 +128,7 @@ required-features = ["tellus"]
 [[example]]
 name = "live_services"
 required-features = ["social", "commerce", "leaderboard"]
+
+[[example]]
+name = "resident"
+required-features = ["postgres", "commerce"]
