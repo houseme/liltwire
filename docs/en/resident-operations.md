@@ -22,7 +22,33 @@ For ARM64 select `aarch64-unknown-linux-gnu.2.31`. Distribute the appropriate fi
 
 A commits a 90,000-byte checkpoint at tick 37 and an unacknowledged message, then stages an unpublished change. B acquires term 2 through the controller after the four-second lease expires. It verifies ownership, payload, the absence of the late marker, a single acknowledgement and a successful write and read of tick 38. No database clock or lease edits are used. B measures `ready_upper_ms` from just before the arm signal to the first successful ownership check with its monotonic clock. The bound includes coordination overhead and excludes player login.
 
-Only local isolation was exercised in this round. Concurrent provisioning initially hit PostgreSQL 23505. A now creates the table and B waits with a deadline. Native process pause / exit observations after the fix were 4638 / 4604 ms. Starting B first gave 4657 ms in pause mode. Two ARM64 Debian containers and PostgreSQL 17 on an internal Docker network observed 4399 / 4344 ms. Both finished at term 2 and revision 9. These single observations do not establish a production recovery target, a physical network partition or database promotion.
+**Earlier local baseline.** Concurrent provisioning initially hit PostgreSQL 23505. A now creates the table and B waits with a deadline. Native process pause / exit observations after the fix were 4638 / 4604 ms. Starting B first gave 4657 ms in pause mode. Two ARM64 Debian containers and PostgreSQL 17 on an internal Docker network observed 4399 / 4344 ms. Both finished at term 2 and revision 9. These single observations do not establish a production recovery target, a physical network partition or database promotion.
+
+### Two-host Shanghai Spot check on 2026-12-26
+
+Built `e4a42ae` locally with Rust stable 1.101.0 and cargo-portable 0.9.0. Both Shanghai zone B `ecs.t5-lc2m1.nano` instances used one vCPU, 512 MiB, a 20 GiB efficiency disk and Debian 12.9 without swap or public IPs. Cloud Assistant delivered the archive. Both hosts verified the archive and the three executable checksums. A hosted PostgreSQL 15.20 with TLS, fsync and synchronous commit. Both clients verified the server certificate and address inside a dedicated VPC.
+
+```sh
+CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_PROFILE_RELEASE_OPT_LEVEL=s \
+  cargo +stable portable build --locked --release --audit \
+  --target x86_64-unknown-linux-gnu.2.31 -p liltwire-app --features commerce,postgres \
+  --example failover --example resident --example simulation
+```
+
+Use a fresh ID per trial. The first pair started the primary first. The second pair swapped roles and started the standby first. The database stayed on A. Each handoff started at revision 5, restored a 90,000-byte tick 37 checkpoint, acknowledged one message and verified tick 38 by reading it back. All four database heads ended at term 2, revision 9.
+
+| Primary → standby | Mode | Primary / standby exit | Readiness upper bound | Late publication |
+| --- | --- | --- | ---: | --- |
+| A → B | pause | 0 / 0 | 4,243 ms | Rejected |
+| A → B | exit | 86 / 0 | 4,546 ms | Original process exited |
+| B → A | pause | 0 / 0 | 4,608 ms | Rejected |
+| B → A | exit | 86 / 0 | 4,505 ms | Original process exited |
+
+**Resident interruption.** A separate resident seed returned revision floor 4. A served at term 2, revision 6, received a revocation and verified the receipt. After B reported standby, SIGKILL terminated only A's resident child with exit 137. B served at term 3, revision 8, verified the receipt again and shut down cleanly on SIGTERM. The database contained one order binding, one `economy.fulfilled` event and one `shop.delivered` event. This covered test receipt and event persistence using an offline payment fixture and a process-local control bus.
+
+**Concurrent load.** From 07:28:01 to 07:33:01 UTC, the [two-host simulation](simulation.md) used an independent TCP World on A and ten paced clients on B. Over 300.021 s, all ten resumed, with 29,510 replies, zero failures and 98.36 requests/s. P50 / P95 / P99 / P99.9 were 0.5 / 0.8 / 0.9 / 3.7 ms. At roughly one sample per second, A / B yielded 300 / 301 samples, 229,896 / 282,844 KiB minimum available memory and 8,336 / 7,740 KiB maximum observed per-drill-process VmHWM, excluding PostgreSQL. Neither OOM kill counter increased. Clients shared the drill hosts but used a separate World from the room undergoing takeover.
+
+**Cost and scope.** Both instances used the same zone with no public bandwidth and a 35-minute automatic release safeguard. Immediate cleanup after sampling was verified for both instances, both disks, the security group, switch and VPC. Check current availability and [Spot billing](https://help.aliyun.com/zh/ecs/spot-instance) before repeating. These four observations establish functional behavior only. Whole-instance reclamation, database loss, cross-zone partitions and live player migration remain untested.
 
 ## Merchant exports
 
