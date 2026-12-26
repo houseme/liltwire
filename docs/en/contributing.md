@@ -88,6 +88,25 @@ cargo +stable test --manifest-path ../review-game/Cargo.toml
 
 Declare versions and shared features in the root manifest and inherit them with `workspace = true`. Check the default build, the individual feature and the full feature set. Update and review `Cargo.lock` only when dependency changes require it. To change the diagnostics schema, edit [runtime.proto](../../crates/liltwire-observability/proto/runtime.proto) and keep existing field numbers. The [build script](../../crates/liltwire-observability/build.rs) generates the types.
 
+### Check compatibility after dependency upgrades
+
+Use the first line only for a planned upgrade with `cargo-edit` installed. It refreshes the lockfile, then compatible requirements, then potentially breaking requirements. For routine validation start with the locked checks. The full SDK suite requires Node.js and the TypeScript compiler.
+
+```sh
+cargo update --verbose && cargo upgrade --verbose && cargo upgrade --verbose --incompatible
+git diff -- Cargo.toml Cargo.lock '*/Cargo.toml'
+cargo tree --locked --workspace --all-features --duplicates
+cargo check --locked --workspace --all-targets --all-features
+cargo test --locked -p liltwire --no-default-features --features codec --test codec
+cargo test --locked -p liltwire-tables --features formats --test formats
+cargo test --locked -p liltwire-providers --features payment-apple --test payment_channels
+cargo test --locked -p liltwire-storage --features fjall
+cargo test --locked -p liltwire-protocol --test generate -- --include-ignored
+cargo test --locked -p liltwire-cli
+```
+
+Compare direct requirements with resolved versions. Use `cargo tree --locked --workspace --all-features -i package@version` to identify downstream users of older versions. Other packages may still require them. When updating the Rust parser, check both protocol extraction and CLI route conflicts, then build the standalone game above. For compression upgrades retain the [historical LWC1 frame](../../crates/liltwire/tests/codec.rs) and test both directions across versions. A round trip with the current writer and reader alone cannot cover rolling upgrades.
+
 ## 5. Prepare a change for review
 
 ```sh
