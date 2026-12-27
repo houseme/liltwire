@@ -7,6 +7,9 @@
 docs/
 !/docs/
 /docs/**
+!/docs/index.html
+!/docs/asset/
+!/docs/asset/**
 !/docs/en/
 !/docs/zh/
 !/docs/en/README.md
