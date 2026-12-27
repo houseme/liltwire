@@ -32,6 +32,11 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 /// A nonzero stable ID, a diagnostic name and the two sides of a command.
+///
+/// [`Client::call`](crate::Client::call) sends the ID and the Postcard request.
+/// The peer does not receive the Rust type or [`Self::NAME`]. Keep field order
+/// and types compatible on both sides. For an incompatible reply, register
+/// a new ID alongside the old one while clients migrate.
 pub trait Route {
     /// Stable nonzero wire ID unique within the World.
     const ID: u16;
@@ -236,6 +241,20 @@ pub struct Routes {
 
 impl Routes {
     /// Bind a typed request and response pair to a handler, rejecting duplicate IDs and names.
+    ///
+    /// The World serializes dispatch for one player. Different players can
+    /// enter the same handler concurrently. Capture a shared room handle in
+    /// the closure and clone it per call if the future needs to own it.
+    /// Derive the caller from [`Context::player`]. A handler that needs the
+    /// result of a queued mutation should wait for the owner's reply.
+    ///
+    /// # Errors
+    ///
+    /// Registration rejects ID zero, blank names and conflicts in this module.
+    /// [`WorldBuilder::mount`] checks conflicts across modules. During a call,
+    /// malformed Postcard input fails before the handler runs. A reply that cannot be
+    /// encoded within 32 KiB returns [`Failure::Internal`] after the handler
+    /// has run and does not undo its effects.
     pub fn register<R: Route, F, Fut>(&mut self, handler: F) -> io::Result<()>
     where
         F: Fn(Context, R::Request) -> Fut + Send + Sync + 'static,
@@ -375,6 +394,13 @@ impl WorldBuilder {
     }
 
     /// Registration is atomic per module. Invalid modules leave no partial routes.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Module::register`] errors. A module must register at least
+    /// one route. Its route IDs, route names and managed actor names must not
+    /// collide with earlier mounts. External work performed by the module is
+    /// outside this check. Use [`Routes::lifecycle`] for startup work.
     pub fn mount(mut self, module: impl Module) -> io::Result<Self> {
         let mut pending = Routes::default();
         module.register(&mut pending)?;
@@ -426,6 +452,10 @@ impl WorldBuilder {
     }
 
     /// Capacity includes disconnected players in the reconnect window.
+    ///
+    /// A World without lifecycle hooks accepts clients immediately. When
+    /// testing a module with hooks, call [`World::start`] before opening a
+    /// [local client](World::local_client) and [`World::stop`] after logout.
     ///
     /// # Errors
     ///

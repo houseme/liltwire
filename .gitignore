@@ -16,6 +16,8 @@ docs/
 !/docs/zh/README.md
 !/docs/en/user-guide.md
 !/docs/zh/user-guide.md
+!/docs/en/quick-development.md
+!/docs/zh/quick-development.md
 !/docs/en/contributing.md
 !/docs/zh/contributing.md
 !/docs/en/production-readiness.md

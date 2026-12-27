@@ -275,11 +275,34 @@ impl Client {
     /// Issue one typed request. Resume after a transport error or cancellation
     /// to learn the last admitted sequence before reconciling any side effects.
     ///
+    /// While waiting for the reply, the client buffers up to 32 pushes.
+    /// Drain them in arrival order with [`Self::next_event`]. Once an exchange
+    /// starts, dropping the call future retires the stream. Use
+    /// [`Self::disconnect`] and [`Self::resume`] on a fresh stream. The
+    /// recovered sequence records admission, not business completion.
+    ///
     /// # Errors
     ///
     /// Local validation errors leave the sequence unchanged. A valid server
     /// failure reply advances it and keeps the link usable. A malformed reply
     /// or an overflowing push buffer retires the link.
+    ///
+    /// A server rejection carries a typed [`Failure`] inside the I/O error.
+    /// Inspect it without matching on error text.
+    ///
+    /// ```
+    /// use liltwire_app::Failure;
+    /// use std::io;
+    ///
+    /// fn server_failure(error: &io::Error) -> Option<Failure> {
+    ///     error.get_ref()?.downcast_ref::<Failure>().copied()
+    /// }
+    ///
+    /// let rejected = io::Error::other(Failure::Denied);
+    /// assert_eq!(server_failure(&rejected), Some(Failure::Denied));
+    /// let disconnected = io::Error::from(io::ErrorKind::UnexpectedEof);
+    /// assert_eq!(server_failure(&disconnected), None);
+    /// ```
     pub async fn call<R: Route>(&mut self, request: R::Request) -> io::Result<R::Response> {
         if R::ID == 0 {
             return Err(invalid("route zero is reserved"));
@@ -343,6 +366,16 @@ impl Client {
 impl World {
     /// Exercise the actual authentication, codec, guards and dispatch path
     /// over a bounded Tokio duplex stream, without opening a listener.
+    ///
+    /// The client uses this World's live session capacity and shared handlers.
+    /// Start lifecycle hooks with [`World::start`] first and call
+    /// [`Client::logout`] to release the seat without a reconnect wait.
+    /// This path bypasses the Gateway, TCP listener and TLS handshake.
+    ///
+    /// # Errors
+    ///
+    /// Propagates stream setup and [`Client::login`] errors, including
+    /// rejection by the verifier or a full World.
     pub async fn local_client(&self, credential: &[u8]) -> io::Result<Client> {
         Client::login(self.local_stream()?, credential).await
     }

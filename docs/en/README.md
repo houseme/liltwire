@@ -6,7 +6,7 @@
 
 [Gateway TLS and mutual authentication](gateway-tls.md) · [Release checks, alerts and recovery](operations.md)
 
-[Build a game](user-guide.md) · [Contribute to the framework](contributing.md)
+[Quick development guide](quick-development.md) · [Build a game](user-guide.md) · [Contribute to the framework](contributing.md)
 
 Two players join the same match. How can each see different targets and only their own inventory? This guide follows the players from matchmaking through the gateway to a shared room and explains how ownership moves between servers. Run the commands from the repository root using [stable Rust](../../rust-toolchain.toml).
 
